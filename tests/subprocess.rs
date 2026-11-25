@@ -1,4 +1,4 @@
-//! Phase 4 step 3: subprocess-worker dispatch tests for `bowtie2-align`.
+//! Subprocess-worker dispatch tests for `bowtie2-align`.
 //!
 //! These tests exercise the full async pipeline: parent gpl-boundary spawns
 //! one child per `(tool, config)` fingerprint, feeds it batches over a pipe,
@@ -8,10 +8,10 @@
 //! sequences are tiny (~150 bases) so each build takes well under a second.
 
 use std::ffi::CString;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use arrow::array::StringArray;
@@ -880,115 +880,17 @@ fn test_subprocess_worker_crash_marks_fingerprint_dead() {
         .collect();
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn test_subprocess_orphan_shm_swept_after_crash() {
-    // Force a crash mid-batch. After the parent's reader thread sees
-    // EOF, it sweeps `/dev/shm/gb-{child_pid}-*` so the now-orphaned
-    // output shm name from the in-flight batch (created by the child
-    // before it died) is unlinked. Verify by attempting `shm_open` on
-    // any leftover names — they should all be ENOENT.
-    //
-    // We pre-create shm names that *look* like they came from the
-    // crashed worker (gb-{pid}-{n}-{label}) so we can deterministically
-    // assert they get swept. Real orphan names from inside bowtie2 are
-    // hard to capture without racing the kill, but the sweep mechanism
-    // is the same regardless of who created the file.
-    let tmp = tempfile::tempdir().unwrap();
-    let idx = tmp.path().join("idx-orphan").to_string_lossy().into_owned();
-    build_index(&idx, "refA", REF_A);
-
-    let read: String = REF_A.chars().skip(10).take(30).collect();
-    let shm = ShmGuard::create_with_batch("orphan-1", &make_align_batch("r1", &read));
-
-    let mut child = spawn_daemon();
-    let parent_pid = child.id();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(init_line().as_bytes()).unwrap();
-        stdin
-            .write_all(
-                format!(
-                    "{{\"tool\":\"bowtie2-align\",\"config\":{{\"index_path\":\"{idx}\",\"seed\":1}},\
-                     \"shm_input\":\"{}\",\"shm_input_size\":{},\"batch_id\":1}}\n",
-                    shm.name(),
-                    shm.size()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-        stdin.flush().unwrap();
-    }
-
-    // Wait for the worker to spawn and find its PID.
-    let worker_pid = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut found = None;
-        while Instant::now() < deadline {
-            if let Some(pid) = find_worker_child(parent_pid) {
-                found = Some(pid);
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        found.expect("Could not locate bowtie2-align worker subprocess")
-    };
-
-    // Pre-create fake orphan shm names that match the worker's PID
-    // prefix. The sweep should unlink these on crash detection.
-    let fake_orphans: Vec<String> = (0..3)
-        .map(|i| format!("/gb-{worker_pid}-orphan-{i}"))
-        .collect();
-    for name in &fake_orphans {
-        let c = CString::new(name.as_str()).unwrap();
-        unsafe {
-            // shm_unlink any leftover from prior runs first.
-            libc::shm_unlink(c.as_ptr());
-            let fd = libc::shm_open(
-                c.as_ptr(),
-                libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
-                0o600,
-            );
-            assert!(fd >= 0, "Failed to create fake orphan {name}");
-            libc::ftruncate(fd, 64);
-            libc::close(fd);
-        }
-    }
-
-    // Kill the worker.
-    let kill_result = unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
-    assert_eq!(kill_result, 0);
-
-    // Let the parent's reader thread observe EOF and run the sweep.
-    std::thread::sleep(Duration::from_millis(500));
-
-    // The sweep should have unlinked our fake orphans. Verify.
-    for name in &fake_orphans {
-        let c = CString::new(name.as_str()).unwrap();
-        let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0) };
-        assert!(
-            fd < 0,
-            "Orphan {name} survived the post-crash sweep — shm_open returned fd={fd}"
-        );
-    }
-
-    // Send shutdown so the daemon exits cleanly. The crashed
-    // fingerprint's pending batch_id=1 is already on its way as an
-    // error response (drained by the reader thread).
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(b"{\"shutdown\":true}\n").unwrap();
-    }
-    drop(child.stdin.take());
-    let _ = child.wait_with_output();
+/// A bowtie2-align batch line for `index_path`, reading `input`.
+fn align_batch_line(index_path: &str, input: &str, input_size: usize, batch_id: u64) -> String {
+    format!(
+        "{{\"tool\":\"bowtie2-align\",\"config\":{{\"index_path\":\"{index_path}\",\"seed\":1}},\
+         \"shm_input\":\"{input}\",\"shm_input_size\":{input_size},\"batch_id\":{batch_id}}}\n"
+    )
 }
 
 /// A bowtie2-align batch line whose index does not exist.
 fn bad_index_batch(batch_id: u64) -> String {
-    format!(
-        "{{\"tool\":\"bowtie2-align\",\"config\":{{\"index_path\":\"/nonexistent/idx\"}},\
-         \"shm_input\":\"/nonexistent-in\",\"shm_input_size\":8,\"batch_id\":{batch_id}}}\n"
-    )
+    align_batch_line("/nonexistent/idx", "/nonexistent-in", 8, batch_id)
 }
 
 /// Each answer is the context error under its own batch's id.
@@ -1019,7 +921,7 @@ fn test_a_worker_answers_every_batch_with_its_context_error() {
     {
         let stdin = worker.stdin.as_mut().unwrap();
         stdin
-            .write_all(b"{\"index_path\":\"/nonexistent/idx\"}\n")
+            .write_all(b"{\"index_path\":\"/nonexistent/idx\",\"seed\":1}\n")
             .unwrap();
         stdin.write_all(bad_index_batch(9).as_bytes()).unwrap();
         stdin.write_all(bad_index_batch(10).as_bytes()).unwrap();
@@ -1031,7 +933,7 @@ fn test_a_worker_answers_every_batch_with_its_context_error() {
 }
 
 /// Through the daemon, a context error answers every batch sent to the
-/// worker, including ones sent before the first answer came back.
+/// worker, each under its own id.
 #[test]
 fn test_subprocess_context_error_answers_every_batch() {
     let mut child = spawn_daemon();
@@ -1055,11 +957,9 @@ fn test_subprocess_context_error_answers_every_batch() {
 
 /// The daemon's stdout as parsed lines, read on a thread, so a test can
 /// wait for one response while the daemon keeps running.
-#[cfg(target_os = "linux")]
-fn stdout_lines(child: &mut Child) -> std::sync::mpsc::Receiver<serde_json::Value> {
-    use std::io::{BufRead, BufReader};
+fn stdout_lines(child: &mut Child) -> mpsc::Receiver<serde_json::Value> {
     let stdout = child.stdout.take().expect("the daemon's stdout is piped");
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let line = line.expect("the daemon writes UTF-8 lines");
@@ -1072,7 +972,26 @@ fn stdout_lines(child: &mut Child) -> std::sync::mpsc::Receiver<serde_json::Valu
     rx
 }
 
-#[cfg(target_os = "linux")]
+/// The daemon's next line, waiting up to 30 s.
+fn next_line(lines: &mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    lines
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the daemon answers")
+}
+
+/// The output segments a successful response names, unlinked on drop.
+fn answered_outputs(answer: &serde_json::Value) -> Vec<ShmGuard> {
+    assert!(answer["success"].as_bool().unwrap(), "{answer}");
+    let outputs: Vec<ShmGuard> = answer["shm_outputs"]
+        .as_array()
+        .expect("the answer names its outputs")
+        .iter()
+        .map(|o| ShmGuard::adopt(o["name"].as_str().unwrap()))
+        .collect();
+    assert!(!outputs.is_empty(), "{answer}");
+    outputs
+}
+
 fn shm_exists(name: &str) -> bool {
     let c = CString::new(name).unwrap();
     let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0) };
@@ -1082,12 +1001,30 @@ fn shm_exists(name: &str) -> bool {
     fd >= 0
 }
 
-/// A crash sweeps the dead worker's segments, but not the outputs of a
-/// batch it already answered: the response named them to the caller,
-/// who reads and unlinks them.
+/// An empty segment named `name`, unlinked on drop.
+#[cfg(target_os = "linux")]
+fn create_empty_shm(name: &str) -> ShmGuard {
+    let c = CString::new(name).unwrap();
+    unsafe {
+        libc::shm_unlink(c.as_ptr());
+        let fd = libc::shm_open(
+            c.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
+            0o600,
+        );
+        assert!(fd >= 0, "Failed to create {name}");
+        libc::close(fd);
+    }
+    ShmGuard::adopt(name)
+}
+
+/// After a worker crash the parent sweeps the child's segments that no
+/// response named: an output numbered above the last one answered, and a
+/// name with no number. The outputs of the batch it answered are the
+/// caller's to read and unlink, and stay.
 #[cfg(target_os = "linux")]
 #[test]
-fn test_subprocess_crash_sweep_keeps_answered_outputs() {
+fn test_subprocess_crash_sweeps_only_unanswered_segments() {
     let tmp = tempfile::tempdir().unwrap();
     let idx = tmp.path().join("idx-kept").to_string_lossy().into_owned();
     build_index(&idx, "refA", REF_A);
@@ -1101,70 +1038,38 @@ fn test_subprocess_crash_sweep_keeps_answered_outputs() {
         let stdin = child.stdin.as_mut().unwrap();
         stdin.write_all(init_line().as_bytes()).unwrap();
         stdin
-            .write_all(
-                format!(
-                    "{{\"tool\":\"bowtie2-align\",\"config\":{{\"index_path\":\"{idx}\",\"seed\":1}},\
-                     \"shm_input\":\"{}\",\"shm_input_size\":{},\"batch_id\":1}}\n",
-                    shm.name(),
-                    shm.size()
-                )
-                .as_bytes(),
-            )
+            .write_all(align_batch_line(&idx, shm.name(), shm.size(), 1).as_bytes())
             .unwrap();
         stdin.flush().unwrap();
     }
-    let next = || {
-        lines
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the daemon answers")
-    };
-    let init = next();
+    let init = next_line(&lines);
     assert!(init["success"].as_bool().unwrap(), "{init}");
-    let answered = next();
+    let answered = next_line(&lines);
     assert_eq!(answered["batch_id"].as_u64(), Some(1), "{answered}");
-    assert!(answered["success"].as_bool().unwrap(), "{answered}");
-    let outputs: Vec<ShmGuard> = answered["shm_outputs"]
-        .as_array()
-        .expect("batch 1 has outputs")
-        .iter()
-        .map(|o| ShmGuard::adopt(o["name"].as_str().unwrap()))
-        .collect();
-    assert!(!outputs.is_empty(), "{answered}");
+    let outputs = answered_outputs(&answered);
 
     let worker_pid =
         find_worker_child(parent_pid).expect("the worker that answered batch 1 is running");
-    // Only the sweep removes this name: once it is gone, the sweep has run
-    let sentinel = format!("/gb-{worker_pid}-sentinel");
-    let c = CString::new(sentinel.as_str()).unwrap();
-    unsafe {
-        let fd = libc::shm_open(
-            c.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
-            0o600,
-        );
-        assert!(fd >= 0, "Failed to create {sentinel}");
-        libc::close(fd);
-    }
-    let _sentinel = ShmGuard::adopt(sentinel.clone());
+    // `/gb-{pid}-{n}-{label}`: the largest number the response named
+    let last = (outputs.iter())
+        .map(|o| o.name().split('-').nth(2).unwrap().parse::<u32>().unwrap())
+        .max()
+        .unwrap();
+    // Stand-ins for what a crash leaves: the next output the child would
+    // have written, and a name without a number
+    let orphan = create_empty_shm(&format!("/gb-{worker_pid}-{}-x", last + 1));
+    let unnumbered = create_empty_shm(&format!("/gb-{worker_pid}-unnumbered"));
 
     let kill_result = unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
     assert_eq!(kill_result, 0);
+    // Once a name has gone the parent has seen the crash, so the shutdown
+    // below finds the worker dead rather than closing it (a close sweeps
+    // nothing)
     let deadline = Instant::now() + Duration::from_secs(5);
-    while shm_exists(&sentinel) {
+    while shm_exists(unnumbered.name()) {
         assert!(Instant::now() < deadline, "the crash sweep did not run");
         std::thread::sleep(Duration::from_millis(20));
     }
-    // The sweep is one pass over /dev/shm: let it finish
-    std::thread::sleep(Duration::from_millis(200));
-
-    for output in &outputs {
-        assert!(
-            shm_exists(output.name()),
-            "the crash sweep unlinked {}, which batch 1's response named",
-            output.name()
-        );
-    }
-
     {
         let stdin = child.stdin.as_mut().unwrap();
         stdin.write_all(b"{\"shutdown\":true}\n").unwrap();
@@ -1172,6 +1077,77 @@ fn test_subprocess_crash_sweep_keeps_answered_outputs() {
     drop(child.stdin.take());
     let status = child.wait().expect("daemon wait");
     assert!(status.success());
+
+    // Shutdown closed the worker, joining its reader: the sweep has finished
+    assert!(
+        !shm_exists(orphan.name()),
+        "the crash sweep kept {}, which no response named",
+        orphan.name()
+    );
+    for output in &outputs {
+        assert!(
+            shm_exists(output.name()),
+            "the crash sweep unlinked {}, which batch 1's response named",
+            output.name()
+        );
+    }
+}
+
+/// A SIGTERM to the daemon unlinks the segments it holds, not the outputs
+/// of a subprocess worker's response it has already written: those are
+/// the caller's.
+#[test]
+fn test_sigterm_keeps_the_outputs_of_a_written_response() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx-term").to_string_lossy().into_owned();
+    build_index(&idx, "refA", REF_A);
+    let read: String = REF_A.chars().skip(10).take(30).collect();
+    let shm = ShmGuard::create_with_batch("term-1", &make_align_batch("r1", &read));
+
+    let mut child = spawn_daemon();
+    let lines = stdout_lines(&mut child);
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(init_line().as_bytes()).unwrap();
+        stdin
+            .write_all(align_batch_line(&idx, shm.name(), shm.size(), 1).as_bytes())
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    let init = next_line(&lines);
+    assert!(init["success"].as_bool().unwrap(), "{init}");
+    let answered = next_line(&lines);
+    assert_eq!(answered["batch_id"].as_u64(), Some(1), "{answered}");
+    let outputs = answered_outputs(&answered);
+
+    // The daemon deregisters batch 1's outputs right after writing its
+    // response, and handles one event at a time: once batch 2's answer is
+    // out, that deregister has run
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(
+                b"{\"tool\":\"no-such-tool\",\"config\":{},\"shm_input\":\"/nonexistent-in\",\
+                  \"shm_input_size\":8,\"batch_id\":2}\n",
+            )
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    let refused = next_line(&lines);
+    assert_eq!(refused["batch_id"].as_u64(), Some(2), "{refused}");
+    assert_eq!(refused["success"].as_bool(), Some(false), "{refused}");
+
+    let kill_result = unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(kill_result, 0);
+    child.wait().expect("daemon wait");
+
+    for output in &outputs {
+        assert!(
+            shm_exists(output.name()),
+            "the daemon's SIGTERM unlinked {}, which its response named",
+            output.name()
+        );
+    }
 }
 
 #[test]

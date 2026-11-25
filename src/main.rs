@@ -360,9 +360,10 @@ fn run_session() -> i32 {
 /// `Response` line on stdout. EOF on stdin = graceful shutdown; the
 /// streaming context's `Drop` runs its C `destroy`.
 ///
-/// Errors during context init exit non-zero so the parent can surface
-/// them. Errors during batch processing produce error `Response`s and
-/// keep the worker alive (matches the parent's per-batch error contract).
+/// If the context does not open, every batch is answered with that error
+/// until stdin ends (`refuse_batches`). Errors during batch processing
+/// produce error `Response`s and keep the worker alive (matches the
+/// parent's per-batch error contract).
 fn run_worker(tool_name: &str) -> i32 {
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -383,7 +384,7 @@ fn run_worker(tool_name: &str) -> i32 {
         Ok(v) => v,
         Err(e) => {
             let resp = Response::error(format!("worker '{tool_name}': invalid config JSON: {e}"));
-            return refuse_batches(&mut reader, &mut stdout, resp);
+            return refuse_batches(tool_name, &mut reader, &mut stdout, resp);
         }
     };
 
@@ -394,9 +395,9 @@ fn run_worker(tool_name: &str) -> i32 {
                 "worker '{tool_name}': tool does not support streaming; \
                  cannot run as a subprocess worker"
             ));
-            return refuse_batches(&mut reader, &mut stdout, resp);
+            return refuse_batches(tool_name, &mut reader, &mut stdout, resp);
         }
-        Err(resp) => return refuse_batches(&mut reader, &mut stdout, resp),
+        Err(resp) => return refuse_batches(tool_name, &mut reader, &mut stdout, resp),
     };
 
     // Counts batches actually run against this resident context. Used to set
@@ -405,8 +406,8 @@ fn run_worker(tool_name: &str) -> i32 {
     // fresh process here, so the counter correctly resets to cold.
     let mut batches_processed: u64 = 0;
 
-    // Batch loop. One batch at a time, numbering outputs in order: the
-    // parent's crash sweep relies on it (`workers::subprocess_reader_main`).
+    // Batch loop, one batch at a time: the parent's crash sweep relies on it
+    // (`workers::subprocess_reader_main`).
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -450,12 +451,8 @@ fn run_worker(tool_name: &str) -> i32 {
         if write_response(&mut stdout, &response).is_err() {
             break;
         }
-        // This process registered its outputs (ShmWriter) and hands them
-        // on with the line: the parent's reader registers them in its own
-        // registry as it reads the line, and deregisters them after it has
-        // written the response to the caller. Between this write and that
-        // read neither process holds them; miint's PID-staleness sweep
-        // covers that window.
+        // The line hands the outputs to the parent (CLAUDE.md, "Cleanup
+        // registry")
         deregister_outputs(&response);
     }
 
@@ -471,6 +468,7 @@ fn run_worker(tool_name: &str) -> i32 {
 /// would carry no id; and exiting after one answer would leave the batches
 /// already sent behind it to the parent's crash handling.
 fn refuse_batches(
+    tool_name: &str,
     reader: &mut impl BufRead,
     stdout: &mut impl io::Write,
     mut error: Response,
@@ -479,9 +477,13 @@ fn refuse_batches(
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => return 1,
+            Ok(0) => return 1,
             Ok(_) if line.trim().is_empty() => continue,
             Ok(_) => {}
+            Err(e) => {
+                eprintln!("worker '{tool_name}': stdin read failed: {e}");
+                return 1;
+            }
         }
         // An unreadable line still gets the error; the parent's reader
         // gives it the id of the batch in flight
@@ -611,14 +613,10 @@ fn write_response<W: io::Write>(writer: &mut W, response: &Response) -> Result<(
 /// write, the shm leaks (registry has no reference, miint never sees
 /// the name).
 ///
-/// For in-process tools, the parent created the shm via `ShmWriter`
-/// which registered it; the deregister here transfers ownership to
-/// miint. For subprocess workers, the *child* created the shm and
-/// deregistered it after writing its response line; the parent's reader
-/// thread registered each name in this process as it forwarded the line
-/// (`workers::subprocess_reader_main`), and the deregister here hands it
-/// to miint the same way. In the worker process itself (`run_worker`)
-/// it hands the names to the parent.
+/// In the daemon it hands the outputs to miint: the ones this process
+/// wrote, and a subprocess worker's, which its reader thread registered as
+/// it forwarded them. In a worker process (`run_worker`) it hands them to
+/// the parent (CLAUDE.md, "Cleanup registry").
 fn deregister_outputs(response: &Response) {
     for shm_out in &response.shm_outputs {
         shm::deregister_cleanup(&shm_out.name);

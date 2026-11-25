@@ -37,11 +37,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 // concurrently-registered shm names. The set is the in-process tools'
 // outputs being written or awaiting their response's stdout write, plus,
 // in the daemon, subprocess workers' outputs forwarded but not yet
-// written: a handful of each, more while the stdout write lags behind a
-// burst of responses. 256 covers that with margin, at 256 slots of
-// `NAME_BUF_LEN` bytes and a 256-step loop in the signal handler. If
-// exhausted, registration is skipped — the PID-based naming convention
-// lets miint sweep orphans even when our handler misses one.
+// written. Both are bounded by the batches the caller has outstanding
+// (miint keeps one in flight per session): a handful of each. 256 covers
+// that with margin, at 256 slots of `NAME_BUF_LEN` bytes and a 256-step
+// loop in the signal handler. If exhausted, registration is skipped, and a
+// signal leaves that segment behind (CLAUDE.md, "Signal handling").
 
 const STATE_FREE: u8 = 0;
 const STATE_RESERVED: u8 = 1;

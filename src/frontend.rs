@@ -115,9 +115,7 @@ mod tests {
     /// probe uses one up.
     fn output_counter() -> u32 {
         let name = shm::output_shm_name("x").unwrap();
-        let prefix = format!("/gb-{}-", std::process::id());
-        let rest = name.strip_prefix(&prefix).unwrap();
-        rest.strip_suffix("-x").unwrap().parse().unwrap()
+        shm::output_number(&name, std::process::id()).unwrap()
     }
 
     #[test]

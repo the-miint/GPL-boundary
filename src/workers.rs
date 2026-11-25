@@ -384,12 +384,12 @@ struct InFlight {
 /// loaded-index reuse benefit (each child loads its index exactly once).
 ///
 /// Output shm names use the *child's* PID (`/gb-{child_pid}-...`), so
-/// miint's PID-staleness sweep correctly attributes orphans on a child
-/// crash.
+/// the parent's sweep after a child crash finds the child's orphans.
 pub struct SubprocessWorker {
     /// Pipe to the child's stdin. Wrapped so `close()` can drop it
-    /// (sending EOF) idempotently. Locked across each write, so two
-    /// submits from different threads cannot interleave their lines.
+    /// (sending EOF) idempotently. Locked across each queueing and write,
+    /// so two submits from different threads cannot interleave their lines
+    /// and queue in the order they write.
     stdin: Mutex<Option<ChildStdin>>,
     /// Reader thread join handle.
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -408,15 +408,16 @@ pub struct SubprocessWorker {
     /// Set when the reader thread observes EOF on the child's stdout
     /// (child crashed or exited unexpectedly). Once true, future
     /// `submit` calls emit error responses without trying to write to
-    /// the dead pipe. There is no auto-respawn: restarting gpl-boundary
-    /// recovers the fingerprint.
+    /// the dead pipe. Those answers do not refresh `last_used`, so the
+    /// registry evicts the worker once it has sat idle past
+    /// `worker_idle_ms`, and the fingerprint's next batch spawns a new child.
     fingerprint_dead: Arc<AtomicBool>,
     /// In-submission-order records of batches written to the child's stdin
     /// but not yet responded to. Pushed by `submit`, popped by the reader
     /// thread on each response (which also uses the timestamps to compute the
-    /// daemon-clock metrics fields). On a crash the reader drains the queue
-    /// and emits error responses for every still-pending `batch_id` so the
-    /// coordinator's drain loop can complete.
+    /// daemon-clock metrics fields). When the child's stdout ends (a crash,
+    /// or a close) the reader drains the queue and answers every batch
+    /// still in it, so the coordinator's drain loop can complete.
     in_flight_ids: Arc<Mutex<std::collections::VecDeque<InFlight>>>,
     /// Submitted batches not yet responded to. Incremented in `submit`
     /// before the stdin write; decremented by the reader thread *after*
@@ -533,8 +534,7 @@ impl SubprocessWorker {
 /// empty and we just exit. On a crash the child dies mid-batch — the
 /// loop sees EOF with `in_flight_ids` non-empty. We drain that queue,
 /// emit an error response for every batch_id that will never get a
-/// real response, and best-effort sweep the segments no response named so
-/// miint's PID-staleness sweep has less to do.
+/// real response, and best-effort sweep the segments no response named.
 ///
 /// `in_flight` is decremented *after* pushing the response, mirroring
 /// `worker_thread_main` — the registry's eviction sweeper must never
@@ -552,11 +552,12 @@ fn subprocess_reader_main(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
-    // The largest output number `{n}` in a `/gb-{child_pid}-{n}-{label}`
-    // name a forwarded response carried. The child numbers its outputs in
-    // order and runs one batch at a time, so a larger number is an output
-    // no response named.
-    let mut forwarded_max: Option<u32> = None;
+    // The largest output number `{n}` (`shm::output_number`) among the
+    // outputs forwarded responses named. The child runs one batch at a
+    // time (`run_worker`) and numbers its outputs from one process-wide
+    // counter (`shm::output_shm_name`), so an output numbered above it is
+    // one no response named: the crash sweep relies on this.
+    let mut max_forwarded_output: Option<u32> = None;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -604,12 +605,12 @@ fn subprocess_reader_main(
                         }
                     }
                 }
-                // The child deregistered its outputs after writing the line,
-                // so the parent holds them for cleanup until main.rs has
-                // written the response to the caller (`deregister_outputs`).
+                // Hold the outputs for cleanup until main.rs has written the
+                // response (CLAUDE.md, "Cleanup registry")
                 for output in &resp.shm_outputs {
                     shm::register_for_cleanup(&output.name);
-                    forwarded_max = forwarded_max.max(shm::output_number(&output.name, child_pid));
+                    max_forwarded_output =
+                        max_forwarded_output.max(shm::output_number(&output.name, child_pid));
                 }
                 let send_result = response_tx.send(resp);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -621,17 +622,14 @@ fn subprocess_reader_main(
         }
     }
 
-    // EOF or read error. Distinguish a parent-initiated graceful
-    // shutdown (parent dropped stdin, set `closed`) from a real crash
-    // (child died of its own accord with `closed == false`):
-    //
-    // - Graceful: nothing to do. Any pending batch_ids in flight will
-    //   be drained by the coordinator's session-end drain loop; the
-    //   parent's close() blocks on this thread's join.
-    // - Crash: mark fingerprint_dead so future submits fail fast,
-    //   emit error responses for every still-pending batch_id (the
-    //   coordinator's drain loop counts on these landing), and sweep
-    //   the child's segments that no forwarded response named.
+    // EOF or read error. Every batch still queued gets an error answer
+    // (the coordinator's drain loop counts on one per batch, and a failed
+    // send in `submit` leaves its batch to us once we have taken it). Then
+    // tell a parent-initiated close (the parent dropped stdin and set
+    // `closed`: an eviction or shutdown, whose `close()` joins this
+    // thread) from a crash (the child died with `closed == false`): a
+    // crash marks the fingerprint dead, so later submits fail fast, and
+    // sweeps the child's segments that no forwarded response named.
     let was_closed_by_parent = closed.load(Ordering::Acquire);
     let pending: Vec<InFlight> = {
         let mut q = in_flight_ids.lock().expect("in_flight_ids mutex");
@@ -639,29 +637,22 @@ fn subprocess_reader_main(
     };
     if !was_closed_by_parent {
         fingerprint_dead.store(true, Ordering::Release);
-        for inf in pending {
-            let mut r = Response::error(format!(
+    }
+    for inf in pending {
+        let mut r = Response::error(if was_closed_by_parent {
+            format!("Worker '{tool_name}' was closed before it answered this batch")
+        } else {
+            format!(
                 "Worker '{tool_name}' subprocess (pid {child_pid}) exited \
-                 unexpectedly mid-batch; restart gpl-boundary to recover \
-                 this fingerprint"
-            ));
-            r.batch_id = inf.batch_id;
-            let _ = response_tx.send(r);
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
-        sweep_orphan_shm_for_pid(child_pid, forwarded_max);
-    } else {
-        // Graceful EOF: the reader consumed every response line before the
-        // child exited on stdin-EOF, so nothing should remain in flight. A
-        // non-empty queue here means a response went missing — a bug, not a
-        // normal state — which would leave `in_flight` positive and wedge the
-        // eviction sweeper. Catch it in debug/test builds; in release the
-        // worker is being torn down anyway, so we don't panic the reader.
-        debug_assert!(
-            pending.is_empty(),
-            "graceful shutdown left {} batch(es) unanswered in flight",
-            pending.len()
-        );
+                 unexpectedly mid-batch"
+            )
+        });
+        r.batch_id = inf.batch_id;
+        let _ = response_tx.send(r);
+        in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+    if !was_closed_by_parent {
+        sweep_orphan_shm_for_pid(child_pid, max_forwarded_output);
     }
 }
 
@@ -669,10 +660,9 @@ fn subprocess_reader_main(
 /// POSIX shm names map onto `/dev/shm/<name>` files; we readdir the
 /// directory and unlink anything matching `gb-{child_pid}-*`, except
 /// the outputs a forwarded response named (output number at most
-/// `forwarded_max`): those are the caller's to read and unlink. macOS
-/// has no analogous filesystem view of POSIX shm, so we skip — miint's
-/// PID-staleness sweep is the remaining safety net there.
-fn sweep_orphan_shm_for_pid(child_pid: u32, forwarded_max: Option<u32>) {
+/// `max_forwarded_output`): those are the caller's to read and unlink.
+/// macOS has no filesystem view of POSIX shm, so there the orphans stay.
+fn sweep_orphan_shm_for_pid(child_pid: u32, max_forwarded_output: Option<u32>) {
     #[cfg(target_os = "linux")]
     {
         let prefix = format!("gb-{child_pid}-");
@@ -689,7 +679,7 @@ fn sweep_orphan_shm_for_pid(child_pid: u32, forwarded_max: Option<u32>) {
                 continue;
             }
             let answered = shm::output_number(&name, child_pid)
-                .is_some_and(|n| forwarded_max.is_some_and(|max| n <= max));
+                .is_some_and(|n| max_forwarded_output.is_some_and(|max| n <= max));
             if answered {
                 continue;
             }
@@ -702,13 +692,13 @@ fn sweep_orphan_shm_for_pid(child_pid: u32, forwarded_max: Option<u32>) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (child_pid, forwarded_max);
+        let _ = (child_pid, max_forwarded_output);
     }
 }
 
 /// Remove the batch submitted as `seq` from the in-flight queue, if it is
-/// still there. False means the reader already took it: it answered the
-/// batch, as a response or in a crash's drain.
+/// still there. False means the reader took it, and the reader answers
+/// every batch it takes.
 fn withdraw(in_flight_ids: &Mutex<std::collections::VecDeque<InFlight>>, seq: u64) -> bool {
     let mut queue = in_flight_ids.lock().expect("in_flight_ids mutex");
     match queue.iter().position(|inf| inf.seq == seq) {
@@ -730,12 +720,12 @@ impl Worker for SubprocessWorker {
         }
 
         if self.fingerprint_dead.load(Ordering::Acquire) {
-            // The reader thread observed the child crash. There is no
-            // auto-respawn, so every later submit fails fast until the
-            // daemon restarts.
+            // The reader thread observed the child crash. Fail fast without
+            // refreshing `last_used`, so the worker is evicted once idle and
+            // a later batch spawns a new child.
             let mut r = Response::error(format!(
                 "Worker for tool '{}' is dead (subprocess crashed); \
-                 restart gpl-boundary to recover this fingerprint",
+                 a new one starts once it has sat idle past worker_idle_ms",
                 self.tool_name
             ));
             r.batch_id = batch.batch_id;
@@ -754,34 +744,32 @@ impl Worker for SubprocessWorker {
         };
 
         self.last_used_ms.store(now_epoch_ms(), Ordering::Relaxed);
-        // Order of bookkeeping: increment in_flight, push the batch_id
-        // for the reader thread to match against, then write to stdin.
-        // If the write fails, undo both, unless the reader has already
-        // answered the batch (see the rollback below). This ordering means the
-        // reader thread always finds the batch_id in the queue when a
-        // response (or a crash drain) processes it.
+        // Raise in_flight and queue the batch before writing its line, so
+        // the reader always finds it queued when its answer (or a drain)
+        // comes. Queue and write under the stdin lock: two threads
+        // submitting to this worker (the coordinator, the sweeper's pending
+        // flush) then queue in the order they write, which is the order the
+        // reader matches answers in.
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let batch_id = batch.batch_id;
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let inflight = InFlight {
-            seq,
-            batch_id,
-            received_at: batch.received_at,
-            // Stamped here, immediately before the stdin write below, so
-            // t_worker_ms measures from hand-off to the child.
-            dispatched_at: Instant::now(),
-            metrics: batch.metrics,
-        };
-        self.in_flight_ids
-            .lock()
-            .expect("in_flight_ids mutex")
-            .push_back(inflight);
-
         let send_result = {
             let mut guard = self
                 .stdin
                 .lock()
                 .expect("SubprocessWorker stdin mutex poisoned");
+            self.in_flight_ids
+                .lock()
+                .expect("in_flight_ids mutex")
+                .push_back(InFlight {
+                    seq,
+                    batch_id,
+                    received_at: batch.received_at,
+                    // Stamped here, immediately before the stdin write below,
+                    // so t_worker_ms measures from hand-off to the child.
+                    dispatched_at: Instant::now(),
+                    metrics: batch.metrics,
+                });
             match guard.as_mut() {
                 Some(stdin) => stdin
                     .write_all(line.as_bytes())
@@ -794,10 +782,9 @@ impl Worker for SubprocessWorker {
             }
         };
 
-        // Roll back: the child never got this batch, so answer it here,
-        // unless the reader already did. A write fails when the child has
-        // exited, and the reader may have seen that EOF first and drained
-        // the queue, answering this batch and lowering `in_flight` itself.
+        // The child never got this batch: answer it here if it is still
+        // queued. A write fails once the child has exited or the worker was
+        // closed, and the reader may have taken the batch first.
         if let Err(e) = send_result {
             if !withdraw(&self.in_flight_ids, seq) {
                 return;
