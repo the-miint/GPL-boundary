@@ -181,8 +181,9 @@ Init knobs (all optional, JSON values on the `init` line):
 
 If a subprocess child crashes mid-batch, the parent surfaces an error
 response for the in-flight batch, marks the fingerprint dead (so
-subsequent same-fingerprint batches fail fast until the dead worker has
-sat idle past `worker_idle_ms` and is replaced),
+subsequent same-fingerprint batches fail fast; the fail-fast answers don't
+count as use, so the dead worker is evicted once idle past
+`worker_idle_ms`, and the next batch starts a new one),
 and, on Linux, best-effort sweeps the child's `/dev/shm/gb-{child_pid}-*`
 segments that no response named (the outputs of a batch it answered are
 the caller's). Distinct fingerprints are unaffected.

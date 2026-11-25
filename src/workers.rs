@@ -529,12 +529,10 @@ impl SubprocessWorker {
 /// `ResponseTx`. Exits on EOF. `stdout` is any reader, so tests can feed
 /// it the child's lines.
 ///
-/// On normal shutdown (parent dropped the child's stdin) the loop sees
-/// EOF after the child finished its last batch, so `in_flight_ids` is
-/// empty and we just exit. On a crash the child dies mid-batch — the
-/// loop sees EOF with `in_flight_ids` non-empty. We drain that queue,
-/// emit an error response for every batch_id that will never get a
-/// real response, and best-effort sweep the segments no response named.
+/// When the child's stdout ends, every batch still queued is answered
+/// with an error, and a crash (as opposed to the parent's close) marks the
+/// fingerprint dead and sweeps the child's segments no response named:
+/// see the comment after the loop.
 ///
 /// `in_flight` is decremented *after* pushing the response, mirroring
 /// `worker_thread_main` — the registry's eviction sweeper must never
@@ -724,8 +722,9 @@ impl Worker for SubprocessWorker {
             // refreshing `last_used`, so the worker is evicted once idle and
             // a later batch spawns a new child.
             let mut r = Response::error(format!(
-                "Worker for tool '{}' is dead (subprocess crashed); \
-                 a new one starts once it has sat idle past worker_idle_ms",
+                "Worker for tool '{}' is dead (subprocess crashed); it is \
+                 evicted once idle past worker_idle_ms (these errors don't \
+                 count as use), and the next batch then starts a new one",
                 self.tool_name
             ));
             r.batch_id = batch.batch_id;

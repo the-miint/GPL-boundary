@@ -1019,9 +1019,9 @@ fn create_empty_shm(name: &str) -> ShmGuard {
 }
 
 /// After a worker crash the parent sweeps the child's segments that no
-/// response named: an output numbered above the last one answered, and a
-/// name with no number. The outputs of the batch it answered are the
-/// caller's to read and unlink, and stay.
+/// response named, such as an output numbered above the last one answered.
+/// The outputs of the batch it answered are the caller's to read and
+/// unlink, and stay.
 #[cfg(target_os = "linux")]
 #[test]
 fn test_subprocess_crash_sweeps_only_unanswered_segments() {
@@ -1055,16 +1055,17 @@ fn test_subprocess_crash_sweeps_only_unanswered_segments() {
         .map(|o| o.name().split('-').nth(2).unwrap().parse::<u32>().unwrap())
         .max()
         .unwrap();
-    // Stand-ins for what a crash leaves: the next output the child would
-    // have written, and a name without a number
+    // A stand-in for what a crash leaves: the next output the child would
+    // have written. Nothing writes a name without a number; the sweep
+    // unlinks it on every crash, so its going shows the sweep has run
     let orphan = create_empty_shm(&format!("/gb-{worker_pid}-{}-x", last + 1));
     let unnumbered = create_empty_shm(&format!("/gb-{worker_pid}-unnumbered"));
 
     let kill_result = unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
     assert_eq!(kill_result, 0);
-    // Once a name has gone the parent has seen the crash, so the shutdown
-    // below finds the worker dead rather than closing it (a close sweeps
-    // nothing)
+    // Once the name has gone, the reader has read `closed` as false and
+    // taken the crash branch, so the shutdown's close below cannot turn
+    // this EOF into a close (which sweeps nothing)
     let deadline = Instant::now() + Duration::from_secs(5);
     while shm_exists(unnumbered.name()) {
         assert!(Instant::now() < deadline, "the crash sweep did not run");
@@ -1091,6 +1092,81 @@ fn test_subprocess_crash_sweeps_only_unanswered_segments() {
             output.name()
         );
     }
+}
+
+/// A crashed worker's fingerprint recovers: its fail-fast answers don't
+/// count as use, so the registry evicts it once idle past
+/// `worker_idle_ms`, and a later batch for the fingerprint starts a new
+/// child.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_subprocess_dead_fingerprint_recovers_after_eviction() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp
+        .path()
+        .join("idx-recover")
+        .to_string_lossy()
+        .into_owned();
+    build_index(&idx, "refA", REF_A);
+    let read: String = REF_A.chars().skip(10).take(30).collect();
+    let shm = ShmGuard::create_with_batch("recover", &make_align_batch("r1", &read));
+
+    let mut child = spawn_daemon();
+    let parent_pid = child.id();
+    let lines = stdout_lines(&mut child);
+    let send = |child: &mut Child, line: &str| {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    // Long enough that the healthy worker is not evicted before the kill
+    send(&mut child, &init_with_eviction(4, 4, 1000));
+    send(
+        &mut child,
+        &align_batch_line(&idx, shm.name(), shm.size(), 1),
+    );
+    let init = next_line(&lines);
+    assert!(init["success"].as_bool().unwrap(), "{init}");
+    let answered = next_line(&lines);
+    assert_eq!(answered["batch_id"].as_u64(), Some(1), "{answered}");
+    let mut outputs = answered_outputs(&answered);
+
+    let worker_pid = find_worker_child(parent_pid).expect("batch 1's worker is running");
+    let kill_result = unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(kill_result, 0);
+
+    // Retry until a new child answers. Until then each batch fails on the
+    // dead worker: queued as the child died, sent after, or refused fast
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for batch_id in 2.. {
+        send(
+            &mut child,
+            &align_batch_line(&idx, shm.name(), shm.size(), batch_id),
+        );
+        let answer = next_line(&lines);
+        assert_eq!(answer["batch_id"].as_u64(), Some(batch_id), "{answer}");
+        if answer["success"].as_bool().unwrap() {
+            outputs.extend(answered_outputs(&answer));
+            break;
+        }
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            ["exited unexpectedly", "Failed to send", "dead"]
+                .iter()
+                .any(|cause| error.contains(cause)),
+            "{answer}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the dead fingerprint did not recover: {answer}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_ne!(find_worker_child(parent_pid), Some(worker_pid));
+
+    send(&mut child, "{\"shutdown\":true}\n");
+    drop(child.stdin.take());
+    assert!(child.wait().expect("daemon wait").success());
 }
 
 /// A SIGTERM to the daemon unlinks the segments it holds, not the outputs
