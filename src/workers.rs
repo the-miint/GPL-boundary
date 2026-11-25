@@ -1125,6 +1125,17 @@ mod tests {
         assert_eq!(response.batch_id, Some(7));
     }
 
+    /// A response the child sent without a batch id (its context failed to
+    /// open) answers the batch in flight, and carries that batch's id.
+    #[test]
+    fn test_a_child_response_without_a_batch_id_answers_the_batch_in_flight() {
+        let line = r#"{"success":false,"error":"Index error"}"#;
+        let responses = forwarded(&format!("{line}\n"), &[Some(4)], 0);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].error.as_deref(), Some("Index error"));
+        assert_eq!(responses[0].batch_id, Some(4));
+    }
+
     /// The parent registers the child's outputs for cleanup as it forwards
     /// them, so a signal before main.rs writes the response unlinks them;
     /// main.rs deregisters them after the write.
