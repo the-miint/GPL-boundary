@@ -27,7 +27,7 @@
 //! events in its main loop, which is what unlocks cross-fingerprint
 //! parallelism.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -518,7 +518,8 @@ impl SubprocessWorker {
 
 /// Reader thread for a `SubprocessWorker`: parses NDJSON `Response` lines
 /// from the child's stdout and forwards them to the registry's
-/// `ResponseTx`. Exits on EOF.
+/// `ResponseTx`. Exits on EOF. `stdout` is any reader, so tests can feed
+/// it the child's lines.
 ///
 /// On normal shutdown (parent dropped the child's stdin) the loop sees
 /// EOF after the child finished its last batch, so `in_flight_ids` is
@@ -533,7 +534,7 @@ impl SubprocessWorker {
 /// observe `in_flight == 0` while a response is still in transit.
 #[allow(clippy::too_many_arguments)]
 fn subprocess_reader_main(
-    stdout: std::process::ChildStdout,
+    stdout: impl Read,
     response_tx: ResponseTx,
     tool_name: String,
     in_flight: Arc<AtomicU32>,
