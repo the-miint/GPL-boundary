@@ -983,6 +983,127 @@ fn test_subprocess_orphan_shm_swept_after_crash() {
     let _ = child.wait_with_output();
 }
 
+/// The daemon's stdout as parsed lines, read on a thread, so a test can
+/// wait for one response while the daemon keeps running.
+#[cfg(target_os = "linux")]
+fn stdout_lines(child: &mut Child) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    use std::io::{BufRead, BufReader};
+    let stdout = child.stdout.take().expect("the daemon's stdout is piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.expect("the daemon writes UTF-8 lines");
+            let value = serde_json::from_str(&line).expect("the daemon writes JSON");
+            if tx.send(value).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+#[cfg(target_os = "linux")]
+fn shm_exists(name: &str) -> bool {
+    let c = CString::new(name).unwrap();
+    let fd = unsafe { libc::shm_open(c.as_ptr(), libc::O_RDONLY, 0) };
+    if fd >= 0 {
+        unsafe { libc::close(fd) };
+    }
+    fd >= 0
+}
+
+/// A crash sweeps the dead worker's segments, but not the outputs of a
+/// batch it already answered: the response named them to the caller,
+/// who reads and unlinks them.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_subprocess_crash_sweep_keeps_answered_outputs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx-kept").to_string_lossy().into_owned();
+    build_index(&idx, "refA", REF_A);
+    let read: String = REF_A.chars().skip(10).take(30).collect();
+    let shm = ShmGuard::create_with_batch("kept-1", &make_align_batch("r1", &read));
+
+    let mut child = spawn_daemon();
+    let parent_pid = child.id();
+    let lines = stdout_lines(&mut child);
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(init_line().as_bytes()).unwrap();
+        stdin
+            .write_all(
+                format!(
+                    "{{\"tool\":\"bowtie2-align\",\"config\":{{\"index_path\":\"{idx}\",\"seed\":1}},\
+                     \"shm_input\":\"{}\",\"shm_input_size\":{},\"batch_id\":1}}\n",
+                    shm.name(),
+                    shm.size()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    let next = || {
+        lines
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the daemon answers")
+    };
+    let init = next();
+    assert!(init["success"].as_bool().unwrap(), "{init}");
+    let answered = next();
+    assert_eq!(answered["batch_id"].as_u64(), Some(1), "{answered}");
+    assert!(answered["success"].as_bool().unwrap(), "{answered}");
+    let outputs: Vec<ShmGuard> = answered["shm_outputs"]
+        .as_array()
+        .expect("batch 1 has outputs")
+        .iter()
+        .map(|o| ShmGuard::adopt(o["name"].as_str().unwrap()))
+        .collect();
+    assert!(!outputs.is_empty(), "{answered}");
+
+    let worker_pid =
+        find_worker_child(parent_pid).expect("the worker that answered batch 1 is running");
+    // Only the sweep removes this name: once it is gone, the sweep has run
+    let sentinel = format!("/gb-{worker_pid}-sentinel");
+    let c = CString::new(sentinel.as_str()).unwrap();
+    unsafe {
+        let fd = libc::shm_open(
+            c.as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_EXCL,
+            0o600,
+        );
+        assert!(fd >= 0, "Failed to create {sentinel}");
+        libc::close(fd);
+    }
+    let _sentinel = ShmGuard::adopt(sentinel.clone());
+
+    let kill_result = unsafe { libc::kill(worker_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(kill_result, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shm_exists(&sentinel) {
+        assert!(Instant::now() < deadline, "the crash sweep did not run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The sweep is one pass over /dev/shm: let it finish
+    std::thread::sleep(Duration::from_millis(200));
+
+    for output in &outputs {
+        assert!(
+            shm_exists(output.name()),
+            "the crash sweep unlinked {}, which batch 1's response named",
+            output.name()
+        );
+    }
+
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"{\"shutdown\":true}\n").unwrap();
+    }
+    drop(child.stdin.take());
+    let status = child.wait().expect("daemon wait");
+    assert!(status.success());
+}
+
 #[test]
 fn test_subprocess_max_workers_recycles_via_lru() {
     // max_workers=1: every new fingerprint forces eviction of the

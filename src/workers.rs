@@ -1077,4 +1077,72 @@ mod tests {
             response.error
         );
     }
+
+    /// Feed a subprocess worker's reader the child's stdout `lines`, with
+    /// `batch_ids` in flight in that order, as a worker the parent closed,
+    /// and return what it forwarded. Checks every batch was answered and
+    /// `in_flight` returned to zero.
+    fn forwarded(lines: &str, batch_ids: &[Option<u64>], child_pid: u32) -> Vec<Response> {
+        let (response_tx, response_rx) = make_response_channel();
+        let in_flight = Arc::new(AtomicU32::new(batch_ids.len() as u32));
+        let queue = (batch_ids.iter())
+            .map(|&batch_id| InFlight {
+                batch_id,
+                received_at: None,
+                dispatched_at: Instant::now(),
+                metrics: false,
+            })
+            .collect::<std::collections::VecDeque<_>>();
+        let queue = Arc::new(Mutex::new(queue));
+        subprocess_reader_main(
+            lines.as_bytes(),
+            response_tx,
+            "child-tool".to_string(),
+            Arc::clone(&in_flight),
+            Arc::clone(&queue),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            child_pid,
+        );
+        assert!(queue.lock().unwrap().is_empty(), "a batch went unanswered");
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        response_rx.try_iter().collect()
+    }
+
+    /// A line the parent cannot parse is still the answer to the batch in
+    /// flight: the error carries that batch's id.
+    #[test]
+    fn test_a_malformed_child_response_keeps_its_batch_id() {
+        let responses = forwarded("not json\n", &[Some(7)], 0);
+        assert_eq!(responses.len(), 1);
+        let response = &responses[0];
+        assert!(!response.success);
+        assert!(
+            (response.error.as_deref()).is_some_and(|e| e.contains("malformed response")),
+            "{:?}",
+            response.error
+        );
+        assert_eq!(response.batch_id, Some(7));
+    }
+
+    /// The parent registers the child's outputs for cleanup as it forwards
+    /// them, so a signal before main.rs writes the response unlinks them;
+    /// main.rs deregisters them after the write.
+    #[test]
+    fn test_a_forwarded_child_output_stays_registered_until_written() {
+        let _lock = crate::shm::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The child's name; pid 0 is never a process, so nothing is unlinked
+        let name = "/gb-0-5-fwd";
+        let line = format!(
+            r#"{{"success":true,"batch_id":3,"shm_outputs":[{{"name":"{name}","label":"fwd","size":8}}]}}"#
+        );
+        let responses = forwarded(&format!("{line}\n"), &[Some(3)], 0);
+        let registered = crate::shm::is_registered(name);
+        crate::shm::deregister_cleanup(name);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].shm_outputs[0].name, name);
+        assert!(registered, "{name} was forwarded unregistered");
+    }
 }
