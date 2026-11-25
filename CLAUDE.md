@@ -57,9 +57,15 @@ per-fingerprint order).
 **Crash handling**: if a subprocess child exits unexpectedly (segfault,
 OOM kill), the parent's reader thread surfaces an error response for the
 in-flight batch, marks the fingerprint dead so subsequent same-fingerprint
-batches fail fast, and best-effort sweeps any orphan
-`/dev/shm/gb-{child_pid}-*` segments. Distinct fingerprints are unaffected;
-no auto-respawn — restart gpl-boundary to recover the dead fingerprint.
+batches fail fast, and best-effort sweeps the child's
+`/dev/shm/gb-{child_pid}-*` segments that no forwarded response named
+(Linux; the outputs of a batch the child answered are the caller's).
+Distinct fingerprints are unaffected; no auto-respawn — restart
+gpl-boundary to recover the dead fingerprint. A child whose context does
+not open (a bad `index_path`) answers its first batch with the error,
+under that batch's `batch_id`, and exits; the fingerprint is then dead
+the same way. A child's response line the parent cannot parse is still
+answered under the in-flight batch's `batch_id`.
 In an in-process worker, a batch whose handling panics (decode, tool call
 or output write) is answered with an error; a streaming context is dropped,
 so later same-fingerprint batches fail fast until the worker sits idle past
@@ -86,7 +92,9 @@ This is the most important part of the architecture to understand.
 ### Signal handling
 
 gpl-boundary installs signal handlers for SIGINT and SIGTERM that unlink any
-output shm it has created. This prevents leaks on graceful termination.
+output shm it holds: the ones it created, and in the daemon a subprocess
+worker's outputs it has read from the child but not yet written to miint.
+This prevents leaks on graceful termination.
 
 **SIGKILL cannot be trapped.** The PID-based naming convention
 (`/gb-{pid}-{n}-{label}`) lets miint detect and clean up stale segments
@@ -95,7 +103,11 @@ by checking if the PID is still alive.
 ### Cleanup registry
 
 - `shm::register_for_cleanup(name)` -- called when output shm is created
-  (inside `arrow_ipc::ShmWriter::new_with_capacity`, before `shm_open`)
+  (inside `arrow_ipc::ShmWriter::new_with_capacity`, before `shm_open`),
+  and in the daemon by a subprocess worker's reader thread for each output
+  a child's response names, as it forwards the response. The child
+  deregistered it after writing its line; the pipe between the two is the
+  one window neither process covers (miint's PID sweep does).
 - `shm::deregister_cleanup(name)` -- called in `main.rs` **after** the JSON
   response naming the segment has been written to stdout (never by a tool
   or the front end). A segment a failed batch wrote leaves the registry when
