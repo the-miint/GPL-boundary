@@ -1124,22 +1124,27 @@ mod tests {
         );
     }
 
+    /// A queue entry for a batch submitted as `seq`.
+    fn queued(seq: u64, batch_id: Option<u64>) -> InFlight {
+        InFlight {
+            seq,
+            batch_id,
+            received_at: None,
+            dispatched_at: Instant::now(),
+            metrics: false,
+        }
+    }
+
     /// Feed a subprocess worker's reader the child's stdout `lines`, with
     /// `batch_ids` in flight in that order, as a worker the parent closed,
-    /// and return what it forwarded. Checks every batch was answered and
-    /// `in_flight` returned to zero.
+    /// and return what it forwarded. Checks `in_flight` returned to zero:
+    /// every batch was answered.
     fn forwarded(lines: &str, batch_ids: &[Option<u64>], child_pid: u32) -> Vec<Response> {
         let (response_tx, response_rx) = make_response_channel();
         let in_flight = Arc::new(AtomicU32::new(batch_ids.len() as u32));
         let queue = (0..)
             .zip(batch_ids)
-            .map(|(seq, &batch_id)| InFlight {
-                seq,
-                batch_id,
-                received_at: None,
-                dispatched_at: Instant::now(),
-                metrics: false,
-            })
+            .map(|(seq, &batch_id)| queued(seq, batch_id))
             .collect::<std::collections::VecDeque<_>>();
         let queue = Arc::new(Mutex::new(queue));
         subprocess_reader_main(
@@ -1152,7 +1157,6 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             child_pid,
         );
-        assert!(queue.lock().unwrap().is_empty(), "a batch went unanswered");
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
         response_rx.try_iter().collect()
     }
@@ -1189,22 +1193,74 @@ mod tests {
     /// answered it, and a second answer and a second decrement are wrong.
     #[test]
     fn test_a_failed_send_withdraws_its_batch_only_while_in_flight() {
-        let in_flight = |seq| InFlight {
-            seq,
-            batch_id: Some(seq),
-            received_at: None,
-            dispatched_at: Instant::now(),
-            metrics: false,
-        };
         let queue = Mutex::new(std::collections::VecDeque::from([
-            in_flight(1),
-            in_flight(2),
+            queued(1, Some(1)),
+            queued(2, Some(2)),
         ]));
         assert!(withdraw(&queue, 2), "batch 2 is still in flight");
         assert!(!withdraw(&queue, 2), "batch 2 was already withdrawn");
         assert!(!withdraw(&queue, 3), "batch 3 was drained by the reader");
         let left: Vec<u64> = queue.lock().unwrap().iter().map(|inf| inf.seq).collect();
         assert_eq!(left, [1]);
+    }
+
+    /// A worker closed with a batch still queued (a submit racing the
+    /// eviction's `close`, or a wedged child killed at shutdown) still
+    /// answers it: a failed send leaves the answer to the reader once the
+    /// reader has taken the batch.
+    #[test]
+    fn test_a_closed_worker_answers_a_batch_left_in_flight() {
+        let responses = forwarded("", &[Some(8)], 0);
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert!(!responses[0].success);
+        assert_eq!(responses[0].batch_id, Some(8));
+    }
+
+    /// A send that fails while its batch is still queued (the child has
+    /// exited and the reader has not drained the queue yet) answers the
+    /// batch once, and `in_flight` returns to zero.
+    #[test]
+    fn test_a_failed_send_answers_its_batch_once() {
+        let mut exited = Command::new("true")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        let stdin = exited.stdin.take();
+        exited.wait().expect("true exits");
+        let (response_tx, response_rx) = make_response_channel();
+        let worker = SubprocessWorker {
+            stdin: Mutex::new(stdin),
+            reader: Mutex::new(None),
+            child: Mutex::new(None),
+            child_pid: 0,
+            response_tx,
+            last_used_ms: AtomicU64::new(0),
+            closed: Arc::new(AtomicBool::new(false)),
+            fingerprint_dead: Arc::new(AtomicBool::new(false)),
+            in_flight_ids: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            in_flight: Arc::new(AtomicU32::new(0)),
+            next_seq: AtomicU64::new(0),
+            tool_name: "child-tool".to_string(),
+        };
+        worker.submit(BatchRequest {
+            tool: "child-tool".to_string(),
+            config: serde_json::json!({}),
+            shm_input: "/gb-does-not-exist".to_string(),
+            shm_input_size: 0,
+            batch_id: Some(5),
+            metrics: false,
+            received_at: None,
+        });
+        let responses: Vec<Response> = response_rx.try_iter().collect();
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert_eq!(responses[0].batch_id, Some(5));
+        assert!(
+            (responses[0].error.as_deref()).is_some_and(|e| e.contains("Failed to send batch")),
+            "{:?}",
+            responses[0].error
+        );
+        assert_eq!(worker.in_flight(), 0);
+        assert!(worker.in_flight_ids.lock().unwrap().is_empty());
     }
 
     /// The parent registers the child's outputs for cleanup as it forwards
