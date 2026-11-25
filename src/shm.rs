@@ -34,17 +34,20 @@ use std::sync::atomic::{AtomicU8, Ordering};
 // signal-handler path.
 //
 // Capacity: `MAX_CLEANUP_SLOTS` is the upper bound on
-// concurrently-registered shm names. 64 comfortably covers the
-// realistic in-flight set (a handful of in-process tools, each
-// producing 1-2 outputs at a time). If exhausted, registration is
-// skipped — the PID-based naming convention lets miint sweep
-// orphans even when our handler misses one.
+// concurrently-registered shm names. The set is the in-process tools'
+// outputs being written or awaiting their response's stdout write, plus,
+// in the daemon, subprocess workers' outputs forwarded but not yet
+// written: a handful of each, more while the stdout write lags behind a
+// burst of responses. 256 covers that with margin, at 256 slots of
+// `NAME_BUF_LEN` bytes and a 256-step loop in the signal handler. If
+// exhausted, registration is skipped — the PID-based naming convention
+// lets miint sweep orphans even when our handler misses one.
 
 const STATE_FREE: u8 = 0;
 const STATE_RESERVED: u8 = 1;
 const STATE_OCCUPIED: u8 = 2;
 
-const MAX_CLEANUP_SLOTS: usize = 64;
+const MAX_CLEANUP_SLOTS: usize = 256;
 /// Holds a NUL-terminated shm name. POSIX shm names cap at 31 chars
 /// on macOS (255 on Linux); 64 bytes covers either with margin and
 /// keeps the slot small.
@@ -257,6 +260,19 @@ extern "C" fn signal_handler(sig: libc::c_int) {
         libc::signal(sig, libc::SIG_DFL);
         libc::raise(sig);
     }
+}
+
+/// The counter `{n}` of `name` if it is one of `pid`'s output names,
+/// `/gb-{pid}-{n}-{label}` (`output_shm_name`), with or without the leading
+/// `/`. A process numbers its outputs in order, so the number orders them.
+pub fn output_number(name: &str, pid: u32) -> Option<u32> {
+    let rest = name.strip_prefix('/').unwrap_or(name).strip_prefix("gb-")?;
+    let (name_pid, rest) = rest.split_once('-')?;
+    let (n, _label) = rest.split_once('-')?;
+    if name_pid.parse::<u32>().ok()? != pid {
+        return None;
+    }
+    n.parse().ok()
 }
 
 /// Generate a unique output shm name using the process PID, an atomic counter,
@@ -690,6 +706,24 @@ mod tests {
 
         // Should fail to open since it was unlinked
         assert!(SharedMemory::open_readonly(name).is_err());
+    }
+
+    /// `output_number` reads back the counter `output_shm_name` wrote, and
+    /// nothing from another process's names or a name without one.
+    #[test]
+    fn test_output_number_reads_back_output_shm_name() {
+        let pid = std::process::id();
+        let first = output_shm_name("tree").unwrap();
+        let second = output_shm_name("alignments").unwrap();
+        let n = output_number(&first, pid).expect("our name has a number");
+        // Other tests number outputs concurrently: later, not necessarily next
+        assert!(output_number(&second, pid) > Some(n), "{first} {second}");
+        assert_eq!(output_number(&first[1..], pid), Some(n), "without the /");
+        assert_eq!(output_number(&first, pid + 1), None);
+        assert_eq!(output_number(&format!("/gb-{pid}-orphan-1"), pid), None);
+        assert_eq!(output_number(&format!("/gb-{pid}-sentinel"), pid), None);
+        assert_eq!(output_number(&format!("/gb-{pid}-5"), pid), None);
+        assert_eq!(output_number(&format!("/gb-{pid}0-5-tree"), pid), None);
     }
 
     #[test]

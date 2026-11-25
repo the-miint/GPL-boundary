@@ -62,10 +62,11 @@ batches fail fast, and best-effort sweeps the child's
 (Linux; the outputs of a batch the child answered are the caller's).
 Distinct fingerprints are unaffected; no auto-respawn — restart
 gpl-boundary to recover the dead fingerprint. A child whose context does
-not open (a bad `index_path`) answers its first batch with the error,
-under that batch's `batch_id`, and exits; the fingerprint is then dead
-the same way. A child's response line the parent cannot parse is still
-answered under the in-flight batch's `batch_id`.
+not open (a bad `index_path`) is not a crash: it answers every batch with
+the error, under that batch's `batch_id`, until it is evicted, and a
+later batch then spawns a new child that tries again. A child's response
+line the parent cannot parse is still answered under the in-flight
+batch's `batch_id`.
 In an in-process worker, a batch whose handling panics (decode, tool call
 or output write) is answered with an error; a streaming context is dropped,
 so later same-fingerprint batches fail fast until the worker sits idle past

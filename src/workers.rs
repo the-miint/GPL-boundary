@@ -355,6 +355,9 @@ impl Worker for InProcessSlot {
 /// and, when the batch opted into metrics, computes the daemon-clock fields
 /// from the two timestamps. Pushed by `submit` at stdin-write time.
 struct InFlight {
+    /// This worker's submit number for the batch: identifies the entry
+    /// when a failed send withdraws it (`withdraw`).
+    seq: u64,
     batch_id: Option<u64>,
     /// Coordinator-receive time (from `BatchRequest.received_at`). `None` if
     /// the batch was never stamped. `dispatched_at - received_at` is the
@@ -420,6 +423,8 @@ pub struct SubprocessWorker {
     /// pushing the response onto `response_tx`. Read by the registry's
     /// eviction sweeper to enforce in-flight protection.
     in_flight: Arc<AtomicU32>,
+    /// The next submit's `InFlight::seq`.
+    next_seq: AtomicU64,
     tool_name: String,
 }
 
@@ -512,6 +517,7 @@ impl SubprocessWorker {
             fingerprint_dead,
             in_flight_ids,
             in_flight,
+            next_seq: AtomicU64::new(0),
             tool_name: tool_name.to_string(),
         })
     }
@@ -603,7 +609,7 @@ fn subprocess_reader_main(
                 // written the response to the caller (`deregister_outputs`).
                 for output in &resp.shm_outputs {
                     shm::register_for_cleanup(&output.name);
-                    forwarded_max = forwarded_max.max(output_number(&output.name, child_pid));
+                    forwarded_max = forwarded_max.max(shm::output_number(&output.name, child_pid));
                 }
                 let send_result = response_tx.send(resp);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -659,16 +665,6 @@ fn subprocess_reader_main(
     }
 }
 
-/// The output number `{n}` of `name` if it is one of `pid`'s output
-/// names, `/gb-{pid}-{n}-{label}` (`shm::output_shm_name`), with or
-/// without the leading `/`.
-fn output_number(name: &str, pid: u32) -> Option<u32> {
-    let rest = name.strip_prefix('/').unwrap_or(name);
-    let rest = rest.strip_prefix(&format!("gb-{pid}-"))?;
-    let (n, _label) = rest.split_once('-')?;
-    n.parse().ok()
-}
-
 /// Best-effort orphan-shm sweep for a dead worker subprocess. On Linux,
 /// POSIX shm names map onto `/dev/shm/<name>` files; we readdir the
 /// directory and unlink anything matching `gb-{child_pid}-*`, except
@@ -692,7 +688,7 @@ fn sweep_orphan_shm_for_pid(child_pid: u32, forwarded_max: Option<u32>) {
             if !name.starts_with(&prefix) {
                 continue;
             }
-            let answered = output_number(&name, child_pid)
+            let answered = shm::output_number(&name, child_pid)
                 .is_some_and(|n| forwarded_max.is_some_and(|max| n <= max));
             if answered {
                 continue;
@@ -707,6 +703,17 @@ fn sweep_orphan_shm_for_pid(child_pid: u32, forwarded_max: Option<u32>) {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (child_pid, forwarded_max);
+    }
+}
+
+/// Remove the batch submitted as `seq` from the in-flight queue, if it is
+/// still there. False means the reader already took it: it answered the
+/// batch, as a response or in a crash's drain.
+fn withdraw(in_flight_ids: &Mutex<std::collections::VecDeque<InFlight>>, seq: u64) -> bool {
+    let mut queue = in_flight_ids.lock().expect("in_flight_ids mutex");
+    match queue.iter().position(|inf| inf.seq == seq) {
+        Some(i) => queue.remove(i).is_some(),
+        None => false,
     }
 }
 
@@ -749,12 +756,15 @@ impl Worker for SubprocessWorker {
         self.last_used_ms.store(now_epoch_ms(), Ordering::Relaxed);
         // Order of bookkeeping: increment in_flight, push the batch_id
         // for the reader thread to match against, then write to stdin.
-        // If the write fails, undo both. This ordering means the
+        // If the write fails, undo both, unless the reader has already
+        // answered the batch (see the rollback below). This ordering means the
         // reader thread always finds the batch_id in the queue when a
         // response (or a crash drain) processes it.
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let batch_id = batch.batch_id;
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let inflight = InFlight {
+            seq,
             batch_id,
             received_at: batch.received_at,
             // Stamped here, immediately before the stdin write below, so
@@ -784,15 +794,14 @@ impl Worker for SubprocessWorker {
             }
         };
 
+        // Roll back: the child never got this batch, so answer it here,
+        // unless the reader already did. A write fails when the child has
+        // exited, and the reader may have seen that EOF first and drained
+        // the queue, answering this batch and lowering `in_flight` itself.
         if let Err(e) = send_result {
-            // Roll back: pop the batch_id we just pushed (it's at the
-            // back, not the front, so we use pop_back). The reader
-            // thread will never see a response for this batch since
-            // the write failed.
-            self.in_flight_ids
-                .lock()
-                .expect("in_flight_ids mutex")
-                .pop_back();
+            if !withdraw(&self.in_flight_ids, seq) {
+                return;
+            }
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
             let mut r = Response::error(format!(
                 "Failed to send batch to worker '{}': {e}",
@@ -1122,8 +1131,10 @@ mod tests {
     fn forwarded(lines: &str, batch_ids: &[Option<u64>], child_pid: u32) -> Vec<Response> {
         let (response_tx, response_rx) = make_response_channel();
         let in_flight = Arc::new(AtomicU32::new(batch_ids.len() as u32));
-        let queue = (batch_ids.iter())
-            .map(|&batch_id| InFlight {
+        let queue = (0..)
+            .zip(batch_ids)
+            .map(|(seq, &batch_id)| InFlight {
+                seq,
                 batch_id,
                 received_at: None,
                 dispatched_at: Instant::now(),
@@ -1194,18 +1205,6 @@ mod tests {
         assert!(!withdraw(&queue, 3), "batch 3 was drained by the reader");
         let left: Vec<u64> = queue.lock().unwrap().iter().map(|inf| inf.seq).collect();
         assert_eq!(left, [1]);
-    }
-
-    /// The crash sweep keeps a forwarded output by its number: only the
-    /// child's own `gb-{pid}-{n}-{label}` names have one.
-    #[test]
-    fn test_output_number_reads_only_the_childs_output_names() {
-        assert_eq!(output_number("/gb-12-5-genes", 12), Some(5));
-        assert_eq!(output_number("gb-12-40-alignments", 12), Some(40));
-        assert_eq!(output_number("/gb-123-5-genes", 12), None);
-        assert_eq!(output_number("/gb-12-orphan-1", 12), None);
-        assert_eq!(output_number("/gb-12-5", 12), None);
-        assert_eq!(output_number("/gb-12-sentinel", 12), None);
     }
 
     /// The parent registers the child's outputs for cleanup as it forwards

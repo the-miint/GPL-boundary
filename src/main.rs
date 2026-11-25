@@ -383,7 +383,7 @@ fn run_worker(tool_name: &str) -> i32 {
         Ok(v) => v,
         Err(e) => {
             let resp = Response::error(format!("worker '{tool_name}': invalid config JSON: {e}"));
-            return refuse_first_batch(&mut reader, &mut stdout, resp);
+            return refuse_batches(&mut reader, &mut stdout, resp);
         }
     };
 
@@ -394,9 +394,9 @@ fn run_worker(tool_name: &str) -> i32 {
                 "worker '{tool_name}': tool does not support streaming; \
                  cannot run as a subprocess worker"
             ));
-            return refuse_first_batch(&mut reader, &mut stdout, resp);
+            return refuse_batches(&mut reader, &mut stdout, resp);
         }
-        Err(resp) => return refuse_first_batch(&mut reader, &mut stdout, resp),
+        Err(resp) => return refuse_batches(&mut reader, &mut stdout, resp),
     };
 
     // Counts batches actually run against this resident context. Used to set
@@ -405,7 +405,8 @@ fn run_worker(tool_name: &str) -> i32 {
     // fresh process here, so the counter correctly resets to cold.
     let mut batches_processed: u64 = 0;
 
-    // Batch loop.
+    // Batch loop. One batch at a time, numbering outputs in order: the
+    // parent's crash sweep relies on it (`workers::subprocess_reader_main`).
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -463,11 +464,13 @@ fn run_worker(tool_name: &str) -> i32 {
     0
 }
 
-/// A worker that cannot serve its fingerprint answers the first batch with
-/// `error`, under that batch's id, and exits 1. The parent matches each
-/// response to its batch, and an answer written before the batch arrived
-/// would carry no id. Writes nothing if stdin ends first.
-fn refuse_first_batch(
+/// A worker that cannot serve its fingerprint answers every batch it reads
+/// with `error`, under that batch's id, until stdin ends (the parent closes
+/// it when it is evicted, or at shutdown), then exits 1. The parent matches
+/// each response to its batch, so an answer written before a batch arrived
+/// would carry no id; and exiting after one answer would leave the batches
+/// already sent behind it to the parent's crash handling.
+fn refuse_batches(
     reader: &mut impl BufRead,
     stdout: &mut impl io::Write,
     mut error: Response,
@@ -478,16 +481,17 @@ fn refuse_first_batch(
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => return 1,
             Ok(_) if line.trim().is_empty() => continue,
-            Ok(_) => break,
+            Ok(_) => {}
+        }
+        // An unreadable line still gets the error; the parent's reader
+        // gives it the id of the batch in flight
+        error.batch_id = serde_json::from_str::<serde_json::Value>(line.trim())
+            .ok()
+            .and_then(|batch| batch["batch_id"].as_u64());
+        if write_response(stdout, &error).is_err() {
+            return 1;
         }
     }
-    // An unreadable line still gets the error; the parent's reader gives it
-    // the id of the batch in flight
-    error.batch_id = serde_json::from_str::<serde_json::Value>(line.trim())
-        .ok()
-        .and_then(|batch| batch["batch_id"].as_u64());
-    let _ = write_response(stdout, &error);
-    1
 }
 
 fn spawn_stdin_reader(tx: Sender<Event>) -> thread::JoinHandle<()> {
