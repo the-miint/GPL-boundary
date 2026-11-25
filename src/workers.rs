@@ -38,6 +38,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::frontend;
 use crate::protocol::{BatchRequest, Response};
+use crate::shm;
 use crate::tools::{self, Runner};
 
 /// Channel the coordinator listens on for completed batch responses. Every
@@ -526,7 +527,7 @@ impl SubprocessWorker {
 /// empty and we just exit. On a crash the child dies mid-batch — the
 /// loop sees EOF with `in_flight_ids` non-empty. We drain that queue,
 /// emit an error response for every batch_id that will never get a
-/// real response, and best-effort sweep the child's orphan shm so
+/// real response, and best-effort sweep the segments no response named so
 /// miint's PID-staleness sweep has less to do.
 ///
 /// `in_flight` is decremented *after* pushing the response, mirroring
@@ -545,6 +546,11 @@ fn subprocess_reader_main(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
+    // The largest output number `{n}` in a `/gb-{child_pid}-{n}-{label}`
+    // name a forwarded response carried. The child numbers its outputs in
+    // order and runs one batch at a time, so a larger number is an output
+    // no response named.
+    let mut forwarded_max: Option<u32> = None;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -554,11 +560,6 @@ fn subprocess_reader_main(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let mut resp = serde_json::from_str::<Response>(trimmed).unwrap_or_else(|e| {
-                    Response::error(format!(
-                        "Worker '{tool_name}' produced malformed response: {e}"
-                    ))
-                });
                 // Pop the matching in-flight record from the front. The child
                 // processes batches serially so responses arrive in submission
                 // order; pop_front matches the response to its sender.
@@ -566,6 +567,17 @@ fn subprocess_reader_main(
                     .lock()
                     .expect("in_flight_ids mutex")
                     .pop_front();
+                let mut resp = serde_json::from_str::<Response>(trimmed).unwrap_or_else(|e| {
+                    Response::error(format!(
+                        "Worker '{tool_name}' produced malformed response: {e}"
+                    ))
+                });
+                // The line answers the batch in flight: one the parent could
+                // not read, or a context error the child sent without an id,
+                // still goes back under that batch's id
+                if resp.batch_id.is_none() {
+                    resp.batch_id = inflight.as_ref().and_then(|inf| inf.batch_id);
+                }
                 // Stamp the daemon-observed clocks onto the worker's metrics
                 // object (the worker leaves them None). Only when the batch
                 // opted in AND the worker actually produced metrics.
@@ -585,6 +597,13 @@ fn subprocess_reader_main(
                                     as u64);
                         }
                     }
+                }
+                // The child deregistered its outputs after writing the line,
+                // so the parent holds them for cleanup until main.rs has
+                // written the response to the caller (`deregister_outputs`).
+                for output in &resp.shm_outputs {
+                    shm::register_for_cleanup(&output.name);
+                    forwarded_max = forwarded_max.max(output_number(&output.name, child_pid));
                 }
                 let send_result = response_tx.send(resp);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
@@ -606,7 +625,7 @@ fn subprocess_reader_main(
     // - Crash: mark fingerprint_dead so future submits fail fast,
     //   emit error responses for every still-pending batch_id (the
     //   coordinator's drain loop counts on these landing), and sweep
-    //   the child's orphan shm.
+    //   the child's segments that no forwarded response named.
     let was_closed_by_parent = closed.load(Ordering::Acquire);
     let pending: Vec<InFlight> = {
         let mut q = in_flight_ids.lock().expect("in_flight_ids mutex");
@@ -624,7 +643,7 @@ fn subprocess_reader_main(
             let _ = response_tx.send(r);
             in_flight.fetch_sub(1, Ordering::AcqRel);
         }
-        sweep_orphan_shm_for_pid(child_pid);
+        sweep_orphan_shm_for_pid(child_pid, forwarded_max);
     } else {
         // Graceful EOF: the reader consumed every response line before the
         // child exited on stdin-EOF, so nothing should remain in flight. A
@@ -640,12 +659,24 @@ fn subprocess_reader_main(
     }
 }
 
+/// The output number `{n}` of `name` if it is one of `pid`'s output
+/// names, `/gb-{pid}-{n}-{label}` (`shm::output_shm_name`), with or
+/// without the leading `/`.
+fn output_number(name: &str, pid: u32) -> Option<u32> {
+    let rest = name.strip_prefix('/').unwrap_or(name);
+    let rest = rest.strip_prefix(&format!("gb-{pid}-"))?;
+    let (n, _label) = rest.split_once('-')?;
+    n.parse().ok()
+}
+
 /// Best-effort orphan-shm sweep for a dead worker subprocess. On Linux,
 /// POSIX shm names map onto `/dev/shm/<name>` files; we readdir the
-/// directory and unlink anything matching `gb-{child_pid}-*`. macOS
+/// directory and unlink anything matching `gb-{child_pid}-*`, except
+/// the outputs a forwarded response named (output number at most
+/// `forwarded_max`): those are the caller's to read and unlink. macOS
 /// has no analogous filesystem view of POSIX shm, so we skip — miint's
 /// PID-staleness sweep is the remaining safety net there.
-fn sweep_orphan_shm_for_pid(child_pid: u32) {
+fn sweep_orphan_shm_for_pid(child_pid: u32, forwarded_max: Option<u32>) {
     #[cfg(target_os = "linux")]
     {
         let prefix = format!("gb-{child_pid}-");
@@ -658,18 +689,24 @@ fn sweep_orphan_shm_for_pid(child_pid: u32) {
                 Ok(n) => n,
                 Err(_) => continue,
             };
-            if name.starts_with(&prefix) {
-                if let Ok(c) = std::ffi::CString::new(format!("/{name}")) {
-                    unsafe {
-                        libc::shm_unlink(c.as_ptr());
-                    }
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let answered = output_number(&name, child_pid)
+                .is_some_and(|n| forwarded_max.is_some_and(|max| n <= max));
+            if answered {
+                continue;
+            }
+            if let Ok(c) = std::ffi::CString::new(format!("/{name}")) {
+                unsafe {
+                    libc::shm_unlink(c.as_ptr());
                 }
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = child_pid;
+        let _ = (child_pid, forwarded_max);
     }
 }
 
@@ -1134,6 +1171,18 @@ mod tests {
         assert_eq!(responses.len(), 1);
         assert_eq!(responses[0].error.as_deref(), Some("Index error"));
         assert_eq!(responses[0].batch_id, Some(4));
+    }
+
+    /// The crash sweep keeps a forwarded output by its number: only the
+    /// child's own `gb-{pid}-{n}-{label}` names have one.
+    #[test]
+    fn test_output_number_reads_only_the_childs_output_names() {
+        assert_eq!(output_number("/gb-12-5-genes", 12), Some(5));
+        assert_eq!(output_number("gb-12-40-alignments", 12), Some(40));
+        assert_eq!(output_number("/gb-123-5-genes", 12), None);
+        assert_eq!(output_number("/gb-12-orphan-1", 12), None);
+        assert_eq!(output_number("/gb-12-5", 12), None);
+        assert_eq!(output_number("/gb-12-sentinel", 12), None);
     }
 
     /// The parent registers the child's outputs for cleanup as it forwards

@@ -193,7 +193,7 @@ pub struct Response {
     pub error: Option<String>,
 
     /// Per-tool output schema version; bumped on any breaking schema change.
-    /// Set by `dispatch` / `run_batch` after the tool succeeds.
+    /// Set by the front end (`frontend::respond`) when the batch succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
 

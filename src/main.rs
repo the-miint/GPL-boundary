@@ -383,8 +383,7 @@ fn run_worker(tool_name: &str) -> i32 {
         Ok(v) => v,
         Err(e) => {
             let resp = Response::error(format!("worker '{tool_name}': invalid config JSON: {e}"));
-            let _ = write_response(&mut stdout, &resp);
-            return 1;
+            return refuse_first_batch(&mut reader, &mut stdout, resp);
         }
     };
 
@@ -395,13 +394,9 @@ fn run_worker(tool_name: &str) -> i32 {
                 "worker '{tool_name}': tool does not support streaming; \
                  cannot run as a subprocess worker"
             ));
-            let _ = write_response(&mut stdout, &resp);
-            return 1;
+            return refuse_first_batch(&mut reader, &mut stdout, resp);
         }
-        Err(resp) => {
-            let _ = write_response(&mut stdout, &resp);
-            return 1;
-        }
+        Err(resp) => return refuse_first_batch(&mut reader, &mut stdout, resp),
     };
 
     // Counts batches actually run against this resident context. Used to set
@@ -454,18 +449,45 @@ fn run_worker(tool_name: &str) -> i32 {
         if write_response(&mut stdout, &response).is_err() {
             break;
         }
-        // Note: the worker's *own* output shm is registered for cleanup in
-        // ShmWriter::new and deregistered after the response is written.
-        // The deregister happens in the parent's session loop for
-        // in-process tools — for subprocess workers, we deregister here
-        // because the parent never knows about the shm names directly
-        // (they live in this process's cleanup registry).
+        // This process registered its outputs (ShmWriter) and hands them
+        // on with the line: the parent's reader registers them in its own
+        // registry as it reads the line, and deregisters them after it has
+        // written the response to the caller. Between this write and that
+        // read neither process holds them; miint's PID-staleness sweep
+        // covers that window.
         deregister_outputs(&response);
     }
 
     // Drop ctx → C destroy runs → exit.
     drop(ctx);
     0
+}
+
+/// A worker that cannot serve its fingerprint answers the first batch with
+/// `error`, under that batch's id, and exits 1. The parent matches each
+/// response to its batch, and an answer written before the batch arrived
+/// would carry no id. Writes nothing if stdin ends first.
+fn refuse_first_batch(
+    reader: &mut impl BufRead,
+    stdout: &mut impl io::Write,
+    mut error: Response,
+) -> i32 {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return 1,
+            Ok(_) if line.trim().is_empty() => continue,
+            Ok(_) => break,
+        }
+    }
+    // An unreadable line still gets the error; the parent's reader gives it
+    // the id of the batch in flight
+    error.batch_id = serde_json::from_str::<serde_json::Value>(line.trim())
+        .ok()
+        .and_then(|batch| batch["batch_id"].as_u64());
+    let _ = write_response(stdout, &error);
+    1
 }
 
 fn spawn_stdin_reader(tx: Sender<Event>) -> thread::JoinHandle<()> {
@@ -587,11 +609,12 @@ fn write_response<W: io::Write>(writer: &mut W, response: &Response) -> Result<(
 ///
 /// For in-process tools, the parent created the shm via `ShmWriter`
 /// which registered it; the deregister here transfers ownership to
-/// miint. For subprocess workers, the *child* created the shm in its
-/// own process and ran the equivalent deregister there — the parent
-/// never knew the name in its own cleanup registry, so this call is a
-/// harmless no-op for those names. We do it unconditionally to keep
-/// the call site simple.
+/// miint. For subprocess workers, the *child* created the shm and
+/// deregistered it after writing its response line; the parent's reader
+/// thread registered each name in this process as it forwarded the line
+/// (`workers::subprocess_reader_main`), and the deregister here hands it
+/// to miint the same way. In the worker process itself (`run_worker`)
+/// it hands the names to the parent.
 fn deregister_outputs(response: &Response) {
     for shm_out in &response.shm_outputs {
         shm::deregister_cleanup(&shm_out.name);
