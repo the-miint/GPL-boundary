@@ -1173,6 +1173,29 @@ mod tests {
         assert_eq!(responses[0].batch_id, Some(4));
     }
 
+    /// A failed send answers its batch only if the batch is still in
+    /// flight: once the reader has drained it (the child died), the reader
+    /// answered it, and a second answer and a second decrement are wrong.
+    #[test]
+    fn test_a_failed_send_withdraws_its_batch_only_while_in_flight() {
+        let in_flight = |seq| InFlight {
+            seq,
+            batch_id: Some(seq),
+            received_at: None,
+            dispatched_at: Instant::now(),
+            metrics: false,
+        };
+        let queue = Mutex::new(std::collections::VecDeque::from([
+            in_flight(1),
+            in_flight(2),
+        ]));
+        assert!(withdraw(&queue, 2), "batch 2 is still in flight");
+        assert!(!withdraw(&queue, 2), "batch 2 was already withdrawn");
+        assert!(!withdraw(&queue, 3), "batch 3 was drained by the reader");
+        let left: Vec<u64> = queue.lock().unwrap().iter().map(|inf| inf.seq).collect();
+        assert_eq!(left, [1]);
+    }
+
     /// The crash sweep keeps a forwarded output by its number: only the
     /// child's own `gb-{pid}-{n}-{label}` names have one.
     #[test]

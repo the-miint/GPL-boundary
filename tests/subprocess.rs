@@ -983,10 +983,32 @@ fn test_subprocess_orphan_shm_swept_after_crash() {
     let _ = child.wait_with_output();
 }
 
+/// A bowtie2-align batch line whose index does not exist.
+fn bad_index_batch(batch_id: u64) -> String {
+    format!(
+        "{{\"tool\":\"bowtie2-align\",\"config\":{{\"index_path\":\"/nonexistent/idx\"}},\
+         \"shm_input\":\"/nonexistent-in\",\"shm_input_size\":8,\"batch_id\":{batch_id}}}\n"
+    )
+}
+
+/// Each answer is the context error under its own batch's id.
+fn assert_context_errors(answers: &[serde_json::Value], batch_ids: &[u64]) {
+    assert_eq!(answers.len(), batch_ids.len(), "{answers:?}");
+    for (answer, &batch_id) in answers.iter().zip(batch_ids) {
+        assert_eq!(answer["batch_id"].as_u64(), Some(batch_id), "{answer}");
+        assert_eq!(answer["success"].as_bool(), Some(false), "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("Index error"),
+            "{answer}"
+        );
+    }
+}
+
 /// A worker whose context fails to open (no index at `index_path`)
-/// answers the first batch with the error and that batch's id, then exits.
+/// answers every batch with the error, under that batch's id, until its
+/// stdin ends.
 #[test]
-fn test_a_worker_answers_its_first_batch_with_a_context_error() {
+fn test_a_worker_answers_every_batch_with_its_context_error() {
     let mut worker = Command::new(env!("CARGO_BIN_EXE_gpl-boundary"))
         .args(["--worker", "bowtie2-align"])
         .stdin(Stdio::piped())
@@ -999,55 +1021,36 @@ fn test_a_worker_answers_its_first_batch_with_a_context_error() {
         stdin
             .write_all(b"{\"index_path\":\"/nonexistent/idx\"}\n")
             .unwrap();
-        stdin
-            .write_all(
-                b"{\"tool\":\"bowtie2-align\",\"config\":{\"index_path\":\"/nonexistent/idx\"},\
-                  \"shm_input\":\"/nonexistent-in\",\"shm_input_size\":8,\"batch_id\":9}\n",
-            )
-            .unwrap();
+        stdin.write_all(bad_index_batch(9).as_bytes()).unwrap();
+        stdin.write_all(bad_index_batch(10).as_bytes()).unwrap();
     }
     drop(worker.stdin.take());
     let out = worker.wait_with_output().expect("worker wait");
     assert!(!out.status.success());
-    let lines = parse_lines(&out.stdout);
-    assert_eq!(lines.len(), 1, "{lines:?}");
-    assert_eq!(lines[0]["success"].as_bool(), Some(false), "{}", lines[0]);
-    assert!(
-        lines[0]["error"].as_str().unwrap().contains("Index error"),
-        "{}",
-        lines[0]
-    );
-    assert_eq!(lines[0]["batch_id"].as_u64(), Some(9), "{}", lines[0]);
+    assert_context_errors(&parse_lines(&out.stdout), &[9, 10]);
 }
 
-/// Through the daemon, a context error reaches the caller as the answer
-/// to the batch that opened the worker, under that batch's id.
+/// Through the daemon, a context error answers every batch sent to the
+/// worker, including ones sent before the first answer came back.
 #[test]
-fn test_subprocess_context_error_answers_its_batch() {
+fn test_subprocess_context_error_answers_every_batch() {
     let mut child = spawn_daemon();
     {
         let stdin = child.stdin.as_mut().unwrap();
         stdin.write_all(init_line().as_bytes()).unwrap();
-        stdin
-            .write_all(
-                b"{\"tool\":\"bowtie2-align\",\"config\":{\"index_path\":\"/nonexistent/idx\"},\
-                  \"shm_input\":\"/nonexistent-in\",\"shm_input_size\":8,\"batch_id\":9}\n",
-            )
-            .unwrap();
+        stdin.write_all(bad_index_batch(9).as_bytes()).unwrap();
+        stdin.write_all(bad_index_batch(10).as_bytes()).unwrap();
         stdin.write_all(b"{\"shutdown\":true}\n").unwrap();
     }
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("daemon wait");
     assert!(out.status.success());
     let lines = parse_lines(&out.stdout);
-    assert_eq!(lines.len(), 2, "the init reply, then batch 9's: {lines:?}");
-    let answer = &lines[1];
-    assert_eq!(answer["batch_id"].as_u64(), Some(9), "{answer}");
-    assert_eq!(answer["success"].as_bool(), Some(false), "{answer}");
     assert!(
-        answer["error"].as_str().unwrap().contains("Index error"),
-        "{answer}"
+        lines[0]["protocol_version"].is_u64(),
+        "the init reply: {lines:?}"
     );
+    assert_context_errors(&lines[1..], &[9, 10]);
 }
 
 /// The daemon's stdout as parsed lines, read on a thread, so a test can
