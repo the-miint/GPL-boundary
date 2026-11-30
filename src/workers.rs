@@ -27,7 +27,7 @@
 //! events in its main loop, which is what unlocks cross-fingerprint
 //! parallelism.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -38,6 +38,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::frontend;
 use crate::protocol::{BatchRequest, Response};
+use crate::shm;
 use crate::tools::{self, Runner};
 
 /// Channel the coordinator listens on for completed batch responses. Every
@@ -354,6 +355,9 @@ impl Worker for InProcessSlot {
 /// and, when the batch opted into metrics, computes the daemon-clock fields
 /// from the two timestamps. Pushed by `submit` at stdin-write time.
 struct InFlight {
+    /// This worker's submit number for the batch: identifies the entry
+    /// when a failed send withdraws it (`withdraw`).
+    seq: u64,
     batch_id: Option<u64>,
     /// Coordinator-receive time (from `BatchRequest.received_at`). `None` if
     /// the batch was never stamped. `dispatched_at - received_at` is the
@@ -380,12 +384,12 @@ struct InFlight {
 /// loaded-index reuse benefit (each child loads its index exactly once).
 ///
 /// Output shm names use the *child's* PID (`/gb-{child_pid}-...`), so
-/// miint's PID-staleness sweep correctly attributes orphans on a child
-/// crash.
+/// the parent's sweep after a child crash finds the child's orphans.
 pub struct SubprocessWorker {
     /// Pipe to the child's stdin. Wrapped so `close()` can drop it
-    /// (sending EOF) idempotently. Locked across each write, so two
-    /// submits from different threads cannot interleave their lines.
+    /// (sending EOF) idempotently. Locked across each queueing and write,
+    /// so two submits from different threads cannot interleave their lines
+    /// and queue in the order they write.
     stdin: Mutex<Option<ChildStdin>>,
     /// Reader thread join handle.
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -404,21 +408,24 @@ pub struct SubprocessWorker {
     /// Set when the reader thread observes EOF on the child's stdout
     /// (child crashed or exited unexpectedly). Once true, future
     /// `submit` calls emit error responses without trying to write to
-    /// the dead pipe. There is no auto-respawn: restarting gpl-boundary
-    /// recovers the fingerprint.
+    /// the dead pipe. Those answers do not refresh `last_used`, so the
+    /// registry evicts the worker once it has sat idle past
+    /// `worker_idle_ms`, and the fingerprint's next batch spawns a new child.
     fingerprint_dead: Arc<AtomicBool>,
     /// In-submission-order records of batches written to the child's stdin
     /// but not yet responded to. Pushed by `submit`, popped by the reader
     /// thread on each response (which also uses the timestamps to compute the
-    /// daemon-clock metrics fields). On a crash the reader drains the queue
-    /// and emits error responses for every still-pending `batch_id` so the
-    /// coordinator's drain loop can complete.
+    /// daemon-clock metrics fields). When the child's stdout ends (a crash,
+    /// or a close) the reader drains the queue and answers every batch
+    /// still in it, so the coordinator's drain loop can complete.
     in_flight_ids: Arc<Mutex<std::collections::VecDeque<InFlight>>>,
     /// Submitted batches not yet responded to. Incremented in `submit`
     /// before the stdin write; decremented by the reader thread *after*
     /// pushing the response onto `response_tx`. Read by the registry's
     /// eviction sweeper to enforce in-flight protection.
     in_flight: Arc<AtomicU32>,
+    /// The next submit's `InFlight::seq`.
+    next_seq: AtomicU64,
     tool_name: String,
 }
 
@@ -511,6 +518,7 @@ impl SubprocessWorker {
             fingerprint_dead,
             in_flight_ids,
             in_flight,
+            next_seq: AtomicU64::new(0),
             tool_name: tool_name.to_string(),
         })
     }
@@ -518,22 +526,20 @@ impl SubprocessWorker {
 
 /// Reader thread for a `SubprocessWorker`: parses NDJSON `Response` lines
 /// from the child's stdout and forwards them to the registry's
-/// `ResponseTx`. Exits on EOF.
+/// `ResponseTx`. Exits on EOF. `stdout` is any reader, so tests can feed
+/// it the child's lines.
 ///
-/// On normal shutdown (parent dropped the child's stdin) the loop sees
-/// EOF after the child finished its last batch, so `in_flight_ids` is
-/// empty and we just exit. On a crash the child dies mid-batch — the
-/// loop sees EOF with `in_flight_ids` non-empty. We drain that queue,
-/// emit an error response for every batch_id that will never get a
-/// real response, and best-effort sweep the child's orphan shm so
-/// miint's PID-staleness sweep has less to do.
+/// When the child's stdout ends, every batch still queued is answered
+/// with an error, and a crash (as opposed to the parent's close) marks the
+/// fingerprint dead and sweeps the child's segments no response named:
+/// see the comment after the loop.
 ///
 /// `in_flight` is decremented *after* pushing the response, mirroring
 /// `worker_thread_main` — the registry's eviction sweeper must never
 /// observe `in_flight == 0` while a response is still in transit.
 #[allow(clippy::too_many_arguments)]
 fn subprocess_reader_main(
-    stdout: std::process::ChildStdout,
+    stdout: impl Read,
     response_tx: ResponseTx,
     tool_name: String,
     in_flight: Arc<AtomicU32>,
@@ -544,6 +550,12 @@ fn subprocess_reader_main(
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
+    // The largest output number `{n}` (`shm::output_number`) among the
+    // outputs forwarded responses named. The child runs one batch at a
+    // time (`run_worker`) and numbers its outputs from one process-wide
+    // counter (`shm::output_shm_name`), so an output numbered above it is
+    // one no response named: the crash sweep relies on this.
+    let mut max_forwarded_output: Option<u32> = None;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -553,11 +565,6 @@ fn subprocess_reader_main(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let mut resp = serde_json::from_str::<Response>(trimmed).unwrap_or_else(|e| {
-                    Response::error(format!(
-                        "Worker '{tool_name}' produced malformed response: {e}"
-                    ))
-                });
                 // Pop the matching in-flight record from the front. The child
                 // processes batches serially so responses arrive in submission
                 // order; pop_front matches the response to its sender.
@@ -565,6 +572,17 @@ fn subprocess_reader_main(
                     .lock()
                     .expect("in_flight_ids mutex")
                     .pop_front();
+                let mut resp = serde_json::from_str::<Response>(trimmed).unwrap_or_else(|e| {
+                    Response::error(format!(
+                        "Worker '{tool_name}' produced malformed response: {e}"
+                    ))
+                });
+                // The line answers the batch in flight: one the parent could
+                // not read, or a context error the child sent without an id,
+                // still goes back under that batch's id
+                if resp.batch_id.is_none() {
+                    resp.batch_id = inflight.as_ref().and_then(|inf| inf.batch_id);
+                }
                 // Stamp the daemon-observed clocks onto the worker's metrics
                 // object (the worker leaves them None). Only when the batch
                 // opted in AND the worker actually produced metrics.
@@ -585,6 +603,13 @@ fn subprocess_reader_main(
                         }
                     }
                 }
+                // Hold the outputs for cleanup until main.rs has written the
+                // response (CLAUDE.md, "Cleanup registry")
+                for output in &resp.shm_outputs {
+                    shm::register_for_cleanup(&output.name);
+                    max_forwarded_output =
+                        max_forwarded_output.max(shm::output_number(&output.name, child_pid));
+                }
                 let send_result = response_tx.send(resp);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
                 if send_result.is_err() {
@@ -595,17 +620,14 @@ fn subprocess_reader_main(
         }
     }
 
-    // EOF or read error. Distinguish a parent-initiated graceful
-    // shutdown (parent dropped stdin, set `closed`) from a real crash
-    // (child died of its own accord with `closed == false`):
-    //
-    // - Graceful: nothing to do. Any pending batch_ids in flight will
-    //   be drained by the coordinator's session-end drain loop; the
-    //   parent's close() blocks on this thread's join.
-    // - Crash: mark fingerprint_dead so future submits fail fast,
-    //   emit error responses for every still-pending batch_id (the
-    //   coordinator's drain loop counts on these landing), and sweep
-    //   the child's orphan shm.
+    // EOF or read error. Every batch still queued gets an error answer
+    // (the coordinator's drain loop counts on one per batch, and a failed
+    // send in `submit` leaves its batch to us once we have taken it). Then
+    // tell a parent-initiated close (the parent dropped stdin and set
+    // `closed`: an eviction or shutdown, whose `close()` joins this
+    // thread) from a crash (the child died with `closed == false`): a
+    // crash marks the fingerprint dead, so later submits fail fast, and
+    // sweeps the child's segments that no forwarded response named.
     let was_closed_by_parent = closed.load(Ordering::Acquire);
     let pending: Vec<InFlight> = {
         let mut q = in_flight_ids.lock().expect("in_flight_ids mutex");
@@ -613,38 +635,32 @@ fn subprocess_reader_main(
     };
     if !was_closed_by_parent {
         fingerprint_dead.store(true, Ordering::Release);
-        for inf in pending {
-            let mut r = Response::error(format!(
+    }
+    for inf in pending {
+        let mut r = Response::error(if was_closed_by_parent {
+            format!("Worker '{tool_name}' was closed before it answered this batch")
+        } else {
+            format!(
                 "Worker '{tool_name}' subprocess (pid {child_pid}) exited \
-                 unexpectedly mid-batch; restart gpl-boundary to recover \
-                 this fingerprint"
-            ));
-            r.batch_id = inf.batch_id;
-            let _ = response_tx.send(r);
-            in_flight.fetch_sub(1, Ordering::AcqRel);
-        }
-        sweep_orphan_shm_for_pid(child_pid);
-    } else {
-        // Graceful EOF: the reader consumed every response line before the
-        // child exited on stdin-EOF, so nothing should remain in flight. A
-        // non-empty queue here means a response went missing — a bug, not a
-        // normal state — which would leave `in_flight` positive and wedge the
-        // eviction sweeper. Catch it in debug/test builds; in release the
-        // worker is being torn down anyway, so we don't panic the reader.
-        debug_assert!(
-            pending.is_empty(),
-            "graceful shutdown left {} batch(es) unanswered in flight",
-            pending.len()
-        );
+                 unexpectedly mid-batch"
+            )
+        });
+        r.batch_id = inf.batch_id;
+        let _ = response_tx.send(r);
+        in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+    if !was_closed_by_parent {
+        sweep_orphan_shm_for_pid(child_pid, max_forwarded_output);
     }
 }
 
 /// Best-effort orphan-shm sweep for a dead worker subprocess. On Linux,
 /// POSIX shm names map onto `/dev/shm/<name>` files; we readdir the
-/// directory and unlink anything matching `gb-{child_pid}-*`. macOS
-/// has no analogous filesystem view of POSIX shm, so we skip — miint's
-/// PID-staleness sweep is the remaining safety net there.
-fn sweep_orphan_shm_for_pid(child_pid: u32) {
+/// directory and unlink anything matching `gb-{child_pid}-*`, except
+/// the outputs a forwarded response named (output number at most
+/// `max_forwarded_output`): those are the caller's to read and unlink.
+/// macOS has no filesystem view of POSIX shm, so there the orphans stay.
+fn sweep_orphan_shm_for_pid(child_pid: u32, max_forwarded_output: Option<u32>) {
     #[cfg(target_os = "linux")]
     {
         let prefix = format!("gb-{child_pid}-");
@@ -657,18 +673,35 @@ fn sweep_orphan_shm_for_pid(child_pid: u32) {
                 Ok(n) => n,
                 Err(_) => continue,
             };
-            if name.starts_with(&prefix) {
-                if let Ok(c) = std::ffi::CString::new(format!("/{name}")) {
-                    unsafe {
-                        libc::shm_unlink(c.as_ptr());
-                    }
+            if !name.starts_with(&prefix) {
+                continue;
+            }
+            let answered = shm::output_number(&name, child_pid)
+                .is_some_and(|n| max_forwarded_output.is_some_and(|max| n <= max));
+            if answered {
+                continue;
+            }
+            if let Ok(c) = std::ffi::CString::new(format!("/{name}")) {
+                unsafe {
+                    libc::shm_unlink(c.as_ptr());
                 }
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = child_pid;
+        let _ = (child_pid, max_forwarded_output);
+    }
+}
+
+/// Remove the batch submitted as `seq` from the in-flight queue, if it is
+/// still there. False means the reader took it, and the reader answers
+/// every batch it takes.
+fn withdraw(in_flight_ids: &Mutex<std::collections::VecDeque<InFlight>>, seq: u64) -> bool {
+    let mut queue = in_flight_ids.lock().expect("in_flight_ids mutex");
+    match queue.iter().position(|inf| inf.seq == seq) {
+        Some(i) => queue.remove(i).is_some(),
+        None => false,
     }
 }
 
@@ -685,12 +718,13 @@ impl Worker for SubprocessWorker {
         }
 
         if self.fingerprint_dead.load(Ordering::Acquire) {
-            // The reader thread observed the child crash. There is no
-            // auto-respawn, so every later submit fails fast until the
-            // daemon restarts.
+            // The reader thread observed the child crash. Fail fast without
+            // refreshing `last_used`, so the worker is evicted once idle and
+            // a later batch spawns a new child.
             let mut r = Response::error(format!(
-                "Worker for tool '{}' is dead (subprocess crashed); \
-                 restart gpl-boundary to recover this fingerprint",
+                "Worker for tool '{}' is dead (subprocess crashed); it is \
+                 evicted once idle past worker_idle_ms (these errors don't \
+                 count as use), and the next batch then starts a new one",
                 self.tool_name
             ));
             r.batch_id = batch.batch_id;
@@ -709,31 +743,32 @@ impl Worker for SubprocessWorker {
         };
 
         self.last_used_ms.store(now_epoch_ms(), Ordering::Relaxed);
-        // Order of bookkeeping: increment in_flight, push the batch_id
-        // for the reader thread to match against, then write to stdin.
-        // If the write fails, undo both. This ordering means the
-        // reader thread always finds the batch_id in the queue when a
-        // response (or a crash drain) processes it.
+        // Raise in_flight and queue the batch before writing its line, so
+        // the reader always finds it queued when its answer (or a drain)
+        // comes. Queue and write under the stdin lock: two threads
+        // submitting to this worker (the coordinator, the sweeper's pending
+        // flush) then queue in the order they write, which is the order the
+        // reader matches answers in.
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let batch_id = batch.batch_id;
-        let inflight = InFlight {
-            batch_id,
-            received_at: batch.received_at,
-            // Stamped here, immediately before the stdin write below, so
-            // t_worker_ms measures from hand-off to the child.
-            dispatched_at: Instant::now(),
-            metrics: batch.metrics,
-        };
-        self.in_flight_ids
-            .lock()
-            .expect("in_flight_ids mutex")
-            .push_back(inflight);
-
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let send_result = {
             let mut guard = self
                 .stdin
                 .lock()
                 .expect("SubprocessWorker stdin mutex poisoned");
+            self.in_flight_ids
+                .lock()
+                .expect("in_flight_ids mutex")
+                .push_back(InFlight {
+                    seq,
+                    batch_id,
+                    received_at: batch.received_at,
+                    // Stamped here, immediately before the stdin write below,
+                    // so t_worker_ms measures from hand-off to the child.
+                    dispatched_at: Instant::now(),
+                    metrics: batch.metrics,
+                });
             match guard.as_mut() {
                 Some(stdin) => stdin
                     .write_all(line.as_bytes())
@@ -746,15 +781,13 @@ impl Worker for SubprocessWorker {
             }
         };
 
+        // The child never got this batch: answer it here if it is still
+        // queued. A write fails once the child has exited or the worker was
+        // closed, and the reader may have taken the batch first.
         if let Err(e) = send_result {
-            // Roll back: pop the batch_id we just pushed (it's at the
-            // back, not the front, so we use pop_back). The reader
-            // thread will never see a response for this batch since
-            // the write failed.
-            self.in_flight_ids
-                .lock()
-                .expect("in_flight_ids mutex")
-                .pop_back();
+            if !withdraw(&self.in_flight_ids, seq) {
+                return;
+            }
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
             let mut r = Response::error(format!(
                 "Failed to send batch to worker '{}': {e}",
@@ -1075,5 +1108,165 @@ mod tests {
             "Expected 'closed' error, got: {:?}",
             response.error
         );
+    }
+
+    /// A queue entry for a batch submitted as `seq`.
+    fn queued(seq: u64, batch_id: Option<u64>) -> InFlight {
+        InFlight {
+            seq,
+            batch_id,
+            received_at: None,
+            dispatched_at: Instant::now(),
+            metrics: false,
+        }
+    }
+
+    /// Feed a subprocess worker's reader the child's stdout `lines`, with
+    /// `batch_ids` in flight in that order, as a worker the parent closed,
+    /// and return what it forwarded. Checks `in_flight` returned to zero:
+    /// every batch was answered.
+    fn forwarded(lines: &str, batch_ids: &[Option<u64>], child_pid: u32) -> Vec<Response> {
+        let (response_tx, response_rx) = make_response_channel();
+        let in_flight = Arc::new(AtomicU32::new(batch_ids.len() as u32));
+        let queue = (0..)
+            .zip(batch_ids)
+            .map(|(seq, &batch_id)| queued(seq, batch_id))
+            .collect::<std::collections::VecDeque<_>>();
+        let queue = Arc::new(Mutex::new(queue));
+        subprocess_reader_main(
+            lines.as_bytes(),
+            response_tx,
+            "child-tool".to_string(),
+            Arc::clone(&in_flight),
+            Arc::clone(&queue),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            child_pid,
+        );
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        response_rx.try_iter().collect()
+    }
+
+    /// A line the parent cannot parse is still the answer to the batch in
+    /// flight: the error carries that batch's id.
+    #[test]
+    fn test_a_malformed_child_response_keeps_its_batch_id() {
+        let responses = forwarded("not json\n", &[Some(7)], 0);
+        assert_eq!(responses.len(), 1);
+        let response = &responses[0];
+        assert!(!response.success);
+        assert!(
+            (response.error.as_deref()).is_some_and(|e| e.contains("malformed response")),
+            "{:?}",
+            response.error
+        );
+        assert_eq!(response.batch_id, Some(7));
+    }
+
+    /// A response the child sent without a batch id (its context failed to
+    /// open) answers the batch in flight, and carries that batch's id.
+    #[test]
+    fn test_a_child_response_without_a_batch_id_answers_the_batch_in_flight() {
+        let line = r#"{"success":false,"error":"Index error"}"#;
+        let responses = forwarded(&format!("{line}\n"), &[Some(4)], 0);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].error.as_deref(), Some("Index error"));
+        assert_eq!(responses[0].batch_id, Some(4));
+    }
+
+    /// A failed send answers its batch only if the batch is still in
+    /// flight: once the reader has drained it (the child died), the reader
+    /// answered it, and a second answer and a second decrement are wrong.
+    #[test]
+    fn test_a_failed_send_withdraws_its_batch_only_while_in_flight() {
+        let queue = Mutex::new(std::collections::VecDeque::from([
+            queued(1, Some(1)),
+            queued(2, Some(2)),
+        ]));
+        assert!(withdraw(&queue, 2), "batch 2 is still in flight");
+        assert!(!withdraw(&queue, 2), "batch 2 was already withdrawn");
+        assert!(!withdraw(&queue, 3), "batch 3 was drained by the reader");
+        let left: Vec<u64> = queue.lock().unwrap().iter().map(|inf| inf.seq).collect();
+        assert_eq!(left, [1]);
+    }
+
+    /// A worker closed with a batch still queued (a submit racing the
+    /// eviction's `close`, or a wedged child killed at shutdown) still
+    /// answers it: a failed send leaves the answer to the reader once the
+    /// reader has taken the batch.
+    #[test]
+    fn test_a_closed_worker_answers_a_batch_left_in_flight() {
+        let responses = forwarded("", &[Some(8)], 0);
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert!(!responses[0].success);
+        assert_eq!(responses[0].batch_id, Some(8));
+    }
+
+    /// A send that fails while its batch is still queued (the child has
+    /// exited and the reader has not drained the queue yet) answers the
+    /// batch once, and `in_flight` returns to zero.
+    #[test]
+    fn test_a_failed_send_answers_its_batch_once() {
+        let mut exited = Command::new("true")
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn true");
+        let stdin = exited.stdin.take();
+        exited.wait().expect("true exits");
+        let (response_tx, response_rx) = make_response_channel();
+        let worker = SubprocessWorker {
+            stdin: Mutex::new(stdin),
+            reader: Mutex::new(None),
+            child: Mutex::new(None),
+            child_pid: 0,
+            response_tx,
+            last_used_ms: AtomicU64::new(0),
+            closed: Arc::new(AtomicBool::new(false)),
+            fingerprint_dead: Arc::new(AtomicBool::new(false)),
+            in_flight_ids: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            in_flight: Arc::new(AtomicU32::new(0)),
+            next_seq: AtomicU64::new(0),
+            tool_name: "child-tool".to_string(),
+        };
+        worker.submit(BatchRequest {
+            tool: "child-tool".to_string(),
+            config: serde_json::json!({}),
+            shm_input: "/gb-does-not-exist".to_string(),
+            shm_input_size: 0,
+            batch_id: Some(5),
+            metrics: false,
+            received_at: None,
+        });
+        let responses: Vec<Response> = response_rx.try_iter().collect();
+        assert_eq!(responses.len(), 1, "{responses:?}");
+        assert_eq!(responses[0].batch_id, Some(5));
+        assert!(
+            (responses[0].error.as_deref()).is_some_and(|e| e.contains("Failed to send batch")),
+            "{:?}",
+            responses[0].error
+        );
+        assert_eq!(worker.in_flight(), 0);
+        assert!(worker.in_flight_ids.lock().unwrap().is_empty());
+    }
+
+    /// The parent registers the child's outputs for cleanup as it forwards
+    /// them, so a signal before main.rs writes the response unlinks them;
+    /// main.rs deregisters them after the write.
+    #[test]
+    fn test_a_forwarded_child_output_stays_registered_until_written() {
+        let _lock = crate::shm::REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The child's name; pid 0 is never a process, so nothing is unlinked
+        let name = "/gb-0-5-fwd";
+        let line = format!(
+            r#"{{"success":true,"batch_id":3,"shm_outputs":[{{"name":"{name}","label":"fwd","size":8}}]}}"#
+        );
+        let responses = forwarded(&format!("{line}\n"), &[Some(3)], 0);
+        let registered = crate::shm::is_registered(name);
+        crate::shm::deregister_cleanup(name);
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].shm_outputs[0].name, name);
+        assert!(registered, "{name} was forwarded unregistered");
     }
 }

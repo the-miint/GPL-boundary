@@ -2,9 +2,8 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-/// Top-level NDJSON message on stdin, in its final-shape envelope so the
-/// protocol is cut once and Phase 4's per-(tool, config) routing slots in
-/// without another break.
+/// Top-level NDJSON message on stdin. Every batch carries its own
+/// `(tool, config)`, which the registry routes per fingerprint.
 ///
 /// Wire form (one JSON object per line):
 /// - `{"init": {...}}` — required first message; sets session-wide knobs
@@ -33,16 +32,16 @@ pub struct InitParams {
     /// Default 60_000.
     #[serde(default)]
     pub idle_timeout_ms: Option<u64>,
-    /// Phase 4: total subprocess worker budget across all fingerprints.
+    /// Total subprocess worker budget across all fingerprints.
     #[serde(default)]
     pub max_workers: Option<usize>,
-    /// Phase 4: per-fingerprint worker cap.
+    /// Per-fingerprint worker cap.
     #[serde(default)]
     pub workers_per_fingerprint: Option<usize>,
-    /// Phase 4: idle workers to keep warm.
+    /// Idle workers to keep warm.
     #[serde(default)]
     pub max_idle_workers: Option<usize>,
-    /// Phase 4: per-worker idle deadline (ms).
+    /// Per-worker idle deadline (ms).
     #[serde(default)]
     pub worker_idle_ms: Option<u64>,
 }
@@ -142,12 +141,12 @@ pub struct BatchMetrics {
 
     /// Daemon-observed dispatch queue time (batch received → written to the
     /// worker's stdin), ms. Set by the parent's reader thread; `None` until
-    /// then (and on the worker's own copy). Populated in Phase 3.
+    /// then (and on the worker's own copy).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t_dispatch_ms: Option<u64>,
     /// Daemon-observed worker portion (stdin write → response read), ms.
     /// Cross-checks `worker_wall_ms`. Set by the parent's reader thread;
-    /// `None` until then. Populated in Phase 3.
+    /// `None` until then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub t_worker_ms: Option<u64>,
 }
@@ -193,7 +192,7 @@ pub struct Response {
     pub error: Option<String>,
 
     /// Per-tool output schema version; bumped on any breaking schema change.
-    /// Set by `dispatch` / `run_batch` after the tool succeeds.
+    /// Set by the front end (`frontend::respond`) when the batch succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema_version: Option<u32>,
 

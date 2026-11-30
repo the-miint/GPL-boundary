@@ -120,7 +120,7 @@ Only rules whose trigger appears in the diff can fire.
 | An Arrow schema or `RecordBatch` built in `src/tools/**` | R2, R5 |
 | `#[repr(C)]`, `extern "C"`, `unsafe`, `CString` / `CStr`, a C library's create, destroy or free call | R3 |
 | A `StreamingContext` or a `Drop` impl | R3, R4, R5 |
-| `src/shm.rs`, `src/arrow_ipc.rs`, `ShmWriter` / `ShmOutputs`, cleanup register or deregister, a signal handler | R4, R3 |
+| `src/shm.rs`, `src/arrow_ipc.rs`, `ShmWriter` / `ShmOutputs`, cleanup register or deregister, a signal handler, a crash sweep | R4, R3 |
 | `src/frontend.rs`, `Runner` / `open` in `src/tools/mod.rs` | R4, R2, R5 |
 | A `GplTool` impl, a `ToolOutput` built in `src/tools/**`, a tool's input reader | R4, R5 |
 | `src/registry.rs`, `src/workers.rs`, a thread, `Mutex` / `Arc` / an atomic / a channel | R3, R1 |
@@ -200,6 +200,7 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 - **Process-wide state goes to a subprocess.** A library with process-wide mutable state (bowtie2's alignment mutex) runs one fingerprint per subprocess worker, not as concurrent in-process contexts (`CLAUDE.md`, "Per-fingerprint dispatch").
 - **`Send` and `Sync` are justified.** An `unsafe impl` states which property of the C library makes it hold.
 - **Exception paths through coordination.** Code that marks a worker busy, dead or evicted, or parks a caller on a channel or condition, restores the state and wakes the waiter on every exit, an error or a child's crash included. Name the exit and what it strands.
+- **Every answer carries its batch's id.** The response to a batch carries its `batch_id` on every path: a line from a subprocess worker the parent cannot parse, an error the worker sends because its context did not open, and a crash's error responses. The caller matches responses to batches by id; an answer without one strands its batch.
 
 ### R4 — Shared memory and zero-copy [strong]
 
@@ -207,7 +208,8 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 
 - **Tools are transport-free.** A module under `src/tools/` takes its input as record batches and returns a `ToolOutput`; it never names shared memory or `arrow_ipc` (`frontend::tests::test_tool_modules_are_transport_free` scans for both). Mapping, decoding and writing segments belong to `src/frontend.rs`.
 - **Outputs own their memory; input is not kept.** An output batch owns its buffers: the tool copies out of C memory before the library frees it, so no `Buffer::from_custom_allocation` over C memory appears in a tool. A tool or a streaming context does not keep an input batch, or a column or slice of one, past the call: natively each one is a view of the input mapping.
-- **Register at create; deregister after the stdout write.** An output segment is registered for cleanup when it is created (`ShmWriter`) and deregistered in `src/main.rs` only after the response naming it has been written, never by a tool or the front end (a failed batch's segments leave the registry as `ShmOutputs` unlinks them). A deregister earlier than that leaks the segment if a signal lands between the two.
+- **Register at create; deregister after the stdout write.** An output segment is registered for cleanup when it is created (`ShmWriter`) and deregistered in `src/main.rs` only after the response naming it has been written, never by a tool or the front end (a failed batch's segments leave the registry as `ShmOutputs` unlinks them). A deregister earlier than that leaks the segment if a signal lands between the two. A subprocess worker's outputs follow the same rule in two steps: the child deregisters them after writing its response line, and the parent's reader registers each one as it forwards the line, until `src/main.rs` writes the response.
+- **A crash sweep spares what a response named.** After a subprocess worker dies, the segments a forwarded response named are the caller's to read and unlink; the sweep of the child's `/gb-{child_pid}-*` names unlinks only the rest.
 - **Unlink on signal; `finish`, not `mem::forget`.** The SIGINT and SIGTERM handlers unlink everything registered; a segment handed to the caller is released with `ShmWriter::finish`, which unmaps and closes it without unlinking.
 - **`ShmOutputs` is all or none.** The front end writes every output of a batch through `ShmOutputs`, and `into_vec` is called only when the response takes the segments; a failed batch leaves no segment behind.
 - **Sizes come from the protocol.** A reader maps the byte count the protocol carries, never `fstat`; a writer calls `ftruncate` once (Darwin refuses a second).

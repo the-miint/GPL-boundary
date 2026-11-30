@@ -57,9 +57,19 @@ per-fingerprint order).
 **Crash handling**: if a subprocess child exits unexpectedly (segfault,
 OOM kill), the parent's reader thread surfaces an error response for the
 in-flight batch, marks the fingerprint dead so subsequent same-fingerprint
-batches fail fast, and best-effort sweeps any orphan
-`/dev/shm/gb-{child_pid}-*` segments. Distinct fingerprints are unaffected;
-no auto-respawn — restart gpl-boundary to recover the dead fingerprint.
+batches fail fast, and best-effort sweeps the child's
+`/dev/shm/gb-{child_pid}-*` segments that no forwarded response named
+(Linux; the outputs of a batch the child answered are the caller's).
+Distinct fingerprints are unaffected. The dead worker's fail-fast answers
+don't count as use, so it is evicted once it has sat idle past
+`worker_idle_ms`, and the fingerprint's next batch spawns a new child. A
+child whose context does not open (a bad `index_path`) is not a crash:
+it answers every batch with the error, under that batch's `batch_id`;
+those answers do count as use, so a caller that keeps sending gets the
+same answer until it pauses past `worker_idle_ms` and the next batch's
+new child tries again. A child's response line the parent cannot parse
+is still answered under the in-flight batch's `batch_id`, and a batch
+still queued when a worker is closed is answered with an error.
 In an in-process worker, a batch whose handling panics (decode, tool call
 or output write) is answered with an error; a streaming context is dropped,
 so later same-fingerprint batches fail fast until the worker sits idle past
@@ -86,16 +96,27 @@ This is the most important part of the architecture to understand.
 ### Signal handling
 
 gpl-boundary installs signal handlers for SIGINT and SIGTERM that unlink any
-output shm it has created. This prevents leaks on graceful termination.
+output shm it holds: the ones it created, and in the daemon a subprocess
+worker's outputs it has read from the child but not yet written to miint.
+This prevents leaks on graceful termination.
 
 **SIGKILL cannot be trapped.** The PID-based naming convention
-(`/gb-{pid}-{n}-{label}`) lets miint detect and clean up stale segments
-by checking if the PID is still alive.
+(`/gb-{pid}-{n}-{label}`) would let miint detect and clean up stale
+segments by checking if the PID is still alive, but miint does not sweep
+`gb-` names yet: a SIGKILL'd daemon's segments stay until reboot, and so
+do segments in any window the cleanup registry does not cover.
 
 ### Cleanup registry
 
 - `shm::register_for_cleanup(name)` -- called when output shm is created
-  (inside `arrow_ipc::ShmWriter::new_with_capacity`, before `shm_open`)
+  (inside `arrow_ipc::ShmWriter::new_with_capacity`, before `shm_open`),
+  and in the daemon by a subprocess worker's reader thread for each output
+  a child's response names, as it forwards the response. The child
+  deregisters it after writing its line (in `run_worker`), and `main.rs`
+  deregisters it after writing the response to miint, as for its own
+  outputs. Between the child's deregister and the reader's register
+  neither process holds it: a SIGTERM to the daemon then leaves it
+  behind (see "Signal handling").
 - `shm::deregister_cleanup(name)` -- called in `main.rs` **after** the JSON
   response naming the segment has been written to stdout (never by a tool
   or the front end). A segment a failed batch wrote leaves the registry when
