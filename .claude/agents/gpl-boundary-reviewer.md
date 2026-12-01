@@ -115,7 +115,7 @@ Only rules whose trigger appears in the diff can fire.
 
 | Diff touches… | Rules |
 |---|---|
-| `src/protocol.rs`, request dispatch in `src/main.rs`, the init reply | R2, R8 |
+| `src/protocol.rs`, request dispatch in `src/daemon.rs`, the init reply | R2, R8 |
 | `describe()`, a config parser, a version constant, `test_describe_version_landmarks` | R2, R5 |
 | An Arrow schema or `RecordBatch` built in `src/tools/**` | R2, R5 |
 | `#[repr(C)]`, `extern "C"`, `unsafe`, `CString` / `CStr`, a C library's create, destroy or free call | R3 |
@@ -208,7 +208,7 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 
 - **Tools are transport-free.** A module under `src/tools/` takes its input as record batches and returns a `ToolOutput`; it never names shared memory or `arrow_ipc` (`frontend::tests::test_tool_modules_are_transport_free` scans for both). Mapping, decoding and writing segments belong to `src/frontend.rs`.
 - **Outputs own their memory; input is not kept.** An output batch owns its buffers: the tool copies out of C memory before the library frees it, so no `Buffer::from_custom_allocation` over C memory appears in a tool. A tool or a streaming context does not keep an input batch, or a column or slice of one, past the call: natively each one is a view of the input mapping.
-- **Register at create; deregister after the stdout write.** An output segment is registered for cleanup when it is created (`ShmWriter`) and deregistered in `src/main.rs` only after the response naming it has been written, never by a tool or the front end (a failed batch's segments leave the registry as `ShmOutputs` unlinks them). A deregister earlier than that leaks the segment if a signal lands between the two. A subprocess worker's outputs follow the same rule in two steps: the child deregisters them after writing its response line, and the parent's reader registers each one as it forwards the line, until `src/main.rs` writes the response.
+- **Register at create; deregister after the stdout write.** An output segment is registered for cleanup when it is created (`ShmWriter`) and deregistered in `src/daemon.rs` only after the response naming it has been written, never by a tool or the front end (a failed batch's segments leave the registry as `ShmOutputs` unlinks them). A deregister earlier than that leaks the segment if a signal lands between the two. A subprocess worker's outputs follow the same rule in two steps: the child deregisters them after writing its response line, and the parent's reader registers each one as it forwards the line, until `src/daemon.rs` writes the response.
 - **A crash sweep spares what a response named.** After a subprocess worker dies, the segments a forwarded response named are the caller's to read and unlink; the sweep of the child's `/gb-{child_pid}-*` names unlinks only the rest.
 - **Unlink on signal; `finish`, not `mem::forget`.** The SIGINT and SIGTERM handlers unlink everything registered; a segment handed to the caller is released with `ShmWriter::finish`, which unmaps and closes it without unlinking.
 - **`ShmOutputs` is all or none.** The front end writes every output of a batch through `ShmOutputs`, and `into_vec` is called only when the response takes the segments; a failed batch leaves no segment behind.

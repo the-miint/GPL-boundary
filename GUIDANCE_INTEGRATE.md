@@ -18,7 +18,7 @@ The reference integration is FastTree (`ext/fasttree/`, `build.rs`,
 | `src/tools/<tool>.rs` | **New file**: FFI bindings, Arrow schemas, `GplTool` impl, tests |
 | `src/tools/mod.rs` | Add `pub mod <tool>;` |
 
-You do **not** need to modify `main.rs`, `protocol.rs`, `frontend.rs`,
+You do **not** need to modify `main.rs`, `daemon.rs`, `protocol.rs`, `frontend.rs`,
 `arrow_ipc.rs`, `shm.rs`, or `Cargo.toml` (unless the tool requires new Rust
 dependencies). The `inventory` crate handles dispatch, introspection, and
 registry automatically.
@@ -578,7 +578,7 @@ per-shard parallelism for free. The four invariants miint relies on:
    serialized through one subprocess worker.** bowtie2's
    process-wide alignment mutex makes within-fingerprint parallelism
    pointless; the `workers_per_fingerprint` init knob is accepted but
-   has no effect for bowtie2 (`src/main.rs::eviction_config_from`
+   has no effect for bowtie2 (`src/daemon.rs::eviction_config_from`
    discards it).
 4. **Distinct `index_path` values → distinct fingerprints → distinct
    subprocess workers running in parallel.** This is the sharded

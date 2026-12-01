@@ -14,6 +14,31 @@ fn main() {
         build_bowtie2();
     }
     link_math();
+    if is_emscripten() {
+        link_emscripten();
+    }
+}
+
+/// Whether the target is WebAssembly through emscripten.
+fn is_emscripten() -> bool {
+    env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "emscripten"
+}
+
+/// Flags every C and C++ object needs on emscripten: WebAssembly exception
+/// handling, which Rust's standard library for this target is built with,
+/// so no object falls back to emscripten's JavaScript exceptions.
+fn emscripten_flags(build: &mut cc::Build) {
+    if is_emscripten() {
+        build.flag("-fwasm-exceptions");
+    }
+}
+
+/// Link flags every emscripten link of this crate needs: an 8 MB stack
+/// (emscripten's default of 64 KB is too small for these libraries; Prodigal's
+/// training.c has a 558 KB frame) and a heap that grows on demand.
+fn link_emscripten() {
+    println!("cargo:rustc-link-arg=-sSTACK_SIZE=8MB");
+    println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
 }
 
 /// Whether the cargo feature `name` (upper case, as cargo exports it) is on.
@@ -179,6 +204,7 @@ fn build_prodigal() {
             // digit.
             .flag("-ffp-contract=off")
             .warnings(false);
+        emscripten_flags(&mut build);
         build
     };
 

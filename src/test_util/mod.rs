@@ -22,6 +22,7 @@ use arrow::record_batch::RecordBatch;
 mod fasttree;
 #[cfg(feature = "prodigal")]
 mod prodigal;
+#[cfg(not(target_os = "emscripten"))]
 pub mod shm;
 
 #[cfg(feature = "fasttree")]

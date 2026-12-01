@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Build one tool family's unit tests for wasm32-unknown-emscripten and run
+# them under node.
+#
+# Usage: scripts/check-wasm.sh <variant>
+#   variant: prodigal | fasttree | bowtie2   (the cargo feature of that name)
+#
+# Needs on PATH: emcc from emsdk 6.0.9 (source <emsdk>/emsdk_env.sh first),
+# node 22.12 or later, and rustup with the 1.96.0 toolchain, its rust-src
+# component and the wasm32-unknown-emscripten target. These are the pins of
+# miint's own WebAssembly build; when miint moves one, it moves here.
+#
+# The flags that every link of this crate for emscripten needs are in
+# build.rs. The ones here are for the test binaries only: NODERAWFS gives
+# them the host's file system, so they read fixtures from the checkout, and
+# EXIT_RUNTIME makes the test harness's exit status node's.
+set -euo pipefail
+
+EMSDK_VERSION=6.0.9
+RUST_TOOLCHAIN=1.96.0
+NODE_MIN_MAJOR=22
+NODE_MIN_MINOR=12
+TARGET=wasm32-unknown-emscripten
+VARIANTS="prodigal fasttree bowtie2"
+
+die() {
+    echo "check-wasm: $*" >&2
+    exit 1
+}
+
+variant=${1:-}
+case " $VARIANTS " in
+    *" $variant "*) ;;
+    *) die "usage: $0 <$(echo "$VARIANTS" | tr ' ' '|')>" ;;
+esac
+features=$variant
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+
+# The toolchain, as pinned
+command -v emcc >/dev/null || die "emcc not on PATH: source <emsdk>/emsdk_env.sh (emsdk $EMSDK_VERSION)"
+emcc_version=$(emcc --version | head -n 1)
+case "$emcc_version" in
+    *" $EMSDK_VERSION "*) ;;
+    *) die "emcc is not emsdk $EMSDK_VERSION: $emcc_version" ;;
+esac
+command -v rustup >/dev/null || die "rustup not on PATH"
+rustup run "$RUST_TOOLCHAIN" rustc --version >/dev/null 2>&1 ||
+    die "Rust $RUST_TOOLCHAIN not installed: rustup toolchain install $RUST_TOOLCHAIN"
+rustup +"$RUST_TOOLCHAIN" component list --installed | grep -qx 'rust-src' ||
+    die "rust-src missing: rustup +$RUST_TOOLCHAIN component add rust-src"
+rustup +"$RUST_TOOLCHAIN" target list --installed | grep -qx "$TARGET" ||
+    die "$TARGET missing: rustup +$RUST_TOOLCHAIN target add $TARGET"
+command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
+node_version=$(node -p 'process.versions.node')
+node_major=${node_version%%.*}
+node_minor=${node_version#*.}
+node_minor=${node_minor%%.*}
+if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
+    { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
+    die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
+fi
+
+# std is rebuilt with WebAssembly exceptions (-Zbuild-std), which a stable
+# toolchain allows only with RUSTC_BOOTSTRAP. The test binaries run under node.
+export RUSTC_BOOTSTRAP=1
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node
+rustflags="-Zemscripten-wasm-eh -Dwarnings"
+rustflags="$rustflags -Clink-arg=-sNODERAWFS=1 -Clink-arg=-sEXIT_RUNTIME=1"
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="$rustflags"
+
+cd "$root"
+exec cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
+    --target "$TARGET" --target-dir target/wasm \
+    --bin gpl-boundary --no-default-features --features "$features"

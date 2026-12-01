@@ -1,4 +1,4 @@
-.PHONY: build test test-scripts clean fmt clippy check check-features install-hooks
+.PHONY: build test test-scripts clean fmt clippy check check-features check-wasm install-hooks
 
 build:
 	cargo build
@@ -30,6 +30,17 @@ check-features:
 		echo "== $$f"; \
 		cargo clippy --all-targets --no-default-features --features $$f -- -D warnings || exit 1; \
 		cargo test --bin gpl-boundary --no-default-features --features $$f tools:: || exit 1; \
+	done
+
+# Each tool family's unit tests built for wasm32-unknown-emscripten and run
+# under node. Needs emsdk's emcc on PATH and the pinned Rust toolchain (see
+# scripts/check-wasm.sh).
+WASM_VARIANTS := prodigal
+
+check-wasm:
+	@for v in $(WASM_VARIANTS); do \
+		echo "== $$v"; \
+		scripts/check-wasm.sh $$v || exit 1; \
 	done
 
 clean:

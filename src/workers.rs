@@ -603,7 +603,7 @@ fn subprocess_reader_main(
                         }
                     }
                 }
-                // Hold the outputs for cleanup until main.rs has written the
+                // Hold the outputs for cleanup until daemon.rs has written the
                 // response (CLAUDE.md, "Cleanup registry")
                 for output in &resp.shm_outputs {
                     shm::register_for_cleanup(&output.name);
@@ -1252,8 +1252,8 @@ mod tests {
     }
 
     /// The parent registers the child's outputs for cleanup as it forwards
-    /// them, so a signal before main.rs writes the response unlinks them;
-    /// main.rs deregisters them after the write.
+    /// them, so a signal before daemon.rs writes the response unlinks them;
+    /// daemon.rs deregisters them after the write.
     #[test]
     fn test_a_forwarded_child_output_stays_registered_until_written() {
         let _lock = crate::shm::REGISTRY_TEST_LOCK

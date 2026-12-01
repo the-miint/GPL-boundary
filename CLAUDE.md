@@ -112,12 +112,12 @@ do segments in any window the cleanup registry does not cover.
   (inside `arrow_ipc::ShmWriter::new_with_capacity`, before `shm_open`),
   and in the daemon by a subprocess worker's reader thread for each output
   a child's response names, as it forwards the response. The child
-  deregisters it after writing its line (in `run_worker`), and `main.rs`
+  deregisters it after writing its line (in `run_worker`), and `daemon.rs`
   deregisters it after writing the response to miint, as for its own
   outputs. Between the child's deregister and the reader's register
   neither process holds it: a SIGTERM to the daemon then leaves it
   behind (see "Signal handling").
-- `shm::deregister_cleanup(name)` -- called in `main.rs` **after** the JSON
+- `shm::deregister_cleanup(name)` -- called in `daemon.rs` **after** the JSON
   response naming the segment has been written to stdout (never by a tool
   or the front end). A segment a failed batch wrote leaves the registry when
   `ShmOutputs` unlinks it.
@@ -204,7 +204,8 @@ SDK) and, on macOS, Homebrew's libomp for FastTree's OpenMP
 
 ```
 src/
-  main.rs            # Entry point: CLI flags, stdin JSON dispatch, shm deregister
+  main.rs            # Entry point: the module list; runs the daemon (a stub on WebAssembly)
+  daemon.rs          # Native daemon: CLI flags, stdin JSON dispatch, --worker mode, shm deregister
   frontend.rs        # Native front end: input segment → tool → output segments (respond)
   arrow_ipc.rs       # Arrow IPC over shm: map_shm + decode_stream (read), ShmWriter/ShmOutputs (write)
   protocol.rs        # Request/Response/ShmOutput JSON types (serde)
@@ -212,7 +213,8 @@ src/
   workers.rs         # Worker implementations: in-process slots and subprocess workers
   rusage.rs          # Per-batch worker telemetry (the opt-in metrics object)
   shm.rs             # POSIX shared memory, cleanup registry, signal handlers
-  test_util.rs       # Shared test helpers (cfg(test) only); test_util::shm for shm tests
+  test_util/         # Shared test helpers (cfg(test) only): output checks; prodigal.rs and
+                     # fasttree.rs fixtures (per family); shm.rs for shm tests (native only)
   tools/
     mod.rs           # GplTool/StreamingContext traits, ToolOutput, Runner + open, inventory registry
     fasttree.rs      # FastTree FFI bindings + GplTool impl + tests
