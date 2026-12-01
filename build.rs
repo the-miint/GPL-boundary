@@ -136,6 +136,14 @@ fn build_fasttree() {
 
     build.compile("fasttree_c");
 
+    // The library has no version function; its header defines the string.
+    let header = std::fs::read_to_string(dir.join("fasttree.h")).expect("read fasttree.h");
+    let version = (header.lines())
+        .find_map(|l| l.strip_prefix("#define FASTTREE_VERSION_STRING"))
+        .and_then(|rest| rest.split('"').nth(1))
+        .expect("fasttree.h defines FASTTREE_VERSION_STRING");
+    println!("cargo:rustc-env=FASTTREE_VERSION={version}");
+
     println!("cargo:rerun-if-changed=ext/fasttree/fasttree_core.c");
     println!("cargo:rerun-if-changed=ext/fasttree/fasttree_api.c");
     println!("cargo:rerun-if-changed=ext/fasttree/fasttree.h");

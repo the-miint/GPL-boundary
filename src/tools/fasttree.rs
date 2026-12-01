@@ -101,7 +101,8 @@ extern "C" {
 }
 
 const FASTTREE_OK: c_int = 0;
-const FASTTREE_VERSION: &str = "2.3.0";
+/// `FASTTREE_VERSION_STRING` from the library's header (build.rs).
+const FASTTREE_VERSION: &str = env!("FASTTREE_VERSION");
 
 /// C-callable log callback that writes messages to stderr.
 /// Passed as `log_callback` to fasttree when verbose mode is enabled.
@@ -243,9 +244,11 @@ fn output_schema() -> Schema {
 /// - `gamma`: bool → `gamma_log_lk`. Reports the gamma-rescaled
 ///   log-likelihood in `result.stats.gamma_log_lk` AND rescales all
 ///   branch lengths by the fitted gamma factor (the C library does
-///   the rescale unconditionally when this is set; see
-///   `fasttree_api.c:373-374`). Tree clade structure is unchanged;
-///   branch length numerics differ from a non-gamma run.
+///   the rescale whenever it fits the model; see
+///   `fasttree_api.c:369-378`). Tree clade structure is unchanged;
+///   branch length numerics differ from a non-gamma run. The model is
+///   fitted after ML NNI over the rate categories, so `gamma=true` with
+///   `noml=true`, `mlnni=0` or `cat=1` is a conflict.
 fn apply_json_to_config(
     config: &serde_json::Value,
     ft_config: &mut FastTreeConfig,
@@ -566,6 +569,24 @@ fn apply_json_to_config(
 
     // gamma
     if let Some(b) = config.get("gamma").and_then(|v| v.as_bool()) {
+        // FastTree fits the gamma model after ML NNI, over its rate
+        // categories; with ML NNI off or one category it reports -1, as
+        // when gamma is off.
+        let without = if noml {
+            Some(("noml=true", "ML NNI"))
+        } else if mlnni == Some(0) {
+            Some(("mlnni=0", "ML NNI"))
+        } else if ft_config.n_rate_cats == 1 {
+            Some(("cat=1", "more than one rate category"))
+        } else {
+            None
+        };
+        if let (true, Some((knob, needs))) = (b, without) {
+            return Err(format!(
+                "config conflict: gamma=true cannot be combined with {knob} \
+                 (the gamma model needs {needs})"
+            ));
+        }
         ft_config.gamma_log_lk = i32::from(b);
     }
 
@@ -890,7 +911,7 @@ impl GplTool for FastTreeTool {
                     name: "gamma",
                     param_type: "boolean",
                     default: serde_json::json!(false),
-                    description: "Report the gamma-rescaled log-likelihood in result.stats.gamma_log_lk AND rescale every branch length by the fitted gamma factor. Clade structure is unchanged; branch length numerics differ.",
+                    description: "Report the gamma-rescaled log-likelihood in result.stats.gamma_log_lk AND rescale every branch length by the fitted gamma factor. Clade structure is unchanged; branch length numerics differ. The model is fitted after ML NNI over the rate categories: refused with noml=true, mlnni=0 or cat=1.",
                     allowed_values: vec![],
                 },
             ],
@@ -2932,6 +2953,19 @@ mod tests {
         assert_eq!(cfg.fastest, 0);
     }
 
+    /// The version reported is the library's, as its header defines it.
+    #[test]
+    fn test_version_is_the_librarys() {
+        let header = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/ext/fasttree/fasttree.h"
+        ));
+        let define = (header.lines())
+            .find(|l| l.starts_with("#define FASTTREE_VERSION_STRING"))
+            .unwrap();
+        assert_eq!(FastTreeTool.version(), define.split('"').nth(1).unwrap());
+    }
+
     // === gamma ===
 
     /// `gamma=true` flips `cfg.gamma_log_lk = 1`. Topology is
@@ -2946,11 +2980,42 @@ mod tests {
         assert_eq!(cfg.gamma_log_lk, 1);
     }
 
-    /// End-to-end: `gamma=true` populates `result.stats.gamma_log_lk`
-    /// with a finite negative value (the actual gamma log-likelihood).
-    /// `gamma` absent leaves it at the C library's `-1.0` sentinel.
-    /// This is the first knob whose effect is observable only in the
-    /// response metadata, not the Newick.
+    /// FastTree fits the gamma model after ML NNI, over its rate
+    /// categories: with ML NNI off or one category there is none, so
+    /// `gamma=true` there is refused, naming the knob, rather than answered
+    /// with -1 as if gamma were off. Without `gamma` the knobs stand.
+    #[test]
+    fn test_gamma_without_ml_nni_or_categories_refused() {
+        for (knobs, named) in [
+            (serde_json::json!({"noml": true}), "noml=true"),
+            (serde_json::json!({"mlnni": 0}), "mlnni=0"),
+            (serde_json::json!({"noml": true, "mlnni": 0}), "noml=true"),
+            (serde_json::json!({"cat": 1}), "cat=1"),
+        ] {
+            let mut cfg: FastTreeConfig = unsafe { std::mem::zeroed() };
+            unsafe { fasttree_config_init(&mut cfg) };
+            apply_json_to_config(&knobs, &mut cfg).unwrap();
+            let mut with_gamma = knobs.clone();
+            with_gamma["gamma"] = serde_json::json!(false);
+            apply_json_to_config(&with_gamma, &mut cfg).unwrap();
+            with_gamma["gamma"] = serde_json::json!(true);
+            let err = apply_json_to_config(&with_gamma, &mut cfg).unwrap_err();
+            assert!(
+                err.contains("gamma=true") && err.contains(named),
+                "{with_gamma}: {err}"
+            );
+        }
+    }
+
+    /// End-to-end: `gamma=true` reports the gamma log-likelihood in
+    /// `result.stats.gamma_log_lk`, the CLI's to the digits it prints;
+    /// `gamma` absent leaves the C library's `-1.0` sentinel. This is the
+    /// first knob whose effect is observable only in the response
+    /// metadata, not the Newick.
+    ///
+    /// The CLI's value, from its log ("Gamma(20) LogLk = -24609.546"):
+    ///   conda run -n fasttree FastTree -nt -seed 12345 -gamma \\
+    ///       target/scratch/16S.1.50seq.fasta
     #[test]
     fn test_gamma_response_stats() {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
@@ -2964,10 +3029,7 @@ mod tests {
         let glk = with.result["stats"]["gamma_log_lk"]
             .as_f64()
             .expect("gamma_log_lk");
-        assert!(
-            glk.is_finite() && glk < 0.0,
-            "gamma_log_lk should be finite-negative when gamma=true, got {glk}"
-        );
+        assert_eq!(format!("{glk:.3}"), "-24609.546", "gamma_log_lk {glk}");
 
         let without = FastTreeTool
             .execute(
@@ -2985,7 +3047,7 @@ mod tests {
     }
 
     /// `gamma=true` rescales branch lengths by the fitted gamma
-    /// factor (see `fasttree_api.c:373-374`); the resulting Newick
+    /// factor (see `fasttree_api.c:369-378`); the resulting Newick
     /// is byte-equal to native FastTree's `-gamma` output.
     ///
     /// Regenerated with:

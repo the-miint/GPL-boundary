@@ -137,7 +137,7 @@ is the proper API -- never use `mem::forget`.
 
 GPL-licensed tools live as git submodules under `ext/`. Currently:
 
-- `ext/fasttree` -- FastTree phylogenetic tree inference (GPL-2.0+, C99,
+- `ext/fasttree` -- FastTree phylogenetic tree inference (GPL-2.0+, C11,
   branch `v2.3.0-miint`)
 - `ext/prodigal` -- Prodigal prokaryotic gene prediction (GPL-3.0, C99,
   branch `v2.6.4-miint`)
@@ -224,7 +224,7 @@ src/
     bowtie2_align.rs # Bowtie2 aligner FFI bindings + GplTool impl + tests
     bowtie2_build.rs # Bowtie2 index builder FFI bindings + GplTool impl + tests
 ext/
-  fasttree/          # git submodule (GPL-2.0+, C99)
+  fasttree/          # git submodule (GPL-2.0+, C11)
   prodigal/          # git submodule (GPL-3.0, C99)
   bowtie2/           # git submodule (GPL-3.0, C++11)
 tests/
@@ -564,7 +564,7 @@ input row.
 | `topm` | f64 > 0 | `1.0` | sqrt(N) top-hits multiplier; conflicts with `slow=true`/`notop=true` |
 | `quote` | bool | `false` | Sets `quote_names`. Not observable via the SOA→Arrow path; for future Newick-emitting clients |
 | `fastest` | bool | `false` | **Rejected when `true`** (returns a JSON error response, not a tree). Library API exposes only a subset of CLI's `-fastest` (missing `tophitsRefresh`/`useTopHits2nd`); revisit when upstream catches up. |
-| `gamma` | bool | `false` | Reports `gamma_log_lk` AND rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. |
+| `gamma` | bool | `false` | Reports `gamma_log_lk` AND rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. FastTree fits the gamma model after ML NNI over the rate categories, so `gamma=true` with `noml=true`, `mlnni=0` or `cat=1` is refused. |
 
 The JSON adapter is **literal**: it does not replicate CLI auto-derivations (e.g. CLI's `-nni 0` setting `spr=0`, or `-fastest` clamping `nni` to 2). Cross-knob conflicts are surfaced as JSON errors, not silently downgraded. `fasttree_config_init` is called immediately before `apply_json_to_config`, so any knob the user omits sits at its C-library default.
 
