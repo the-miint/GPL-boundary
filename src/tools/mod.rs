@@ -1,8 +1,21 @@
+// A build with some tool families leaves the helpers only the others use
+// unused; the build with every family is the one that reports dead code.
+#![cfg_attr(
+    not(all(feature = "bowtie2", feature = "fasttree", feature = "prodigal")),
+    allow(dead_code)
+)]
+
+#[cfg(feature = "bowtie2")]
 pub mod bowtie2_align;
+#[cfg(feature = "bowtie2")]
 pub mod bowtie2_build;
+#[cfg(feature = "bowtie2")]
 pub mod bowtie2_ffi;
+#[cfg(feature = "fasttree")]
 pub mod fasttree;
+#[cfg(feature = "prodigal")]
 pub mod prodigal;
+#[cfg(feature = "prodigal")]
 pub mod prodigal_train;
 
 use crate::protocol::Response;
@@ -452,23 +465,45 @@ pub fn version_info() -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// The tools of the families this build enables, sorted.
+    fn enabled_tools() -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if cfg!(feature = "bowtie2") {
+            names.extend(["bowtie2-align", "bowtie2-build"]);
+        }
+        if cfg!(feature = "fasttree") {
+            names.push("fasttree");
+        }
+        if cfg!(feature = "prodigal") {
+            names.extend(["prodigal", "prodigal-train"]);
+        }
+        names
+    }
+
     /// The registry is a contract: the init reply advertises it and miint
     /// detects capabilities from it, so a tool added or dropped by accident
-    /// fails here.
+    /// fails here. A build registers the tools of the families it enables.
     #[test]
     fn test_registry_is_exactly_the_supported_tools() {
         let mut names = list_tools();
         names.sort();
-        assert_eq!(
-            names,
-            [
-                "bowtie2-align",
-                "bowtie2-build",
-                "fasttree",
-                "prodigal",
-                "prodigal-train"
-            ]
-        );
+        assert_eq!(names, enabled_tools());
+        if cfg!(all(
+            feature = "bowtie2",
+            feature = "fasttree",
+            feature = "prodigal"
+        )) {
+            assert_eq!(
+                names,
+                [
+                    "bowtie2-align",
+                    "bowtie2-build",
+                    "fasttree",
+                    "prodigal",
+                    "prodigal-train"
+                ]
+            );
+        }
     }
 
     /// A required column missing or not Utf8 is refused, naming it; an
@@ -526,26 +561,33 @@ mod tests {
     #[test]
     fn test_open_gives_each_tool_its_runner_or_its_error() {
         let schema_version = |name: &str| describe_tool(name).unwrap().schema_version;
-        match open("fasttree", &serde_json::json!({})) {
-            Ok((Runner::PerBatch(tool), sv)) => {
-                assert_eq!(tool.name(), "fasttree");
-                assert_eq!(sv, schema_version("fasttree"));
+        if cfg!(feature = "fasttree") {
+            match open("fasttree", &serde_json::json!({})) {
+                Ok((Runner::PerBatch(tool), sv)) => {
+                    assert_eq!(tool.name(), "fasttree");
+                    assert_eq!(sv, schema_version("fasttree"));
+                }
+                Ok((Runner::Streaming(_), _)) => panic!("fasttree has no streaming context"),
+                Err(resp) => panic!("fasttree: {:?}", resp.error),
             }
-            Ok((Runner::Streaming(_), _)) => panic!("fasttree has no streaming context"),
-            Err(resp) => panic!("fasttree: {:?}", resp.error),
         }
-        match open("prodigal", &serde_json::json!({})) {
-            Ok((Runner::Streaming(_), sv)) => assert_eq!(sv, schema_version("prodigal")),
-            Ok((Runner::PerBatch(_), _)) => panic!("prodigal streams"),
-            Err(resp) => panic!("prodigal: {:?}", resp.error),
+        if cfg!(feature = "prodigal") {
+            match open("prodigal", &serde_json::json!({})) {
+                Ok((Runner::Streaming(_), sv)) => assert_eq!(sv, schema_version("prodigal")),
+                Ok((Runner::PerBatch(_), _)) => panic!("prodigal streams"),
+                Err(resp) => panic!("prodigal: {:?}", resp.error),
+            }
         }
-        let config = serde_json::json!({"index_path": "/nonexistent/idx"});
-        match open("bowtie2-align", &config) {
-            Err(resp) => assert!(resp.error.unwrap().starts_with("bowtie2-align: ")),
-            Ok(_) => panic!("bowtie2-align opened without an index"),
+        if cfg!(feature = "bowtie2") {
+            let config = serde_json::json!({"index_path": "/nonexistent/idx"});
+            match open("bowtie2-align", &config) {
+                Err(resp) => assert!(resp.error.unwrap().starts_with("bowtie2-align: ")),
+                Ok(_) => panic!("bowtie2-align opened without an index"),
+            }
         }
     }
 
+    #[cfg(feature = "fasttree")]
     #[test]
     fn test_describe_from_registry() {
         let desc = describe_tool("fasttree");
@@ -585,13 +627,22 @@ mod tests {
     /// bumped-on-no-change drift in equal measure.
     #[test]
     fn test_describe_version_landmarks() {
-        let cases: &[(&str, u32)] = &[
+        let landmarks: &[(&str, u32)] = &[
             ("fasttree", 4),
             ("prodigal", 5),
             ("prodigal-train", 2),
             ("bowtie2-align", 6),
             ("bowtie2-build", 2),
         ];
+        let registered = list_tools();
+        let cases: Vec<_> = (landmarks.iter())
+            .filter(|(name, _)| registered.iter().any(|r| r == name))
+            .collect();
+        assert_eq!(
+            cases.len(),
+            registered.len(),
+            "a registered tool has no landmark"
+        );
         for (name, expected) in cases {
             let desc = describe_tool(name).expect("registered tool must describe");
             assert_eq!(
@@ -608,14 +659,18 @@ mod tests {
     /// `#[serde(skip)]` accident.
     #[test]
     fn test_describe_version_serializes() {
-        let desc = describe_tool("fasttree").unwrap();
-        let json = serde_json::to_value(&desc).unwrap();
-        assert_eq!(
-            json["describe_version"].as_u64(),
-            Some(desc.describe_version as u64)
-        );
+        for name in list_tools() {
+            let desc = describe_tool(&name).unwrap();
+            let json = serde_json::to_value(&desc).unwrap();
+            assert_eq!(
+                json["describe_version"].as_u64(),
+                Some(desc.describe_version as u64),
+                "{name}"
+            );
+        }
     }
 
+    #[cfg(feature = "fasttree")]
     #[test]
     fn test_default_create_streaming_context_returns_none() {
         let tools = all_tools();

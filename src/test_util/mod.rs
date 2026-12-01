@@ -1,0 +1,74 @@
+//! Shared test utilities: checks on the tools' outputs and a scratch
+//! directory; each family's fixtures (`prodigal`, `fasttree`), re-exported
+//! here in a build with that family; and (`shm`) helpers for tests on shared
+//! memory.
+//!
+//! `shm` writes its segments with arrow's own `StreamWriter`, not through
+//! `arrow_ipc`, so the production read path is tested on data it did not
+//! write.
+
+// A build with some tool families leaves the helpers only the others use
+// unused; the build with every family is the one that reports dead code.
+#![cfg_attr(
+    not(all(feature = "bowtie2", feature = "fasttree", feature = "prodigal")),
+    allow(dead_code)
+)]
+
+use crate::tools::{ToolDescription, ToolOutput};
+use arrow::array::Array;
+use arrow::record_batch::RecordBatch;
+
+#[cfg(feature = "fasttree")]
+mod fasttree;
+#[cfg(feature = "prodigal")]
+mod prodigal;
+pub mod shm;
+
+#[cfg(feature = "fasttree")]
+pub use fasttree::*;
+#[cfg(feature = "prodigal")]
+pub use prodigal::*;
+
+/// A tool output's result and its record batches, whose labels must be
+/// `labels`, in order.
+pub fn outputs_of<const N: usize>(
+    output: ToolOutput,
+    labels: [&str; N],
+) -> (serde_json::Value, [RecordBatch; N]) {
+    let ToolOutput { outputs, result } = output;
+    let (found, batches): (Vec<&str>, Vec<RecordBatch>) = outputs.into_iter().unzip();
+    assert_eq!(found, labels);
+    (result, <[RecordBatch; N]>::try_from(batches).unwrap())
+}
+
+/// Check a tool's output against its description: the output labels, in
+/// order, and each output's columns (name, Arrow type, nullability).
+pub fn assert_outputs_described(desc: &ToolDescription, output: &ToolOutput) {
+    let labels: Vec<&str> = output.outputs.iter().map(|(label, _)| *label).collect();
+    let described: Vec<&str> = desc.outputs.iter().map(|o| o.label).collect();
+    assert_eq!(labels, described, "{}: output labels", desc.name);
+    for ((label, batch), described) in output.outputs.iter().zip(&desc.outputs) {
+        let columns: Vec<_> = (batch.schema().fields().iter())
+            .map(|f| (f.name().clone(), f.data_type().to_string(), f.is_nullable()))
+            .collect();
+        let listed: Vec<_> = (described.schema.iter())
+            .map(|f| (f.name.to_string(), f.arrow_type.to_string(), f.nullable))
+            .collect();
+        assert_eq!(columns, listed, "{}: output {label}", desc.name);
+    }
+}
+
+/// A column of an output batch, by name.
+pub fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
+    let col = batch
+        .column_by_name(name)
+        .unwrap_or_else(|| panic!("{name}"));
+    col.as_any().downcast_ref::<T>().unwrap()
+}
+
+/// A fresh directory under target/ (not the shared /tmp), removed on drop.
+pub fn scratch_dir() -> tempfile::TempDir {
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-scratch");
+    std::fs::create_dir_all(base).unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}

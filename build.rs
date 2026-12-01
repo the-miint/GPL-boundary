@@ -2,10 +2,23 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    build_fasttree();
-    build_prodigal();
-    build_bowtie2();
+    // One cargo feature per tool family; a build compiles only the
+    // libraries of the families it enables.
+    if feature_enabled("FASTTREE") {
+        build_fasttree();
+    }
+    if feature_enabled("PRODIGAL") {
+        build_prodigal();
+    }
+    if feature_enabled("BOWTIE2") {
+        build_bowtie2();
+    }
     link_math();
+}
+
+/// Whether the cargo feature `name` (upper case, as cargo exports it) is on.
+fn feature_enabled(name: &str) -> bool {
+    env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
 }
 
 /// Compile FastTree C sources into a static library.

@@ -1,4 +1,4 @@
-.PHONY: build test test-scripts clean fmt clippy check install-hooks
+.PHONY: build test test-scripts clean fmt clippy check check-features install-hooks
 
 build:
 	cargo build
@@ -19,6 +19,18 @@ fmt:
 
 clippy:
 	cargo clippy -- -D warnings
+
+# Each tool family built alone (its cargo feature): every target compiles and
+# lints clean, and the family's tool tests pass. The front end's tests use
+# tools from every family, so they run in the default build only.
+FAMILIES := prodigal fasttree bowtie2
+
+check-features:
+	@for f in $(FAMILIES); do \
+		echo "== $$f"; \
+		cargo clippy --all-targets --no-default-features --features $$f -- -D warnings || exit 1; \
+		cargo test --bin gpl-boundary --no-default-features --features $$f tools:: || exit 1; \
+	done
 
 clean:
 	cargo clean

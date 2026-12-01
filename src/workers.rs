@@ -938,10 +938,12 @@ mod tests {
         let in_flight = Arc::new(AtomicU32::new(configs.len() as u32));
         // The batches must reach the tool: give them a readable input
         let name = crate::test_util::shm::unique_shm_name("wk-panic");
-        let input = crate::test_util::shm::write_arrow_to_shm(
-            &name,
-            &crate::test_util::prodigal_batch(&["c1"], &["ACGT"]),
-        );
+        let batch = RecordBatch::try_from_iter([(
+            "name",
+            Arc::new(arrow::array::StringArray::from(vec!["c1"])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let input = crate::test_util::shm::write_arrow_to_shm(&name, &batch);
         let thread = {
             let in_flight = Arc::clone(&in_flight);
             thread::spawn(move || {

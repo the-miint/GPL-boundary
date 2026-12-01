@@ -475,6 +475,7 @@ mod tests {
 
     /// fasttree through the front end, on real shared memory, gives what
     /// a direct `execute` gives.
+    #[cfg(feature = "fasttree")]
     #[test]
     fn test_fasttree_on_shm() {
         use crate::tools::fasttree::{input_schema, FastTreeTool};
