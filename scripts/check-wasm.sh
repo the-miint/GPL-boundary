@@ -70,6 +70,18 @@ rustflags="$rustflags -Clink-arg=-sNODERAWFS=1 -Clink-arg=-sEXIT_RUNTIME=1"
 export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="$rustflags"
 
 cd "$root"
+
+# The fasttree tests read an alignment from the fork's test data, which a
+# test binary cannot extract under node (it cannot start tar).
+if [ "$variant" = fasttree ]; then
+    testdata=target/fasttree-testdata
+    mkdir -p "$testdata"
+    if [ ! -f "$testdata/16S.1.p" ]; then
+        tar -xzf ext/fasttree/16S_500.tar.gz -C "$testdata" \
+            --strip-components=1 16S500/16S.1.p
+    fi
+fi
+
 exec cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
     --target "$TARGET" --target-dir target/wasm \
     --bin gpl-boundary --no-default-features --features "$features"

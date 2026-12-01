@@ -198,7 +198,8 @@ fn output_schema() -> Schema {
 ///   consult `OMP_NUM_THREADS`). Reproducibility-by-default;
 ///   parallelism is opt-in. Values >1 trade topology determinism
 ///   for speed (FastTree's NNI/SPR phases produce floating-point
-///   non-determinism across thread counts).
+///   non-determinism across thread counts). A WebAssembly build has
+///   no threads and refuses values above 1.
 /// - `model`: "auto" (default) | "jtt" | "lg" | "wag" | "jc" | "gtr".
 ///   Maps to `fasttree_model_t` enum (0..5). Mutually exclusive with
 ///   conflicting `seq_type`: `jtt`/`lg`/`wag` require protein,
@@ -392,6 +393,13 @@ fn apply_json_to_config(
     if threads < 1 {
         return Err(format!(
             "threads must be >= 1 (got {threads}); set explicitly or omit for default 1"
+        ));
+    }
+    // A WebAssembly build has no OpenMP (build.rs), so it would run on one
+    // thread whatever was asked.
+    if cfg!(target_os = "emscripten") && threads > 1 {
+        return Err(format!(
+            "threads must be 1 in a WebAssembly build, which has no threads (got {threads})"
         ));
     }
     ft_config.n_threads = checked_cint("threads", threads)?;
@@ -1178,7 +1186,7 @@ mod tests {
     use super::*;
     use crate::test_util::{
         assert_outputs_described, extracted_16s_phylip, outputs_of, parse_interleaved_phylip,
-        subset_alignment,
+        simulated_alignment, subset_alignment,
     };
     use arrow::array::{Array, Float64Array};
     use std::ffi::CString;
@@ -1671,7 +1679,8 @@ mod tests {
 
     /// Build a tree from `alignment` by driving the C library directly
     /// (skipping the JSON decoder + Arrow IPC layers) and serialize the
-    /// SOA to a Newick string via `fasttree_tree_soa_to_newick`. The
+    /// SOA to a Newick string via `fasttree_tree_soa_to_newick`, returned
+    /// with the tree's log-likelihood. The
     /// `configure` closure runs after `fasttree_config_init`, allowing
     /// per-test knob overrides on top of the C library's defaults. The
     /// closure may return `Err` to abort before `fasttree_create`.
@@ -1683,7 +1692,7 @@ mod tests {
         alignment: &[(String, String)],
         configure: impl FnOnce(&mut FastTreeConfig) -> Result<(), String>,
         show_support: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, f64), String> {
         // alignment[0].1.len() below would panic on an empty slice;
         // surface that as an error instead.
         if alignment.is_empty() {
@@ -1732,7 +1741,7 @@ mod tests {
 
         fasttree_tree_soa_free(tree);
         fasttree_destroy(ctx);
-        Ok(newick)
+        Ok((newick, stats.log_likelihood))
     }
 
     /// Drive the production JSON decoder + the C library + the test-only
@@ -1749,6 +1758,7 @@ mod tests {
             |cfg| apply_json_to_config(config_json, cfg),
             show_support,
         )
+        .map(|(newick, _)| newick)
     }
 
     /// Native-FastTree parity baseline: 50-sequence subset of
@@ -2272,6 +2282,131 @@ mod tests {
         assert_eq!(cfg.ml_nni_rounds, 0);
     }
 
+    // === simulated alignment ===
+
+    /// A Newick token: punctuation or a name, or the number after `)` (a
+    /// support value) or `:` (a branch length).
+    #[derive(Debug)]
+    enum NewickToken<'a> {
+        Text(&'a str),
+        Support(f64),
+        Length(f64),
+    }
+
+    fn newick_tokens(newick: &str) -> Vec<NewickToken<'_>> {
+        let mut tokens = Vec::new();
+        let mut after = None;
+        let mut rest = newick;
+        while !rest.is_empty() {
+            let end = rest.find(|c| "(),:;".contains(c)).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
+            if !word.is_empty() {
+                tokens.push(match after {
+                    Some(':') => NewickToken::Length(word.parse().unwrap()),
+                    Some(')') => NewickToken::Support(word.parse().unwrap()),
+                    _ => NewickToken::Text(word),
+                });
+            }
+            if tail.is_empty() {
+                break;
+            }
+            tokens.push(NewickToken::Text(&tail[..1]));
+            after = tail.chars().next();
+            rest = &tail[1..];
+        }
+        tokens
+    }
+
+    /// The largest differences between two Newick strings' support values
+    /// and between their branch lengths, or the first token where their
+    /// names or structure differ.
+    fn newick_deviation(actual: &str, expected: &str) -> Result<(f64, f64), String> {
+        let (actual, expected) = (newick_tokens(actual), newick_tokens(expected));
+        let (mut support, mut length) = (0f64, 0f64);
+        for (i, pair) in actual.iter().zip(&expected).enumerate() {
+            match pair {
+                (NewickToken::Text(a), NewickToken::Text(e)) if a == e => {}
+                (NewickToken::Support(a), NewickToken::Support(e)) => {
+                    support = support.max((a - e).abs())
+                }
+                (NewickToken::Length(a), NewickToken::Length(e)) => {
+                    length = length.max((a - e).abs())
+                }
+                (a, e) => return Err(format!("token {i} is {a:?}, expected {e:?}")),
+            }
+        }
+        if actual.len() != expected.len() {
+            return Err(format!(
+                "{} tokens, expected {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        Ok((support, length))
+    }
+
+    /// `newick_deviation` reports number drift, and refuses a name or
+    /// structure change.
+    #[test]
+    fn test_newick_deviation() {
+        let tree = "((a:0.1,b:0.2)0.900:0.3,c:0.4);\n";
+        let (support, length) = newick_deviation(tree, tree).unwrap();
+        assert_eq!((support, length), (0.0, 0.0));
+        let drift = "((a:0.1,b:0.25)0.902:0.3,c:0.4);\n";
+        let (support, length) = newick_deviation(drift, tree).unwrap();
+        assert!((support - 0.002).abs() < 1e-12 && (length - 0.05).abs() < 1e-12);
+        for other in [
+            "((a:0.1,d:0.2)0.900:0.3,c:0.4);\n",
+            "((a:0.1,c:0.2)0.900:0.3,b:0.4);\n",
+            "(a:0.1,(b:0.2,c:0.4)0.900:0.3);\n",
+            "((a:0.1,b:0.2)0.900:0.3,c:0.4,d:0.5);\n",
+            "((a:0.1,b:0.2)0.900:0.3,c:0.4);",
+        ] {
+            assert!(newick_deviation(other, tree).is_err(), "{other}");
+        }
+    }
+
+    /// A simulated alignment (`simulated_alignment(60, 600)`, the
+    /// adapter's defaults) gives native Linux's tree on every target: the
+    /// same names, structure, branch lengths and log-likelihood, and
+    /// support values that differ by at most one of the 1000 SH-like
+    /// resamples. Under node one support value differs by one resample
+    /// (0.791 natively, 0.792); the 16S parity tests above are exact
+    /// there.
+    ///
+    /// `EXPECTED` and `EXPECTED_LOG_LK` are the output of this test on
+    /// x86-64 Linux (gcc); a failure prints the tree it got.
+    #[test]
+    fn test_simulated_alignment_matches_native() {
+        const EXPECTED: &str = "(((s17:0.000000005,s31:0.044300198)1.000:0.044275331,s19:0.039035554)0.879:0.000000005,((s11:0.000000005,((s12:0.000000005,(s45:0.048525743,s18:0.036610236)0.726:0.000000005)1.000:0.035491869,(s14:0.000000005,((s25:0.000556649,s50:0.029989752)1.000:0.042654882,(s21:0.000000005,(s36:0.000000005,(s47:0.044132968,(s53:0.000000005,(s56:0.002086604,s58:0.058592459)1.000:0.047538871)1.000:0.040010687)0.000:0.000000005)1.000:0.024690005)0.412:0.002397569)1.000:0.038351156)1.000:0.051769704)0.744:0.001505468)1.000:0.030700138,((s7:0.000000005,(s20:0.037879375,s29:0.049082712)0.913:0.000000005)0.989:0.000000005,s10:0.040031480)1.000:0.036320946)0.736:0.001850489,(((s6:0.030308218,(s27:0.000000005,(s42:0.000000005,s44:0.038241541)1.000:0.024606069)1.000:0.034452528)0.754:0.001837142,((s9:0.000000005,((s16:0.000000005,s57:0.044250065)0.999:0.037388407,(s40:0.034760007,((s24:0.000000005,s51:0.037405691)1.000:0.028940763,s22:0.000000005)0.000:0.000000005)0.999:0.030877127)0.743:0.001593312)1.000:0.039575692,((s5:0.003464763,s13:0.032468247)1.000:0.036192241,(s0:0.000000006,(s1:0.044474961,((s2:0.000000005,(((s3:0.000000005,((s15:0.036971719,s37:0.059423187)0.904:0.000000005,((s30:0.000160134,s33:0.055209621)1.000:0.057308248,((s23:0.001827999,s28:0.035392969)1.000:0.050839074,(s8:0.000000005,(s26:0.000000005,((s32:0.001848947,s54:0.026542900)1.000:0.034743640,(s34:0.000000005,(s41:0.000000005,s48:0.045363995)1.000:0.044516715)1.000:0.046588726)0.761:0.000000005)1.000:0.026554847)1.000:0.045216670)0.379:0.004058363)0.908:0.000000005)0.000:0.000000005)0.883:0.000000005,(s39:0.055056656,((s49:0.000000005,s55:0.033492846)1.000:0.039502092,(s35:0.000000005,(s59:0.052327489,(s38:0.000000005,s43:0.042567547)0.763:0.002934489)1.000:0.032148201)0.721:0.000000005)1.000:0.047316539)0.427:0.002871090)1.000:0.051063189,s46:0.044065193)0.881:0.007494718)1.000:0.053904061,s52:0.056581929)0.742:0.001538959)0.209:0.000000005)0.756:0.002333702)1.000:0.040227992)0.926:0.000000006)0.791:0.000000005,s4:0.000000005)0.000:0.000000005);\n";
+        const EXPECTED_LOG_LK: f64 = -10930.437394140266;
+        const RESAMPLES: f64 = 1000.0;
+
+        let alignment = simulated_alignment(60, 600);
+        let (newick, log_lk) = unsafe {
+            build_newick_via_c(
+                &alignment,
+                |cfg| apply_json_to_config(&serde_json::json!({}), cfg),
+                true,
+            )
+        }
+        .unwrap();
+        let (support, length) =
+            newick_deviation(&newick, EXPECTED).unwrap_or_else(|e| panic!("{e}; tree: {newick}"));
+        assert!(
+            (support * RESAMPLES).round() <= 1.0,
+            "a support value differs by {support}; tree: {newick}"
+        );
+        assert!(
+            length == 0.0,
+            "a branch length differs by {length}; tree: {newick}"
+        );
+        assert!(
+            log_lk == EXPECTED_LOG_LK,
+            "log-likelihood {log_lk:?}, expected {EXPECTED_LOG_LK:?}"
+        );
+    }
+
     // === threads ===
 
     /// `threads=1` reproduces the existing 50-seq parity baseline, proving
@@ -2319,6 +2454,9 @@ mod tests {
     ///   Topology errors are detected upstream by the leaf-set and
     ///   tree-shape checks; the log-likelihood assertion only catches
     ///   the *kind* of regression numerics can produce (NaN/Inf).
+    ///
+    /// Native only: a WebAssembly build refuses `threads` above 1.
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn test_threads_4_sanity() {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
@@ -2399,6 +2537,20 @@ mod tests {
         assert!(
             err.contains("threads"),
             "expected 'threads' in error, got: {err}"
+        );
+    }
+
+    /// A WebAssembly build has no OpenMP: `threads` above 1 is refused,
+    /// naming the knob, rather than run on one thread.
+    #[cfg(target_os = "emscripten")]
+    #[test]
+    fn test_threads_above_one_refused_without_threads() {
+        let mut cfg: FastTreeConfig = unsafe { std::mem::zeroed() };
+        unsafe { fasttree_config_init(&mut cfg) };
+        let err = apply_json_to_config(&serde_json::json!({"threads": 2}), &mut cfg).unwrap_err();
+        assert!(
+            err.contains("threads") && err.contains("WebAssembly"),
+            "expected the knob and the build named, got: {err}"
         );
     }
 

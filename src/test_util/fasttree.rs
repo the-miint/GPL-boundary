@@ -1,5 +1,5 @@
 //! Fixtures for the fasttree tests: the 16S alignment from the fork's
-//! test data, and a PHYLIP reader.
+//! test data, a PHYLIP reader, and a simulated alignment.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -9,7 +9,10 @@ use std::sync::OnceLock;
 /// extracted path.
 ///
 /// Shells out to the system `tar` to avoid pulling `tar`+`flate2` crates
-/// just for one fixture.  Tests panic if `tar` is not on `$PATH`.
+/// just for one fixture.  Tests panic if `tar` is not on `$PATH`. A
+/// WebAssembly test binary cannot start a process: there the file must
+/// already be extracted (`scripts/check-wasm.sh fasttree` does it), and
+/// the tests panic if it is not.
 pub fn extracted_16s_phylip() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -19,6 +22,14 @@ pub fn extracted_16s_phylip() -> PathBuf {
         std::fs::create_dir_all(&out_dir).expect("create target/fasttree-testdata");
         let out_path = out_dir.join("16S.1.p");
         if !out_path.exists() {
+            if cfg!(target_os = "emscripten") {
+                panic!(
+                    "{} is missing: extract 16S500/16S.1.p from {tar_path} into {} \
+                     (scripts/check-wasm.sh fasttree does)",
+                    out_path.display(),
+                    out_dir.display()
+                );
+            }
             let status = std::process::Command::new("tar")
                 .args(["-xzf", &tar_path, "-C"])
                 .arg(&out_dir)
@@ -116,6 +127,41 @@ pub fn parse_interleaved_phylip(path: &std::path::Path) -> Vec<(String, String)>
 /// Take the first `n` `(name, sequence)` pairs from an alignment.
 pub fn subset_alignment(alignment: &[(String, String)], n: usize) -> Vec<(String, String)> {
     alignment.iter().take(n).cloned().collect()
+}
+
+/// A nucleotide alignment of `n_seqs` sequences named `s0`, `s1`, ...,
+/// each `n_sites` long, evolved along a random tree: the first is random,
+/// each later one copies a random earlier one, and every sequence then
+/// redraws each site from ACGT with probability 1/20. Deterministic: the
+/// generator is xorshift64 from a fixed state.
+pub fn simulated_alignment(n_seqs: usize, n_sites: usize) -> Vec<(String, String)> {
+    const ALPHABET: &[u8; 4] = b"ACGT";
+    let mut state: u64 = 0x243F_6A88_85A3_08D3;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut seqs: Vec<Vec<u8>> = Vec::with_capacity(n_seqs);
+    for i in 0..n_seqs {
+        let mut seq: Vec<u8> = if i == 0 {
+            (0..n_sites)
+                .map(|_| ALPHABET[(next() & 3) as usize])
+                .collect()
+        } else {
+            seqs[(next() % i as u64) as usize].clone()
+        };
+        for site in seq.iter_mut() {
+            if next() % 100 < 5 {
+                *site = ALPHABET[(next() & 3) as usize];
+            }
+        }
+        seqs.push(seq);
+    }
+    (seqs.into_iter().enumerate())
+        .map(|(i, seq)| (format!("s{i}"), String::from_utf8(seq).unwrap()))
+        .collect()
 }
 
 #[cfg(test)]

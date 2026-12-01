@@ -35,7 +35,7 @@ check-features:
 # Each tool family's unit tests built for wasm32-unknown-emscripten and run
 # under node. Needs emsdk's emcc on PATH and the pinned Rust toolchain (see
 # scripts/check-wasm.sh).
-WASM_VARIANTS := prodigal
+WASM_VARIANTS := prodigal fasttree
 
 check-wasm:
 	@for v in $(WASM_VARIANTS); do \

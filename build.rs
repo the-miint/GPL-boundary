@@ -57,7 +57,8 @@ fn feature_enabled(name: &str) -> bool {
 /// override on `omp_get_max_threads() == 1` at runtime, so OpenMP and
 /// non-OpenMP builds produce bit-equal trees at `n_threads=1`; parity
 /// baselines are regenerated against the non-OpenMP `FastTree` binary.
-/// See `GUIDANCE_PARITY_TESTS.md`.
+/// See `GUIDANCE_PARITY_TESTS.md`. Emscripten builds are the non-OpenMP
+/// build.
 fn build_fasttree() {
     let dir = PathBuf::from("ext/fasttree");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -69,14 +70,18 @@ fn build_fasttree() {
         .include(&dir)
         .define("FASTTREE_NO_MAIN", None)
         .define("USE_DOUBLE", None)
-        .define("OPENMP", None)
         .flag("-fvisibility=hidden")
         .opt_level(3)
         .flag_if_supported("-finline-functions")
         .flag_if_supported("-funroll-loops")
         .warnings(false);
+    emscripten_flags(&mut build);
 
-    if target_os == "macos" {
+    if target_os == "emscripten" {
+        // No OpenMP runtime for WebAssembly: FastTree is built without
+        // `-DOPENMP` and runs on one thread, and the adapter refuses
+        // `threads` above 1.
+    } else if target_os == "macos" {
         // Apple's clang ships without libomp. Probe Homebrew's libomp and
         // fail-fast if missing — `-fopenmp` would otherwise be silently
         // accepted by the preprocessor while the runtime symbols never
@@ -102,6 +107,7 @@ fn build_fasttree() {
         // folds in cleanly with no further link additions.
         let libomp = locate_macos_libomp();
         build
+            .define("OPENMP", None)
             .flag("-Xpreprocessor")
             .flag("-fopenmp")
             .include(libomp.join("include"));
@@ -124,7 +130,7 @@ fn build_fasttree() {
                  with libomp headers, and re-run."
             );
         }
-        build.flag("-fopenmp");
+        build.define("OPENMP", None).flag("-fopenmp");
         let compiler = build.get_compiler();
         let runtime = if compiler.is_like_clang() {
             "omp"
