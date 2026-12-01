@@ -219,6 +219,11 @@ pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Optio
     config_knob(config, name, "a number", serde_json::Value::as_f64)
 }
 
+/// An integer knob (64-bit).
+pub(crate) fn config_i64(config: &serde_json::Value, name: &str) -> Result<Option<i64>, String> {
+    config_knob(config, name, "an integer", serde_json::Value::as_i64)
+}
+
 /// An integer knob, which must also fit a C int.
 pub(crate) fn config_cint(config: &serde_json::Value, name: &str) -> Result<Option<c_int>, String> {
     let integer = |v: &serde_json::Value| {

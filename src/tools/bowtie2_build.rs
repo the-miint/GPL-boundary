@@ -5,8 +5,8 @@ use std::os::raw::{c_char, c_int, c_void};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    holds_nul, non_null, utf8_column, ConfigParam, FieldDescription, GplTool, ToolDescription,
-    ToolOutput, ToolRegistration,
+    config_cint, config_i64, holds_nul, non_null, utf8_column, ConfigParam, FieldDescription,
+    GplTool, ToolDescription, ToolOutput, ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -318,6 +318,12 @@ impl GplTool for Bowtie2BuildTool {
             .get("verbose")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let nthreads = config_cint(config, "nthreads")?;
+        if let Some(n) = nthreads.filter(|&n| n < 1) {
+            return Err(format!("nthreads must be >= 1 (got {n})"));
+        }
+        let seed = config_i64(config, "seed")?;
+        let offrate = config_cint(config, "offrate")?;
 
         let input = read_input(&batches)?;
         // Copied out: release the batches before the build
@@ -360,14 +366,14 @@ impl GplTool for Bowtie2BuildTool {
             bt2.n_ref_paths = 1;
             bt2.output_base = output_base_c.as_ptr();
 
-            if let Some(v) = config.get("nthreads").and_then(|v| v.as_i64()) {
-                bt2.nthreads = v as c_int;
+            if let Some(v) = nthreads {
+                bt2.nthreads = v;
             }
-            if let Some(v) = config.get("seed").and_then(|v| v.as_i64()) {
+            if let Some(v) = seed {
                 bt2.seed = v;
             }
-            if let Some(v) = config.get("offrate").and_then(|v| v.as_i64()) {
-                bt2.offrate = v as c_int;
+            if let Some(v) = offrate {
+                bt2.offrate = v;
             }
             if let Some(v) = config.get("packed").and_then(|v| v.as_bool()) {
                 bt2.packed = if v { 1 } else { 0 };
@@ -467,6 +473,37 @@ mod tests {
             std::mem::size_of::<Bt2BuildConfig>(),
             config.struct_size,
         );
+    }
+
+    /// Each integer knob `describe()` lists is refused, naming it, when it
+    /// does not fit its C field (2^32 + 1 would wrap to 1), is not an
+    /// integer, or (`nthreads`) is below 1: from the config alone, before
+    /// the input is read or a build context created. `seed` is 64-bit.
+    #[test]
+    fn test_integer_knobs_refuse_other_values() {
+        let params = Bowtie2BuildTool.describe().config_params;
+        let integers: Vec<&str> = (params.iter())
+            .filter(|p| p.param_type == "integer")
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(integers, ["nthreads", "seed", "offrate"]);
+        for knob in integers {
+            let mut refused = vec![serde_json::json!("4"), serde_json::json!(2.5)];
+            if knob != "seed" {
+                refused.push(serde_json::json!((1_i64 << 32) + 1));
+            }
+            if knob == "nthreads" {
+                refused.extend([serde_json::json!(0), serde_json::json!(-1)]);
+            }
+            for v in refused {
+                let mut config = serde_json::json!({"index_path": "/nonexistent/idx"});
+                config[knob] = v.clone();
+                match Bowtie2BuildTool.execute(&config, vec![]) {
+                    Ok(_) => panic!("{knob}={v} accepted"),
+                    Err(err) => assert!(err.contains(knob), "{knob}={v}: {err}"),
+                }
+            }
+        }
     }
 
     #[test]

@@ -11,9 +11,9 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    c_optional_strings, c_strings, non_null, optional_utf8_column, utf8_column, ConfigParam,
-    FieldDescription, GplTool, OutputDescription, StreamingContext, ToolDescription, ToolOutput,
-    ToolRegistration,
+    c_optional_strings, c_strings, config_cint, config_i64, non_null, optional_utf8_column,
+    utf8_column, ConfigParam, FieldDescription, GplTool, OutputDescription, StreamingContext,
+    ToolDescription, ToolOutput, ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -173,8 +173,8 @@ const BT2_MATE_FF: c_int = 2;
 // emits the pair the same way, so these defaults mirror what bowtie2 will use.
 // bowtie2 rejects the pair when MN > MX; we pre-check that here so the batch
 // fails with a knob-named message instead of a generic parser error.
-const BT2_DEFAULT_MM_PENALTY_MIN: i64 = 2;
-const BT2_DEFAULT_MM_PENALTY_MAX: i64 = 6;
+const BT2_DEFAULT_MM_PENALTY_MIN: c_int = 2;
+const BT2_DEFAULT_MM_PENALTY_MAX: c_int = 6;
 
 // ---------------------------------------------------------------------------
 // Log callback
@@ -610,11 +610,14 @@ fn build_config(
     cstrings.push(index_path_c);
 
     // Core
-    if let Some(v) = config.get("seed").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "seed")? {
         bt2.seed = v;
     }
-    if let Some(v) = config.get("nthreads").and_then(|v| v.as_i64()) {
-        bt2.nthreads = v as c_int;
+    if let Some(v) = config_cint(config, "nthreads")? {
+        if v < 1 {
+            return Err(format!("nthreads must be >= 1 (got {v})"));
+        }
+        bt2.nthreads = v;
     }
     if let Some(s) = config.get("preset").and_then(|v| v.as_str()) {
         let (preset, local) = parse_preset(s)?;
@@ -626,34 +629,34 @@ fn build_config(
     }
 
     // Reporting
-    if let Some(v) = config.get("k").and_then(|v| v.as_i64()) {
-        bt2.k = v as c_int;
+    if let Some(v) = config_cint(config, "k")? {
+        bt2.k = v;
     }
     if let Some(v) = config.get("report_all").and_then(|v| v.as_bool()) {
         bt2.report_all = if v { 1 } else { 0 };
     }
 
     // Trimming
-    if let Some(v) = config.get("trim5").and_then(|v| v.as_i64()) {
-        bt2.trim5 = v as c_int;
+    if let Some(v) = config_cint(config, "trim5")? {
+        bt2.trim5 = v;
     }
-    if let Some(v) = config.get("trim3").and_then(|v| v.as_i64()) {
-        bt2.trim3 = v as c_int;
+    if let Some(v) = config_cint(config, "trim3")? {
+        bt2.trim3 = v;
     }
 
     // Scoring (JSON null / absent -> keep sentinel -1 from config_init)
-    if let Some(v) = config.get("match_bonus").and_then(|v| v.as_i64()) {
-        bt2.match_bonus = v as c_int;
+    if let Some(v) = config_cint(config, "match_bonus")? {
+        bt2.match_bonus = v;
     }
     // `mismatch_penalty` maps to bowtie2's `--mp` MAX, `mismatch_penalty_min`
     // to the MIN. Either being set makes the C side emit a `MX,MN` pair.
-    let mp_max = config.get("mismatch_penalty").and_then(|v| v.as_i64());
-    let mp_min = config.get("mismatch_penalty_min").and_then(|v| v.as_i64());
+    let mp_max = config_cint(config, "mismatch_penalty")?;
+    let mp_min = config_cint(config, "mismatch_penalty_min")?;
     if let Some(v) = mp_max {
-        bt2.mismatch_penalty = v as c_int;
+        bt2.mismatch_penalty = v;
     }
     if let Some(v) = mp_min {
-        bt2.mismatch_penalty_min = v as c_int;
+        bt2.mismatch_penalty_min = v;
     }
     if mp_max.is_some() || mp_min.is_some() {
         // Mirror bowtie2's MX,MN validation: an unset side defaults to the
@@ -677,20 +680,20 @@ fn build_config(
             ));
         }
     }
-    if let Some(v) = config.get("n_penalty").and_then(|v| v.as_i64()) {
-        bt2.n_penalty = v as c_int;
+    if let Some(v) = config_cint(config, "n_penalty")? {
+        bt2.n_penalty = v;
     }
-    if let Some(v) = config.get("read_gap_open").and_then(|v| v.as_i64()) {
-        bt2.read_gap_open = v as c_int;
+    if let Some(v) = config_cint(config, "read_gap_open")? {
+        bt2.read_gap_open = v;
     }
-    if let Some(v) = config.get("read_gap_extend").and_then(|v| v.as_i64()) {
-        bt2.read_gap_extend = v as c_int;
+    if let Some(v) = config_cint(config, "read_gap_extend")? {
+        bt2.read_gap_extend = v;
     }
-    if let Some(v) = config.get("ref_gap_open").and_then(|v| v.as_i64()) {
-        bt2.ref_gap_open = v as c_int;
+    if let Some(v) = config_cint(config, "ref_gap_open")? {
+        bt2.ref_gap_open = v;
     }
-    if let Some(v) = config.get("ref_gap_extend").and_then(|v| v.as_i64()) {
-        bt2.ref_gap_extend = v as c_int;
+    if let Some(v) = config_cint(config, "ref_gap_extend")? {
+        bt2.ref_gap_extend = v;
     }
     if let Some(s) = config.get("score_min").and_then(|v| v.as_str()) {
         let c = CString::new(s).map_err(|_| "score_min contains interior null byte")?;
@@ -699,11 +702,11 @@ fn build_config(
     }
 
     // Paired-end
-    if let Some(v) = config.get("min_insert").and_then(|v| v.as_i64()) {
-        bt2.min_insert = v as c_int;
+    if let Some(v) = config_cint(config, "min_insert")? {
+        bt2.min_insert = v;
     }
-    if let Some(v) = config.get("max_insert").and_then(|v| v.as_i64()) {
-        bt2.max_insert = v as c_int;
+    if let Some(v) = config_cint(config, "max_insert")? {
+        bt2.max_insert = v;
     }
     if let Some(s) = config.get("mate_orientation").and_then(|v| v.as_str()) {
         bt2.mate_orientation = parse_mate_orientation(s)?;
@@ -733,17 +736,17 @@ fn build_config(
     }
 
     // Effort
-    if let Some(v) = config.get("seed_mismatches").and_then(|v| v.as_i64()) {
-        bt2.seed_mismatches = v as c_int;
+    if let Some(v) = config_cint(config, "seed_mismatches")? {
+        bt2.seed_mismatches = v;
     }
-    if let Some(v) = config.get("seed_length").and_then(|v| v.as_i64()) {
-        bt2.seed_length = v as c_int;
+    if let Some(v) = config_cint(config, "seed_length")? {
+        bt2.seed_length = v;
     }
-    if let Some(v) = config.get("max_dp_failures").and_then(|v| v.as_i64()) {
-        bt2.max_dp_failures = v as c_int;
+    if let Some(v) = config_cint(config, "max_dp_failures")? {
+        bt2.max_dp_failures = v;
     }
-    if let Some(v) = config.get("max_seed_rounds").and_then(|v| v.as_i64()) {
-        bt2.max_seed_rounds = v as c_int;
+    if let Some(v) = config_cint(config, "max_seed_rounds")? {
+        bt2.max_seed_rounds = v;
     }
 
     // Effort / seeding (bt2 C API v0.4, commit d35e377)
@@ -847,7 +850,7 @@ fn build_config(
 /// daemon-side "one context = one resident worker" contract holds here.
 /// `execute` opens one for its single batch.
 ///
-/// CAVEAT (as of the v2.5.5-miint pin, bt2 C API v0.4): the C API does NOT keep
+/// CAVEAT (as of the v2.5.5-miint pin, bt2 C API v0.5): the C API does NOT keep
 /// the FM-index resident across calls. `bt2_align_create` loads no `Ebwt`; each
 /// `bt2_align_run` calls `driver<T>()`, which reconstructs the index every
 /// batch. The reuse above only amortizes process spawn + config-string
@@ -2092,6 +2095,47 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         assert_eq!(bt2.seed, 42);
     }
 
+    /// `nthreads` below 1 is refused, naming the knob, before a context is
+    /// created; so is one outside C int, which would wrap (2^32 + 1 to 1).
+    #[test]
+    fn test_config_nthreads_out_of_range_refused() {
+        for v in [0, -1, (1_i64 << 32) + 1] {
+            let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": v});
+            match build_config(&config_json, false) {
+                Ok(_) => panic!("nthreads={v} accepted"),
+                Err(err) => assert!(err.contains("nthreads"), "nthreads={v}: {err}"),
+            }
+        }
+    }
+
+    /// Every integer knob `describe()` lists is read as an integer of the
+    /// C field's width: a value that does not fit (2^32 + 1 would wrap to
+    /// one) or is not an integer is refused, naming the knob, not wrapped
+    /// or ignored. `seed` is 64-bit.
+    #[test]
+    fn test_config_integer_knobs_refuse_other_values() {
+        let params = Bowtie2AlignTool.describe().config_params;
+        let integers: Vec<&str> = (params.iter())
+            .filter(|p| p.param_type == "integer")
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(integers.len(), 19);
+        for knob in integers {
+            let mut refused = vec![serde_json::json!("4"), serde_json::json!(2.5)];
+            if knob != "seed" {
+                refused.push(serde_json::json!((1_i64 << 32) + 1));
+            }
+            for v in refused {
+                let mut config_json = serde_json::json!({"index_path": "/tmp/test"});
+                config_json[knob] = v.clone();
+                match build_config(&config_json, false) {
+                    Ok(_) => panic!("{knob}={v} accepted"),
+                    Err(err) => assert!(err.contains(knob), "{knob}={v}: {err}"),
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_config_missing_index_path() {
         let config_json = serde_json::json!({});
@@ -3141,6 +3185,31 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         let batch2 =
             make_single_end_input(&["read_b"], &[read2], &[Some(&"I".repeat(read2.len()))]);
         let output = ctx.run_batch(vec![batch2]).expect("Batch 2 failed");
+        assert_eq!(output.result["n_aligned"], 1);
+    }
+
+    /// A batch bowtie2 refuses (a quality string shorter than its read) is
+    /// answered with an error, and the context aligns the next batch.
+    #[test]
+    fn test_bowtie2_refused_batch_leaves_the_context_usable() {
+        let (_dir, prefix) = build_test_index();
+        let config = serde_json::json!({"index_path": prefix});
+        let mut ctx = Bowtie2AlignTool
+            .create_streaming_context(&config)
+            .expect("context creation failed")
+            .expect("tool should support streaming");
+
+        let read = &TEST_REF[10..37];
+        let short_qual = make_single_end_input(&["short"], &[read], &[Some("IIII")]);
+        let Err(err) = ctx.run_batch(vec![short_qual]) else {
+            panic!("short quality accepted");
+        };
+        assert!(!err.is_empty());
+
+        let batch = make_single_end_input(&["read"], &[read], &[Some(&"I".repeat(read.len()))]);
+        let output = ctx
+            .run_batch(vec![batch])
+            .expect("the batch after the refused one");
         assert_eq!(output.result["n_aligned"], 1);
     }
 }

@@ -67,7 +67,9 @@ child whose context does not open (a bad `index_path`) is not a crash:
 it answers every batch with the error, under that batch's `batch_id`;
 those answers do count as use, so a caller that keeps sending gets the
 same answer until it pauses past `worker_idle_ms` and the next batch's
-new child tries again. A child's response line the parent cannot parse
+new child tries again. Nor is a batch bowtie2 refuses (a quality string
+longer or shorter than its read): the child answers it with an error and
+aligns the next batch. A child's response line the parent cannot parse
 is still answered under the in-flight batch's `batch_id`, and a batch
 still queued when a worker is closed is answered with an error.
 In an in-process worker, a batch whose handling panics (decode, tool call
@@ -716,7 +718,7 @@ adapter rejects MIN > MAX before the C library sees it.
 **Index memory-mapping (`--mm`) defaults on; caller-controllable since
 `describe_version=5`.** `build_config` sets the C API's `memory_mapped = 1`
 unless the request supplies `"memory_mapped": false`, and the knob is in the
-`--describe` surface. The bowtie2 C API (v0.4, commit `d35e377`) reconstructs
+`--describe` surface. The bowtie2 C API (v0.5) reconstructs
 the FM-index per `bt2_align_run` rather than holding it resident — the
 persistent-`Ebwt` fix was declined upstream as too complex — so `--mm` is the
 mitigation: the per-batch reload becomes a page-cache mmap (minor faults)

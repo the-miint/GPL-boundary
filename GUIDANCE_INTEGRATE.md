@@ -588,7 +588,7 @@ per-shard parallelism for free. The four invariants miint relies on:
 
 **Index loading — gpl-boundary always memory-maps the index (`--mm`).**
 Invariant 1's "one loaded index" describes the daemon's worker model, not
-the C library. As of the v2.5.5-miint pin (bt2 C API v0.4), the bowtie2 C
+the C library. As of the v2.5.5-miint pin (bt2 C API v0.5), the bowtie2 C
 API *reconstructs* the FM-index on every `bt2_align_run` rather than holding
 it resident — the persistent-`Ebwt` refactor was declined upstream as too
 complex. To keep that per-batch reload cheap, gpl-boundary sets bowtie2's
