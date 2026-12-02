@@ -19,7 +19,10 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   JSON response
 - **Platform-abstracted shared memory**: uses `shm_open()` on both Linux and
   macOS (not `/dev/shm` file paths, which are Linux-only)
-- **WASM is a future goal**, not currently targeted
+- **WebAssembly**: the tools build for `wasm32-unknown-emscripten`, without
+  the daemon (it needs POSIX shared memory and worker processes), and their
+  unit tests run under node (see "WebAssembly" under "Build"). No module a
+  WebAssembly host loads is built yet.
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -160,7 +163,10 @@ documentation for the separate submodule development teams.
 Each tool gets:
 1. A git submodule under `ext/<toolname>`
 2. A `build_<toolname>()` function in `build.rs` (separate `cc::Build` per tool
-   to prevent symbol collisions)
+   to prevent symbol collisions), behind a cargo feature for the tool's family
+   (`Cargo.toml` `[features]`, in `default`; the module is
+   `#[cfg(feature = ...)]` in `src/tools/mod.rs`), calling `emscripten_flags`
+   and branching for emscripten where the library needs it
 3. An adapter in `src/tools/<toolname>.rs` implementing `GplTool`
 4. Auto-registration via `inventory::submit!` in the tool module (no manual
    dispatch code needed)
@@ -192,7 +198,9 @@ We do not exhaustively test submodules; that is their own CI's job.
 cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
-make test-scripts    # shell tests for the review tooling (no Rust toolchain needed)
+make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
+make check-wasm      # each family's unit tests for wasm32-unknown-emscripten, run under node
+make test-scripts    # shell tests for the review tooling and the wasm lane (no Rust toolchain needed)
 ```
 
 The `build.rs` compiles C/C++ sources from submodules using the `cc` crate;
@@ -201,6 +209,41 @@ crate or anything runs `cmake`. The system dependencies are zlib
 (`sudo apt-get install libz-dev` on Debian/Ubuntu; on macOS it ships in the
 SDK) and, on macOS, Homebrew's libomp for FastTree's OpenMP
 (`brew install libomp`; see "FastTree threads").
+
+Each tool family is a cargo feature (`prodigal`, `fasttree`, `bowtie2`; all
+in `default`): a build with one compiles and registers only that family.
+
+### WebAssembly
+
+`scripts/check-wasm.sh <variant>` builds a family's unit tests for
+`wasm32-unknown-emscripten` and runs them under node; `make check-wasm` runs
+every variant, and CI's `wasm` job runs each. The variants are `prodigal`,
+`fasttree`, `bowtie2` and `bowtie2-threads` (bowtie2 with WebAssembly
+threads: the `atomics` and `bulk-memory` target features). The toolchain is
+miint's, and the script checks it: emsdk 6.0.9 (`source
+<emsdk>/emsdk_env.sh` first), Rust 1.96.0 with `rust-src` and the
+`wasm32-unknown-emscripten` target (std is rebuilt with `-Zbuild-std`, under
+`RUSTC_BOOTSTRAP=1`, with WebAssembly exceptions), node 22.12 or later.
+`tests/shell/check_wasm_lane.sh` holds CI's matrix and pins to the script's.
+
+- Flags every emscripten link of this crate needs live in `build.rs`
+  (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
+  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack,
+  a growable heap, `-pthread` with `atomics`). Test-only flags (NODERAWFS,
+  EXIT_RUNTIME, the `timeout` runner) stay in the script.
+- The native front end (`daemon.rs`, `frontend.rs`, `registry.rs`,
+  `rusage.rs`, `shm.rs`, `workers.rs`, `arrow_ipc`'s shared-memory half,
+  `test_util::shm`) is `#[cfg(not(target_os = "emscripten"))]`; `main` is a
+  stub there.
+- A knob the build cannot honour is refused, naming it: FastTree `threads`
+  above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics`, bowtie2
+  `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false there and
+  `--describe` says so). The describe surface is otherwise the same.
+- A test that cannot run on a target is gated with its reason. Under node the
+  test binaries see the host's file system (NODERAWFS), cannot start
+  processes (the FastTree fixture is extracted by the script) and have no
+  FIFOs; emscripten ignores the thread-pool limits there, so they are not
+  tested.
 
 ## Code organization
 
@@ -288,7 +331,9 @@ the landmark assertion in the same commit.
 ### FastTree threads
 
 `build.rs` defines `-DOPENMP -fopenmp` for fasttree's `cc::Build` and
-links the appropriate OpenMP runtime at link time:
+links the appropriate OpenMP runtime at link time (not on emscripten, which
+has no OpenMP: there FastTree runs on one thread and `threads` above 1 is
+refused):
 - Linux: probes `-fopenmp` via `cc::Build::is_flag_supported` (panics
   with a remediation message if absent), then picks `gomp` (gcc) or
   `omp` (clang) based on `cc::Compiler::is_like_clang()`.
@@ -333,9 +378,11 @@ thread.
   `non_null`, `c_strings`) give the messages.
 - **Tool registration**: tools self-register via `inventory::submit!`. No
   manual dispatch match arms. Duplicate names are caught at startup.
-- **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`, `cargo clippy`,
-  `cargo fmt --check` and `make test-scripts`; `review-loop-check` reads the
-  PR description (see "Reviewing a branch").
+- **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,
+  `cargo clippy --all-targets`, `make check-features`, `cargo fmt --check`,
+  `make test-scripts` and, on Linux, the `wasm` job (one per
+  `scripts/check-wasm.sh` variant); `review-loop-check` reads the PR
+  description (see "Reviewing a branch").
 - **No Newick output**: fasttree returns SOA tree structure as Arrow columnar
   data, not Newick strings.
 - **Arrow IPC stream format** (not file format) for shared memory exchange.
@@ -728,6 +775,10 @@ instead of a whole-index read-copy. It defaults to on for that reason;
 turning it off is a diagnostic lever (contrast the page-fault/RSS profile, e.g.
 alongside the opt-in `metrics` object below). Requires the `.bt2` files to stay
 on disk unmodified for the worker's lifetime (caller-owned, already true).
+A WebAssembly build of bowtie2 has no memory mapping (`BOWTIE_MM` is not
+defined there): `memory_mapped` defaults to false, `--describe` says so, and
+`true` is refused. Both bowtie2 tools refuse `nthreads` above 1 in a
+WebAssembly build without threads.
 
 Commit `d35e377` (bt2 C API v0.4) also added four seeding knobs, now exposed
 as config params (`describe_version=4`, later bumped to 5 — see below):

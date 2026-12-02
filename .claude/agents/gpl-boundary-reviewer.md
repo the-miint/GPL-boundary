@@ -125,11 +125,12 @@ Only rules whose trigger appears in the diff can fire.
 | A `GplTool` impl, a `ToolOutput` built in `src/tools/**`, a tool's input reader | R4, R5 |
 | `src/registry.rs`, `src/workers.rs`, a thread, `Mutex` / `Arc` / an atomic / a channel | R3, R1 |
 | `src/rusage.rs`, the `metrics` object | R2, R11 |
-| `tests/**`, a `#[test]`, `src/test_util.rs`, a fixture | R5 |
+| `tests/**`, a `#[test]`, `src/test_util/**`, a fixture, `src/tools/testdata/**` | R5 |
 | A numeric literal or tolerance in an assertion; a parity or golden test | R5 |
 | `build.rs`, `Cargo.toml` / `Cargo.lock`, `.gitmodules`, an `ext/*` pointer bump, a vendored source (`vendor/**`) | R6 |
 | `.github/workflows/**`, `scripts/**`, `tests/shell/**`, `Makefile`, `install.sh` | R6, R1 |
 | `#[cfg(target_os = …)]`, a `libc::` call, `/proc`, macOS-specific code | R6 |
+| `target_os = "emscripten"`, `target_feature`, an emscripten flag or branch in `build.rs`, `scripts/check-wasm.sh`, a cargo feature or `#[cfg(feature = …)]` | R6, R5 |
 | A guard, a `Response::error` or a tool's `Err(…)` refusal, a non-test `unwrap` / `expect` / `panic!`, a substituted default | R1 |
 | Two structurally similar code paths; a repeated literal or error message; a helper in a tool-named module | R7 |
 | Any new or changed doc, docstring or comment; `CLAUDE.md`, `README.md`, `GUIDANCE*.md`, `.claude/**` | R8 |
@@ -145,7 +146,7 @@ Always run, in this order.
 
 1. **Existing-primitive-first.** For every site in the diff that builds a capability (test oracles included), before any other rule is applied to that code:
    - **Does arrow-rs already do it?** Readers, writers, casts, builders, compute kernels.
-   - **Does this repository already do it?** `src/arrow_ipc.rs` (shared-memory IPC reads and writes, `ShmOutputs`), `src/protocol.rs` (the envelopes and `Response` constructors), `src/test_util.rs` (test helpers; `test_util::shm` for segments), the knob and input helpers in `src/tools/mod.rs` (`config_knobs_known`, `utf8_column`, `non_null`, `c_strings` and their neighbours). `rg` them, then the issue and PR list with `--state all`.
+   - **Does this repository already do it?** `src/arrow_ipc.rs` (shared-memory IPC reads and writes, `ShmOutputs`), `src/protocol.rs` (the envelopes and `Response` constructors), `src/test_util/` (test helpers and per-family fixtures; `test_util::shm` for segments), the knob and input helpers in `src/tools/mod.rs` (`config_knobs_known`, `utf8_column`, `non_null`, `c_strings` and their neighbours). `rg` them, then the issue and PR list with `--state all`.
    - **Does the C library already expose it?** Read the header under `ext/<tool>/`.
    - **Does it belong elsewhere?** A capability general to the tool goes into the fork's C API (fork mode); one that is about SQL or DuckDB belongs in miint, not here.
 
@@ -234,6 +235,9 @@ A test that cannot fail when the behaviour it is named for breaks is wrong.
 - **Linux and macOS are both supported.** Shared-memory semantics differ (`CLAUDE.md`, "Arrow IPC write strategy"); OpenMP is found differently (`CLAUDE.md`, "FastTree threads"). Linux-only code (`/proc`, a second `ftruncate`) is gated with `#[cfg]` and documented as Linux-only, as the `metrics` fields are.
 - **Shell runs under bash 3.2 on macOS**, with the BSD tools. A script or shell test avoids what bash 3.2 handles differently from bash 5; one case: an ANSI-C `$'…'` escape that decodes to a backtick or `$` inside a double-quoted `${…}` is then expanded as a command or a parameter. A single-quoted variable carries such text safely. Probe with `docker run bash:3.2` (bash 3.2 with busybox tools; the macOS CI lane covers the BSD tools).
 - **A submodule pin** points at a commit on the fork branch `.gitmodules` names, respects the documented floors (FastTree at or after `2a6c14b`, `CLAUDE.md`, "FastTree threads"), is exercised by this PR, and its log for the range is read. A config struct that grew in the C API grows in its Rust mirror, with the size test updated.
+- **Each tool family is a cargo feature** (`Cargo.toml` `[features]`), and a build with one family compiles, lints and passes its tool tests (`make check-features`): code one family's build leaves unused is gated with that family's `#[cfg(feature = …)]`, or allowed dead in a subset build where the module says why, not left to warn.
+- **The WebAssembly build** (`wasm32-unknown-emscripten`; `CLAUDE.md`, "WebAssembly") builds in every variant of `scripts/check-wasm.sh`. Native-only code (shared memory, signals, processes, the daemon) sits behind `#[cfg(not(target_os = "emscripten"))]`. Flags every emscripten link needs live in `build.rs` (`emscripten_flags` on every `cc::Build`, `link_emscripten`); flags only the test binaries need (NODERAWFS, EXIT_RUNTIME, the runner) stay in the script, so a product link never inherits them. With the `atomics` target feature every C and C++ object and the link get `-pthread`: without it they still link but are compiled for one thread, so C and Rust disagree about threads.
+- **A knob the build cannot honour is refused, naming it** (a thread count above 1 without threads, memory mapping without `BOWTIE_MM`), never quietly run otherwise; where the target's default differs, `--describe` says so, and the native surface stays byte-identical. A test that cannot run on a target is gated with its reason, not deleted or weakened. The script's variants and pins, `make check-wasm` and CI's `wasm` job agree (`tests/shell/check_wasm_lane.sh`).
 - **A new dependency is its own decision.** A crate or a system library states what it buys over the best path without it, and is checked against the release build (`.github/workflows/release.yml`), `install.sh`, `CLAUDE.md` "Build" and `README.md` "Building from source" and "Building".
 
 ### R7 — Reuse and convergence [strong]

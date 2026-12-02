@@ -72,6 +72,37 @@ jobs:
       # Each tool family built alone, linted and its tool tests run.
       - run: make check-features
 
+  # Each tool family's unit tests built for wasm32-unknown-emscripten and run
+  # under node, with the toolchain scripts/check-wasm.sh pins (miint's);
+  # tests/shell/check_wasm_lane.sh holds the matrix and the pins to it.
+  wasm:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [prodigal, fasttree, bowtie2, bowtie2-threads]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: 6.0.9
+          actions-cache-folder: emsdk-cache
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          targets: wasm32-unknown-emscripten
+          components: rust-src
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.variant }}
+          workspaces: ". -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}"
+      - run: scripts/check-wasm.sh ${{ matrix.variant }}
+
   fmt:
     runs-on: ubuntu-latest
     steps:

@@ -87,7 +87,14 @@ for contributors already set up:
 cargo build          # debug build
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
+make check-features  # each tool family (a cargo feature) built and tested alone
+make check-wasm      # the tools' unit tests built for WebAssembly, run under node
 ```
+
+The tools also build for WebAssembly (`wasm32-unknown-emscripten`), without
+the daemon, which needs POSIX shared memory. `make check-wasm` needs emsdk
+6.0.9's `emcc` on PATH, Rust 1.96.0 with `rust-src` and the target, and
+node 22.12 or later; `scripts/check-wasm.sh` checks each.
 
 ## Introspection
 
