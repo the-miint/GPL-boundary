@@ -980,10 +980,10 @@ fn test_subprocess_refused_batch_leaves_the_worker_running() {
         let refused = answer(batch_id);
         assert_eq!(refused["success"].as_bool(), Some(false), "{refused}");
         let error = refused["error"].as_str().unwrap();
+        // The tool's own refusal, as `run_batch` gives it in-process: not
+        // a crash, a dead worker or an unreadable answer.
         assert!(
-            ["dead", "crash", "exited unexpectedly"]
-                .iter()
-                .all(|s| !error.contains(s)),
+            error.contains("bowtie2 driver threw an exception"),
             "{error}"
         );
     }

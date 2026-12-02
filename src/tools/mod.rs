@@ -219,10 +219,9 @@ pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Optio
     config_knob(config, name, "a number", serde_json::Value::as_f64)
 }
 
-/// A JSON integer, signed or unsigned, widened so neither range is cut.
+/// A JSON integer, signed or unsigned (`i128` holds both ranges).
 fn json_integer(v: &serde_json::Value) -> Option<i128> {
-    let signed = v.as_i64().map(i128::from);
-    signed.or_else(|| v.as_u64().map(i128::from))
+    v.as_number()?.as_i128()
 }
 
 /// An integer knob (64-bit).

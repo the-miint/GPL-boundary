@@ -3381,7 +3381,7 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
                     read.len()
                 );
             };
-            assert!(!err.is_empty());
+            assert!(err.contains("bowtie2 driver threw an exception"), "{err}");
         }
 
         let batch = make_single_end_input(&["read"], &[read], &[Some(&"I".repeat(read.len()))]);
