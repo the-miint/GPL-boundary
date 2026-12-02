@@ -33,8 +33,8 @@ Single-threaded FastTree is deterministic given a fixed seed. All parity
 tests in this repo run with `threads=1`. Multi-thread tests assert
 statistical/topology invariants only.
 
-**Use the non-OpenMP `FastTree` binary.** Phase 2 enabled OpenMP in
-`build.rs` (`-DOPENMP -fopenmp`); the FastTree submodule at SHA
+**Use the non-OpenMP `FastTree` binary.** `build.rs` builds FastTree with
+OpenMP natively (`-DOPENMP -fopenmp`; not for WebAssembly); the FastTree submodule at SHA
 `2a6c14b` gates the `MLQuartetNNI` star-topology override on
 `omp_get_max_threads() == 1` at runtime, so OpenMP and non-OpenMP
 builds produce bit-equal trees at one thread. Bioconda's
@@ -58,7 +58,9 @@ FastTree 2>&1 | head -1  # should print "Double precision" (no "OpenMP")
 The 50-sequence prefix of `ext/fasttree/16S_500.tar.gz`'s `16S.1.p`
 is the default fixture. The Rust test harness extracts the PHYLIP
 file lazily under `target/fasttree-testdata/` once per process via
-`OnceLock` (see `src/test_util.rs::extracted_16s_phylip`). For
+`OnceLock` (see `src/test_util/fasttree.rs::extracted_16s_phylip`); a
+WebAssembly test binary cannot start `tar`, so `scripts/check-wasm.sh
+fasttree` extracts it before the run. For
 manual regen, you also need a FASTA copy under `target/scratch/`:
 
 ```bash
@@ -96,7 +98,7 @@ conda run -n fasttree FastTree -nt -seed 12345 \
     [knob-flags] target/scratch/16S.1.50seq.fasta > target/scratch/expected.nwk
 ```
 
-### All wired parity tests (as of Phase 3)
+### All wired parity tests
 
 Each line below is the canonical regen invocation for one
 `_parity`-suffixed test. The fixture column shows which fasta the
@@ -124,6 +126,16 @@ hardcoded Newick and therefore have no regen command.
 | `test_gamma_parity` | 50 | `-gamma` |
 
 The CLI invocation is always `conda run -n fasttree FastTree -nt -seed 12345 [flags] target/scratch/16S.1.<size>seq.fasta`.
+
+## On WebAssembly, and the simulated alignment
+
+The tests above run unchanged under node (`make check-wasm`), and their
+Newick strings match there exactly. One more test,
+`test_simulated_alignment_matches_native`, builds a tree from a simulated
+alignment (`test_util::simulated_alignment(60, 600)`) and compares it with
+the adapter's own output on x86-64 Linux, not with the CLI, within the
+bounds its doc comment states and explains. To regenerate it, run the test
+on x86-64 Linux; a failure prints the tree it got.
 
 ## When to regenerate
 

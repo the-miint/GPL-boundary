@@ -2,8 +2,8 @@
 //! and returns the SOA tree as a record batch.
 
 use crate::tools::{
-    c_strings, checked_cint, non_null, utf8_column, ConfigParam, FieldDescription, GplTool,
-    OutputDescription, ToolDescription, ToolOutput,
+    c_strings, checked_cint, non_null, thread_count, utf8_column, ConfigParam, FieldDescription,
+    GplTool, OutputDescription, ToolDescription, ToolOutput,
 };
 use arrow::array::{
     BooleanArray, Float64Builder, Int32Array, Int64Array, Int64Builder, StringArray,
@@ -101,7 +101,8 @@ extern "C" {
 }
 
 const FASTTREE_OK: c_int = 0;
-const FASTTREE_VERSION: &str = "2.3.0";
+/// `FASTTREE_VERSION_STRING` from the library's header (build.rs).
+const FASTTREE_VERSION: &str = env!("FASTTREE_VERSION");
 
 /// C-callable log callback that writes messages to stderr.
 /// Passed as `log_callback` to fasttree when verbose mode is enabled.
@@ -197,7 +198,8 @@ fn output_schema() -> Schema {
 ///   consult `OMP_NUM_THREADS`). Reproducibility-by-default;
 ///   parallelism is opt-in. Values >1 trade topology determinism
 ///   for speed (FastTree's NNI/SPR phases produce floating-point
-///   non-determinism across thread counts).
+///   non-determinism across thread counts). A WebAssembly build has
+///   no threads and refuses values above 1.
 /// - `model`: "auto" (default) | "jtt" | "lg" | "wag" | "jc" | "gtr".
 ///   Maps to `fasttree_model_t` enum (0..5). Mutually exclusive with
 ///   conflicting `seq_type`: `jtt`/`lg`/`wag` require protein,
@@ -243,9 +245,11 @@ fn output_schema() -> Schema {
 /// - `gamma`: bool → `gamma_log_lk`. Reports the gamma-rescaled
 ///   log-likelihood in `result.stats.gamma_log_lk` AND rescales all
 ///   branch lengths by the fitted gamma factor (the C library does
-///   the rescale unconditionally when this is set; see
-///   `fasttree_api.c:373-374`). Tree clade structure is unchanged;
-///   branch length numerics differ from a non-gamma run.
+///   the rescale whenever it fits the model; see
+///   `fasttree_api.c:369-378`). Tree clade structure is unchanged;
+///   branch length numerics differ from a non-gamma run. The model is
+///   fitted after ML NNI over the rate categories, so `gamma=true` with
+///   `noml=true`, `mlnni=0` or `cat=1` is a conflict.
 fn apply_json_to_config(
     config: &serde_json::Value,
     ft_config: &mut FastTreeConfig,
@@ -385,13 +389,10 @@ fn apply_json_to_config(
     // which would make adapter behavior depend on the daemon's
     // environment. We override to 1 unless the caller explicitly opts
     // in — single-thread is deterministic, multi-thread is not.
+    // A WebAssembly build has no OpenMP (build.rs), so it has one thread.
     let threads = config.get("threads").and_then(|v| v.as_i64()).unwrap_or(1);
-    if threads < 1 {
-        return Err(format!(
-            "threads must be >= 1 (got {threads}); set explicitly or omit for default 1"
-        ));
-    }
-    ft_config.n_threads = checked_cint("threads", threads)?;
+    let has_threads = !cfg!(target_os = "emscripten");
+    ft_config.n_threads = thread_count("threads", checked_cint("threads", threads)?, has_threads)?;
 
     // model + gtrrates + gtrfreq.
     // Resolve the model string before consulting GTR arrays so a single
@@ -566,6 +567,24 @@ fn apply_json_to_config(
 
     // gamma
     if let Some(b) = config.get("gamma").and_then(|v| v.as_bool()) {
+        // FastTree fits the gamma model after ML NNI, over its rate
+        // categories; with ML NNI off or one category it reports -1, as
+        // when gamma is off.
+        let without = if noml {
+            Some(("noml=true", "ML NNI"))
+        } else if mlnni == Some(0) {
+            Some(("mlnni=0", "ML NNI"))
+        } else if ft_config.n_rate_cats == 1 {
+            Some(("cat=1", "more than one rate category"))
+        } else {
+            None
+        };
+        if let (true, Some((knob, needs))) = (b, without) {
+            return Err(format!(
+                "config conflict: gamma=true cannot be combined with {knob} \
+                 (the gamma model needs {needs})"
+            ));
+        }
         ft_config.gamma_log_lk = i32::from(b);
     }
 
@@ -890,7 +909,7 @@ impl GplTool for FastTreeTool {
                     name: "gamma",
                     param_type: "boolean",
                     default: serde_json::json!(false),
-                    description: "Report the gamma-rescaled log-likelihood in result.stats.gamma_log_lk AND rescale every branch length by the fitted gamma factor. Clade structure is unchanged; branch length numerics differ.",
+                    description: "Report the gamma-rescaled log-likelihood in result.stats.gamma_log_lk AND rescale every branch length by the fitted gamma factor. Clade structure is unchanged; branch length numerics differ. The model is fitted after ML NNI over the rate categories: refused with noml=true, mlnni=0 or cat=1.",
                     allowed_values: vec![],
                 },
             ],
@@ -1157,7 +1176,7 @@ mod tests {
     use super::*;
     use crate::test_util::{
         assert_outputs_described, extracted_16s_phylip, outputs_of, parse_interleaved_phylip,
-        subset_alignment,
+        simulated_alignment, subset_alignment,
     };
     use arrow::array::{Array, Float64Array};
     use std::ffi::CString;
@@ -1650,7 +1669,8 @@ mod tests {
 
     /// Build a tree from `alignment` by driving the C library directly
     /// (skipping the JSON decoder + Arrow IPC layers) and serialize the
-    /// SOA to a Newick string via `fasttree_tree_soa_to_newick`. The
+    /// SOA to a Newick string via `fasttree_tree_soa_to_newick`, returned
+    /// with the tree's log-likelihood. The
     /// `configure` closure runs after `fasttree_config_init`, allowing
     /// per-test knob overrides on top of the C library's defaults. The
     /// closure may return `Err` to abort before `fasttree_create`.
@@ -1662,7 +1682,7 @@ mod tests {
         alignment: &[(String, String)],
         configure: impl FnOnce(&mut FastTreeConfig) -> Result<(), String>,
         show_support: bool,
-    ) -> Result<String, String> {
+    ) -> Result<(String, f64), String> {
         // alignment[0].1.len() below would panic on an empty slice;
         // surface that as an error instead.
         if alignment.is_empty() {
@@ -1711,7 +1731,7 @@ mod tests {
 
         fasttree_tree_soa_free(tree);
         fasttree_destroy(ctx);
-        Ok(newick)
+        Ok((newick, stats.log_likelihood))
     }
 
     /// Drive the production JSON decoder + the C library + the test-only
@@ -1728,6 +1748,7 @@ mod tests {
             |cfg| apply_json_to_config(config_json, cfg),
             show_support,
         )
+        .map(|(newick, _)| newick)
     }
 
     /// Native-FastTree parity baseline: 50-sequence subset of
@@ -2251,6 +2272,135 @@ mod tests {
         assert_eq!(cfg.ml_nni_rounds, 0);
     }
 
+    // === simulated alignment ===
+
+    /// A Newick token: punctuation or a name, or the number after `)` (a
+    /// support value) or `:` (a branch length).
+    #[derive(Debug)]
+    enum NewickToken<'a> {
+        Text(&'a str),
+        Support(f64),
+        Length(f64),
+    }
+
+    fn newick_tokens(newick: &str) -> Vec<NewickToken<'_>> {
+        let mut tokens = Vec::new();
+        let mut after = None;
+        let mut rest = newick;
+        while !rest.is_empty() {
+            let end = rest.find(|c| "(),:;".contains(c)).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
+            if !word.is_empty() {
+                tokens.push(match after {
+                    Some(':') => NewickToken::Length(word.parse().unwrap()),
+                    Some(')') => NewickToken::Support(word.parse().unwrap()),
+                    _ => NewickToken::Text(word),
+                });
+            }
+            if tail.is_empty() {
+                break;
+            }
+            tokens.push(NewickToken::Text(&tail[..1]));
+            after = tail.chars().next();
+            rest = &tail[1..];
+        }
+        tokens
+    }
+
+    /// The largest differences between two Newick strings' support values
+    /// and between their branch lengths, or the first token where their
+    /// names or structure differ.
+    fn newick_deviation(actual: &str, expected: &str) -> Result<(f64, f64), String> {
+        let (actual, expected) = (newick_tokens(actual), newick_tokens(expected));
+        let (mut support, mut length) = (0f64, 0f64);
+        for (i, pair) in actual.iter().zip(&expected).enumerate() {
+            match pair {
+                (NewickToken::Text(a), NewickToken::Text(e)) if a == e => {}
+                (NewickToken::Support(a), NewickToken::Support(e)) => {
+                    support = support.max((a - e).abs())
+                }
+                (NewickToken::Length(a), NewickToken::Length(e)) => {
+                    length = length.max((a - e).abs())
+                }
+                (a, e) => return Err(format!("token {i} is {a:?}, expected {e:?}")),
+            }
+        }
+        if actual.len() != expected.len() {
+            return Err(format!(
+                "{} tokens, expected {}",
+                actual.len(),
+                expected.len()
+            ));
+        }
+        Ok((support, length))
+    }
+
+    /// `newick_deviation` reports number drift, and refuses a name or
+    /// structure change.
+    #[test]
+    fn test_newick_deviation() {
+        let tree = "((a:0.1,b:0.2)0.900:0.3,c:0.4);\n";
+        let (support, length) = newick_deviation(tree, tree).unwrap();
+        assert_eq!((support, length), (0.0, 0.0));
+        let drift = "((a:0.1,b:0.25)0.902:0.3,c:0.4);\n";
+        let (support, length) = newick_deviation(drift, tree).unwrap();
+        assert!((support - 0.002).abs() < 1e-12 && (length - 0.05).abs() < 1e-12);
+        for other in [
+            "((a:0.1,d:0.2)0.900:0.3,c:0.4);\n",
+            "((a:0.1,c:0.2)0.900:0.3,b:0.4);\n",
+            "(a:0.1,(b:0.2,c:0.4)0.900:0.3);\n",
+            "((a:0.1,b:0.2)0.900:0.3,c:0.4,d:0.5);\n",
+            "((a:0.1,b:0.2)0.900:0.3,c:0.4);",
+        ] {
+            assert!(newick_deviation(other, tree).is_err(), "{other}");
+        }
+    }
+
+    /// A simulated alignment (`simulated_alignment(60, 600)`, the
+    /// adapter's defaults) gives native Linux's tree on every target: the
+    /// same names, structure and branch lengths (as the Newick prints
+    /// them), a log-likelihood within `LOG_LK_BOUND`, and support values
+    /// that differ by at most one of the 1000 SH-like resamples. Under node
+    /// the log-likelihood is bit-equal and one support value differs by
+    /// one resample (0.791 natively, 0.792); the 16S parity tests above
+    /// are exact there. Another libm, or fused multiply-adds (macOS
+    /// arm64), may move the log-likelihood's last bits: the bound allows
+    /// that and nothing a change to the tree would do.
+    ///
+    /// `EXPECTED` and `EXPECTED_LOG_LK` are the output of this test on
+    /// x86-64 Linux (gcc); a failure prints the tree it got.
+    #[test]
+    fn test_simulated_alignment_matches_native() {
+        const EXPECTED: &str = "(((s17:0.000000005,s31:0.044300198)1.000:0.044275331,s19:0.039035554)0.879:0.000000005,((s11:0.000000005,((s12:0.000000005,(s45:0.048525743,s18:0.036610236)0.726:0.000000005)1.000:0.035491869,(s14:0.000000005,((s25:0.000556649,s50:0.029989752)1.000:0.042654882,(s21:0.000000005,(s36:0.000000005,(s47:0.044132968,(s53:0.000000005,(s56:0.002086604,s58:0.058592459)1.000:0.047538871)1.000:0.040010687)0.000:0.000000005)1.000:0.024690005)0.412:0.002397569)1.000:0.038351156)1.000:0.051769704)0.744:0.001505468)1.000:0.030700138,((s7:0.000000005,(s20:0.037879375,s29:0.049082712)0.913:0.000000005)0.989:0.000000005,s10:0.040031480)1.000:0.036320946)0.736:0.001850489,(((s6:0.030308218,(s27:0.000000005,(s42:0.000000005,s44:0.038241541)1.000:0.024606069)1.000:0.034452528)0.754:0.001837142,((s9:0.000000005,((s16:0.000000005,s57:0.044250065)0.999:0.037388407,(s40:0.034760007,((s24:0.000000005,s51:0.037405691)1.000:0.028940763,s22:0.000000005)0.000:0.000000005)0.999:0.030877127)0.743:0.001593312)1.000:0.039575692,((s5:0.003464763,s13:0.032468247)1.000:0.036192241,(s0:0.000000006,(s1:0.044474961,((s2:0.000000005,(((s3:0.000000005,((s15:0.036971719,s37:0.059423187)0.904:0.000000005,((s30:0.000160134,s33:0.055209621)1.000:0.057308248,((s23:0.001827999,s28:0.035392969)1.000:0.050839074,(s8:0.000000005,(s26:0.000000005,((s32:0.001848947,s54:0.026542900)1.000:0.034743640,(s34:0.000000005,(s41:0.000000005,s48:0.045363995)1.000:0.044516715)1.000:0.046588726)0.761:0.000000005)1.000:0.026554847)1.000:0.045216670)0.379:0.004058363)0.908:0.000000005)0.000:0.000000005)0.883:0.000000005,(s39:0.055056656,((s49:0.000000005,s55:0.033492846)1.000:0.039502092,(s35:0.000000005,(s59:0.052327489,(s38:0.000000005,s43:0.042567547)0.763:0.002934489)1.000:0.032148201)0.721:0.000000005)1.000:0.047316539)0.427:0.002871090)1.000:0.051063189,s46:0.044065193)0.881:0.007494718)1.000:0.053904061,s52:0.056581929)0.742:0.001538959)0.209:0.000000005)0.756:0.002333702)1.000:0.040227992)0.926:0.000000006)0.791:0.000000005,s4:0.000000005)0.000:0.000000005);\n";
+        const EXPECTED_LOG_LK: f64 = -10930.437394140266;
+        const LOG_LK_BOUND: f64 = 1e-6;
+        const RESAMPLES: f64 = 1000.0;
+
+        let alignment = simulated_alignment(60, 600);
+        let (newick, log_lk) = unsafe {
+            build_newick_via_c(
+                &alignment,
+                |cfg| apply_json_to_config(&serde_json::json!({}), cfg),
+                true,
+            )
+        }
+        .unwrap();
+        let (support, length) =
+            newick_deviation(&newick, EXPECTED).unwrap_or_else(|e| panic!("{e}; tree: {newick}"));
+        assert!(
+            (support * RESAMPLES).round() <= 1.0,
+            "a support value differs by {support}; tree: {newick}"
+        );
+        assert!(
+            length == 0.0,
+            "a branch length differs by {length}; tree: {newick}"
+        );
+        assert!(
+            (log_lk - EXPECTED_LOG_LK).abs() <= LOG_LK_BOUND,
+            "log-likelihood {log_lk:?}, expected {EXPECTED_LOG_LK:?}"
+        );
+    }
+
     // === threads ===
 
     /// `threads=1` reproduces the existing 50-seq parity baseline, proving
@@ -2298,6 +2448,9 @@ mod tests {
     ///   Topology errors are detected upstream by the leaf-set and
     ///   tree-shape checks; the log-likelihood assertion only catches
     ///   the *kind* of regression numerics can produce (NaN/Inf).
+    ///
+    /// Native only: a WebAssembly build refuses `threads` above 1.
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn test_threads_4_sanity() {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
@@ -2378,6 +2531,20 @@ mod tests {
         assert!(
             err.contains("threads"),
             "expected 'threads' in error, got: {err}"
+        );
+    }
+
+    /// A WebAssembly build has no OpenMP: `threads` above 1 is refused,
+    /// naming the knob, rather than run on one thread.
+    #[cfg(target_os = "emscripten")]
+    #[test]
+    fn test_threads_above_one_refused_without_threads() {
+        let mut cfg: FastTreeConfig = unsafe { std::mem::zeroed() };
+        unsafe { fasttree_config_init(&mut cfg) };
+        let err = apply_json_to_config(&serde_json::json!({"threads": 2}), &mut cfg).unwrap_err();
+        assert!(
+            err.contains("threads") && err.contains("WebAssembly"),
+            "expected the knob and the build named, got: {err}"
         );
     }
 
@@ -2932,6 +3099,19 @@ mod tests {
         assert_eq!(cfg.fastest, 0);
     }
 
+    /// The version reported is the library's, as its header defines it.
+    #[test]
+    fn test_version_is_the_librarys() {
+        let header = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/ext/fasttree/fasttree.h"
+        ));
+        let define = (header.lines())
+            .find(|l| l.starts_with("#define FASTTREE_VERSION_STRING"))
+            .unwrap();
+        assert_eq!(FastTreeTool.version(), define.split('"').nth(1).unwrap());
+    }
+
     // === gamma ===
 
     /// `gamma=true` flips `cfg.gamma_log_lk = 1`. Topology is
@@ -2946,11 +3126,42 @@ mod tests {
         assert_eq!(cfg.gamma_log_lk, 1);
     }
 
-    /// End-to-end: `gamma=true` populates `result.stats.gamma_log_lk`
-    /// with a finite negative value (the actual gamma log-likelihood).
-    /// `gamma` absent leaves it at the C library's `-1.0` sentinel.
-    /// This is the first knob whose effect is observable only in the
-    /// response metadata, not the Newick.
+    /// FastTree fits the gamma model after ML NNI, over its rate
+    /// categories: with ML NNI off or one category there is none, so
+    /// `gamma=true` there is refused, naming the knob, rather than answered
+    /// with -1 as if gamma were off. Without `gamma` the knobs stand.
+    #[test]
+    fn test_gamma_without_ml_nni_or_categories_refused() {
+        for (knobs, named) in [
+            (serde_json::json!({"noml": true}), "noml=true"),
+            (serde_json::json!({"mlnni": 0}), "mlnni=0"),
+            (serde_json::json!({"noml": true, "mlnni": 0}), "noml=true"),
+            (serde_json::json!({"cat": 1}), "cat=1"),
+        ] {
+            let mut cfg: FastTreeConfig = unsafe { std::mem::zeroed() };
+            unsafe { fasttree_config_init(&mut cfg) };
+            apply_json_to_config(&knobs, &mut cfg).unwrap();
+            let mut with_gamma = knobs.clone();
+            with_gamma["gamma"] = serde_json::json!(false);
+            apply_json_to_config(&with_gamma, &mut cfg).unwrap();
+            with_gamma["gamma"] = serde_json::json!(true);
+            let err = apply_json_to_config(&with_gamma, &mut cfg).unwrap_err();
+            assert!(
+                err.contains("gamma=true") && err.contains(named),
+                "{with_gamma}: {err}"
+            );
+        }
+    }
+
+    /// End-to-end: `gamma=true` reports the gamma log-likelihood in
+    /// `result.stats.gamma_log_lk`, the CLI's to the digits it prints;
+    /// `gamma` absent leaves the C library's `-1.0` sentinel. This is the
+    /// first knob whose effect is observable only in the response
+    /// metadata, not the Newick.
+    ///
+    /// The CLI's value, from its log ("Gamma(20) LogLk = -24609.546"):
+    ///   conda run -n fasttree FastTree -nt -seed 12345 -gamma \\
+    ///       target/scratch/16S.1.50seq.fasta
     #[test]
     fn test_gamma_response_stats() {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
@@ -2964,10 +3175,7 @@ mod tests {
         let glk = with.result["stats"]["gamma_log_lk"]
             .as_f64()
             .expect("gamma_log_lk");
-        assert!(
-            glk.is_finite() && glk < 0.0,
-            "gamma_log_lk should be finite-negative when gamma=true, got {glk}"
-        );
+        assert_eq!(format!("{glk:.3}"), "-24609.546", "gamma_log_lk {glk}");
 
         let without = FastTreeTool
             .execute(
@@ -2985,7 +3193,7 @@ mod tests {
     }
 
     /// `gamma=true` rescales branch lengths by the fitted gamma
-    /// factor (see `fasttree_api.c:373-374`); the resulting Newick
+    /// factor (see `fasttree_api.c:369-378`); the resulting Newick
     /// is byte-equal to native FastTree's `-gamma` output.
     ///
     /// Regenerated with:

@@ -5,6 +5,16 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Process-isolation boundary for GPL-licensed bioinformatics tools"
 
+[features]
+# One feature per tool family: each builds only its C library and registers
+# only its tools.
+default = ["prodigal", "fasttree", "bowtie2"]
+# prodigal and prodigal-train
+prodigal = ["dep:sha2", "dep:tempfile"]
+fasttree = []
+# bowtie2-align and bowtie2-build
+bowtie2 = ["dep:tempfile"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -14,16 +24,19 @@ libc = "0.2"
 # tempfile is used by bowtie2_build to materialize Arrow input as a FASTA
 # tempfile before invoking the bowtie2 C builder (which only accepts disk
 # paths), and by prodigal-train to write its model atomically.
-# TODO(phase-6): bowtie2's use goes once its C API gains an in-memory
-# bt2_build_input_t, per the Phase 1 follow-up in PLAN-p0-gaps-tdd.md.
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 # prodigal-train reports its model's SHA-256; prodigal checks it on load.
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]
 cc = "1"
 
 [dev-dependencies]
+# Test scratch directories: `test_util::scratch_dir`, built into every
+# family's tests, and the integration tests in `tests/`.
+tempfile = "3"
+# The bowtie2 tests compare index files by their SHA-256.
+sha2 = "0.10"
 
 [[bin]]
 name = "gpl-boundary"

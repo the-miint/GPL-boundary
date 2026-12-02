@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 /// Handled with serde's `untagged` representation: the three variants have
 /// disjoint required fields (`init` / `tool` / `shutdown`), so each line
 /// matches exactly one variant.
+// Read only by the daemon, which a WebAssembly build does not have.
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum ControlMessage {
@@ -26,6 +28,8 @@ pub enum ControlMessage {
 /// missing field uses its default. The pool-related fields apply to
 /// subprocess workers (currently only `bowtie2-align`); they have no
 /// effect on in-process tools.
+// Read only by the daemon, which a WebAssembly build does not have.
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 #[derive(Debug, Default, Deserialize)]
 pub struct InitParams {
     /// Auto-shutdown after this many ms of stdin silence. `0` disables.
@@ -53,6 +57,8 @@ pub struct InitParams {
 /// `Serialize` is needed by `SubprocessWorker` to forward batches over a
 /// pipe to the child gpl-boundary worker process — the child uses the same
 /// type to deserialize.
+// Read only by the daemon, which a WebAssembly build does not have.
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BatchRequest {
     pub tool: String,
@@ -75,7 +81,7 @@ pub struct BatchRequest {
     /// shared-process `getrusage` would mix concurrent batches.
     #[serde(default)]
     pub metrics: bool,
-    /// Coordinator-receive timestamp, stamped in `main.rs` just before
+    /// Coordinator-receive timestamp, stamped in `daemon.rs` just before
     /// `registry.submit`. Rides with the batch in-process (through the
     /// registry and its pending queue) so a subprocess worker's reader thread
     /// can compute `t_dispatch_ms` (queue + dispatch latency). `#[serde(skip)]`:
@@ -169,6 +175,8 @@ pub struct ShmOutput {
 }
 
 impl ShmOutput {
+    // Called only by the native front end.
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub fn new(name: impl Into<String>, label: impl Into<String>, size: usize) -> Self {
         Self {
             name: name.into(),
@@ -226,7 +234,9 @@ pub struct Response {
     pub metrics: Option<BatchMetrics>,
 }
 
+// `ok` and `init_ok` are called only by the native front end and daemon.
 impl Response {
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub fn ok(result: serde_json::Value, shm_outputs: Vec<ShmOutput>) -> Self {
         Self {
             success: true,
@@ -247,7 +257,8 @@ impl Response {
     /// Reply to a successful init message — carries the protocol version
     /// plus the tool registry (added in protocol v2 so miint can do
     /// capability detection at handshake time). `PROTOCOL_VERSION` lives
-    /// in `main.rs`; bump there on any wire-envelope change.
+    /// in `daemon.rs`; bump there on any wire-envelope change.
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub fn init_ok(protocol_version: u32, tools: Vec<ToolEntry>) -> Self {
         Self {
             success: true,

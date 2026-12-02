@@ -2,10 +2,65 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
-    build_fasttree();
-    build_prodigal();
-    build_bowtie2();
+    // One cargo feature per tool family; a build compiles only the
+    // libraries of the families it enables.
+    if feature_enabled("FASTTREE") {
+        build_fasttree();
+    }
+    if feature_enabled("PRODIGAL") {
+        build_prodigal();
+    }
+    if feature_enabled("BOWTIE2") {
+        build_bowtie2();
+    }
     link_math();
+    if is_emscripten() {
+        link_emscripten();
+    }
+}
+
+/// Whether the target is WebAssembly through emscripten.
+fn is_emscripten() -> bool {
+    env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "emscripten"
+}
+
+/// Whether the target has WebAssembly threads (the `atomics` target
+/// feature, with which Rust's standard library is then built).
+fn has_atomics() -> bool {
+    (env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default())
+        .split(',')
+        .any(|f| f == "atomics")
+}
+
+/// Flags every C and C++ object needs on emscripten: WebAssembly exception
+/// handling, which Rust's standard library for this target is built with,
+/// so no object falls back to emscripten's JavaScript exceptions; and, in a
+/// build with threads, `-pthread`. Without it the objects still link, but
+/// are compiled for a single thread: bowtie2 then refuses `nthreads` above 1.
+fn emscripten_flags(build: &mut cc::Build) {
+    if is_emscripten() {
+        build.flag("-fwasm-exceptions");
+        if has_atomics() {
+            build.flag("-pthread");
+        }
+    }
+}
+
+/// Link flags every emscripten link of this crate needs: an 8 MB stack
+/// (emscripten's default of 64 KB is too small for these libraries; Prodigal's
+/// training.c has a 558 KB frame), a heap that grows on demand and, in a
+/// build with threads, `-pthread`.
+fn link_emscripten() {
+    println!("cargo:rustc-link-arg=-sSTACK_SIZE=8MB");
+    println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
+    if has_atomics() {
+        println!("cargo:rustc-link-arg=-pthread");
+    }
+}
+
+/// Whether the cargo feature `name` (upper case, as cargo exports it) is on.
+fn feature_enabled(name: &str) -> bool {
+    env::var_os(format!("CARGO_FEATURE_{name}")).is_some()
 }
 
 /// Compile FastTree C sources into a static library.
@@ -19,7 +74,8 @@ fn main() {
 /// override on `omp_get_max_threads() == 1` at runtime, so OpenMP and
 /// non-OpenMP builds produce bit-equal trees at `n_threads=1`; parity
 /// baselines are regenerated against the non-OpenMP `FastTree` binary.
-/// See `GUIDANCE_PARITY_TESTS.md`.
+/// See `GUIDANCE_PARITY_TESTS.md`. Emscripten builds are the non-OpenMP
+/// build.
 fn build_fasttree() {
     let dir = PathBuf::from("ext/fasttree");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -31,14 +87,18 @@ fn build_fasttree() {
         .include(&dir)
         .define("FASTTREE_NO_MAIN", None)
         .define("USE_DOUBLE", None)
-        .define("OPENMP", None)
         .flag("-fvisibility=hidden")
         .opt_level(3)
         .flag_if_supported("-finline-functions")
         .flag_if_supported("-funroll-loops")
         .warnings(false);
+    emscripten_flags(&mut build);
 
-    if target_os == "macos" {
+    if target_os == "emscripten" {
+        // No OpenMP runtime for WebAssembly: FastTree is built without
+        // `-DOPENMP` and runs on one thread, and the adapter refuses
+        // `threads` above 1.
+    } else if target_os == "macos" {
         // Apple's clang ships without libomp. Probe Homebrew's libomp and
         // fail-fast if missing — `-fopenmp` would otherwise be silently
         // accepted by the preprocessor while the runtime symbols never
@@ -64,6 +124,7 @@ fn build_fasttree() {
         // folds in cleanly with no further link additions.
         let libomp = locate_macos_libomp();
         build
+            .define("OPENMP", None)
             .flag("-Xpreprocessor")
             .flag("-fopenmp")
             .include(libomp.join("include"));
@@ -86,7 +147,7 @@ fn build_fasttree() {
                  with libomp headers, and re-run."
             );
         }
-        build.flag("-fopenmp");
+        build.define("OPENMP", None).flag("-fopenmp");
         let compiler = build.get_compiler();
         let runtime = if compiler.is_like_clang() {
             "omp"
@@ -97,6 +158,14 @@ fn build_fasttree() {
     }
 
     build.compile("fasttree_c");
+
+    // The library has no version function; its header defines the string.
+    let header = std::fs::read_to_string(dir.join("fasttree.h")).expect("read fasttree.h");
+    let version = (header.lines())
+        .find_map(|l| l.strip_prefix("#define FASTTREE_VERSION_STRING"))
+        .and_then(|rest| rest.split('"').nth(1))
+        .expect("fasttree.h defines FASTTREE_VERSION_STRING");
+    println!("cargo:rustc-env=FASTTREE_VERSION={version}");
 
     println!("cargo:rerun-if-changed=ext/fasttree/fasttree_core.c");
     println!("cargo:rerun-if-changed=ext/fasttree/fasttree_api.c");
@@ -166,6 +235,7 @@ fn build_prodigal() {
             // digit.
             .flag("-ffp-contract=off")
             .warnings(false);
+        emscripten_flags(&mut build);
         build
     };
 
@@ -305,7 +375,6 @@ fn build_bowtie2() {
         .define("BT2_NO_MAIN", None)
         .define("BT2_BUILD_NO_MAIN", None)
         .define("BOWTIE2", None)
-        .define("BOWTIE_MM", None)
         .define("_LARGEFILE_SOURCE", None)
         .define("_FILE_OFFSET_BITS", Some("64"))
         .define("_GNU_SOURCE", None)
@@ -318,6 +387,21 @@ fn build_bowtie2() {
         .define("BUILD_TIME", Some("\"embedded\""))
         .define("COMPILER_VERSION", Some("\"embedded\""))
         .define("COMPILER_OPTIONS", Some("\"embedded\""));
+    emscripten_flags(&mut build);
+
+    if is_emscripten() {
+        // As the fork's own WebAssembly build: C++ exceptions (cc turns them
+        // off for wasm32), no memory-mapped index (no `BOWTIE_MM`; the
+        // adapter refuses `memory_mapped`), SSE2 intrinsics on WebAssembly
+        // SIMD, and zlib from emscripten's port.
+        build
+            .flag("-fexceptions")
+            .flag("-msse2")
+            .flag("-msimd128")
+            .flag("-sUSE_ZLIB=1");
+    } else {
+        build.define("BOWTIE_MM", None);
+    }
 
     // Architecture-specific flags
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -344,9 +428,17 @@ fn build_bowtie2() {
         .compile("bowtie2_cpp");
 
     // After bowtie2_cpp, which references them: zlib (dynamic; every supported
-    // platform ships one) and pthreads on Linux. cc's compile() already emits
-    // the C++ runtime link for a cpp(true) build.
-    println!("cargo:rustc-link-lib=z");
+    // platform ships one, and emscripten links its port) and pthreads on
+    // Linux. cc's compile() already emits the C++ runtime link for a
+    // cpp(true) build.
+    if is_emscripten() {
+        println!("cargo:rustc-link-arg=-sUSE_ZLIB=1");
+        // emcc ignores the `-lstdc++` cc asks for and links libc++ only
+        // when linking as C++, which rustc's `emcc` link is not by default.
+        println!("cargo:rustc-link-arg=-sDEFAULT_TO_CXX=1");
+    } else {
+        println!("cargo:rustc-link-lib=z");
+    }
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "linux" {
         println!("cargo:rustc-link-lib=pthread");
     }

@@ -188,7 +188,11 @@ fn build_index(index_path: &str, ref_name: &str, ref_seq: &str) {
 /// `sequence1`, `qual1` (nullable). Single read per batch is enough for
 /// these tests.
 fn make_align_batch(read_id: &str, seq: &str) -> RecordBatch {
-    let qual: String = "I".repeat(seq.len());
+    make_align_batch_with_qual(read_id, seq, &"I".repeat(seq.len()))
+}
+
+/// `make_align_batch` with the read's quality string `qual`.
+fn make_align_batch_with_qual(read_id: &str, seq: &str, qual: &str) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("read_id", DataType::Utf8, false),
         Field::new("sequence1", DataType::Utf8, false),
@@ -199,7 +203,7 @@ fn make_align_batch(read_id: &str, seq: &str) -> RecordBatch {
         vec![
             Arc::new(StringArray::from(vec![read_id])),
             Arc::new(StringArray::from(vec![seq])),
-            Arc::new(StringArray::from(vec![Some(qual.as_str())])),
+            Arc::new(StringArray::from(vec![Some(qual)])),
         ],
     )
     .unwrap()
@@ -930,6 +934,62 @@ fn test_a_worker_answers_every_batch_with_its_context_error() {
     let out = worker.wait_with_output().expect("worker wait");
     assert!(!out.status.success());
     assert_context_errors(&parse_lines(&out.stdout), &[9, 10]);
+}
+
+/// A batch bowtie2 refuses (a quality string shorter or longer than its
+/// read) is answered with an error by its worker, which then aligns the
+/// fingerprint's next batch: a refusal is not a crash.
+#[test]
+fn test_subprocess_refused_batch_leaves_the_worker_running() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp
+        .path()
+        .join("idx-refused")
+        .to_string_lossy()
+        .into_owned();
+    build_index(&idx, "refA", REF_A);
+    let read: String = REF_A.chars().skip(10).take(30).collect();
+    let long_qual = "I".repeat(read.len() + 5);
+    let short = make_align_batch_with_qual("short", &read, "IIII");
+    let long = make_align_batch_with_qual("long", &read, &long_qual);
+    let short = ShmGuard::create_with_batch("refused-short", &short);
+    let long = ShmGuard::create_with_batch("refused-long", &long);
+    let good = ShmGuard::create_with_batch("refused-good", &make_align_batch("good", &read));
+
+    let mut child = spawn_daemon();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(init_line().as_bytes()).unwrap();
+        for (shm, batch_id) in [(&short, 1), (&long, 2), (&good, 3)] {
+            let line = align_batch_line(&idx, shm.name(), shm.size(), batch_id);
+            stdin.write_all(line.as_bytes()).unwrap();
+        }
+        stdin.write_all(b"{\"shutdown\":true}\n").unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().expect("daemon wait");
+    assert!(out.status.success());
+    let lines = parse_lines(&out.stdout);
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let answer = |batch_id: u64| {
+        (lines.iter())
+            .find(|l| l["batch_id"].as_u64() == Some(batch_id))
+            .unwrap_or_else(|| panic!("no answer to batch {batch_id}: {lines:?}"))
+    };
+    for batch_id in [1, 2] {
+        let refused = answer(batch_id);
+        assert_eq!(refused["success"].as_bool(), Some(false), "{refused}");
+        let error = refused["error"].as_str().unwrap();
+        // The tool's own refusal, as `run_batch` gives it in-process: not
+        // a crash, a dead worker or an unreadable answer.
+        assert!(
+            error.contains("bowtie2 driver threw an exception"),
+            "{error}"
+        );
+    }
+    let aligned = answer(3);
+    assert_eq!(aligned["success"].as_bool(), Some(true), "{aligned}");
+    let _outputs = answered_outputs(aligned);
 }
 
 /// Through the daemon, a context error answers every batch sent to the

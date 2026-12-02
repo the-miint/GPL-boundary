@@ -19,7 +19,10 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   JSON response
 - **Platform-abstracted shared memory**: uses `shm_open()` on both Linux and
   macOS (not `/dev/shm` file paths, which are Linux-only)
-- **WASM is a future goal**, not currently targeted
+- **WebAssembly**: the tools build for `wasm32-unknown-emscripten`, without
+  the daemon (it needs POSIX shared memory and worker processes), and their
+  unit tests run under node (see "WebAssembly" under "Build"). The binary
+  there is a stub; this repository builds no module for a WebAssembly host.
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -67,7 +70,9 @@ child whose context does not open (a bad `index_path`) is not a crash:
 it answers every batch with the error, under that batch's `batch_id`;
 those answers do count as use, so a caller that keeps sending gets the
 same answer until it pauses past `worker_idle_ms` and the next batch's
-new child tries again. A child's response line the parent cannot parse
+new child tries again. Nor is a batch bowtie2 refuses (a quality string
+longer or shorter than its read): the child answers it with an error and
+aligns the next batch. A child's response line the parent cannot parse
 is still answered under the in-flight batch's `batch_id`, and a batch
 still queued when a worker is closed is answered with an error.
 In an in-process worker, a batch whose handling panics (decode, tool call
@@ -112,12 +117,12 @@ do segments in any window the cleanup registry does not cover.
   (inside `arrow_ipc::ShmWriter::new_with_capacity`, before `shm_open`),
   and in the daemon by a subprocess worker's reader thread for each output
   a child's response names, as it forwards the response. The child
-  deregisters it after writing its line (in `run_worker`), and `main.rs`
+  deregisters it after writing its line (in `run_worker`), and `daemon.rs`
   deregisters it after writing the response to miint, as for its own
   outputs. Between the child's deregister and the reader's register
   neither process holds it: a SIGTERM to the daemon then leaves it
   behind (see "Signal handling").
-- `shm::deregister_cleanup(name)` -- called in `main.rs` **after** the JSON
+- `shm::deregister_cleanup(name)` -- called in `daemon.rs` **after** the JSON
   response naming the segment has been written to stdout (never by a tool
   or the front end). A segment a failed batch wrote leaves the registry when
   `ShmOutputs` unlinks it.
@@ -137,7 +142,7 @@ is the proper API -- never use `mem::forget`.
 
 GPL-licensed tools live as git submodules under `ext/`. Currently:
 
-- `ext/fasttree` -- FastTree phylogenetic tree inference (GPL-2.0+, C99,
+- `ext/fasttree` -- FastTree phylogenetic tree inference (GPL-2.0+, C11,
   branch `v2.3.0-miint`)
 - `ext/prodigal` -- Prodigal prokaryotic gene prediction (GPL-3.0, C99,
   branch `v2.6.4-miint`)
@@ -158,7 +163,10 @@ documentation for the separate submodule development teams.
 Each tool gets:
 1. A git submodule under `ext/<toolname>`
 2. A `build_<toolname>()` function in `build.rs` (separate `cc::Build` per tool
-   to prevent symbol collisions)
+   to prevent symbol collisions), behind a cargo feature for the tool's family
+   (`Cargo.toml` `[features]`, in `default`; the module is
+   `#[cfg(feature = ...)]` in `src/tools/mod.rs`), calling `emscripten_flags`
+   and branching for emscripten where the library needs it
 3. An adapter in `src/tools/<toolname>.rs` implementing `GplTool`
 4. Auto-registration via `inventory::submit!` in the tool module (no manual
    dispatch code needed)
@@ -190,7 +198,9 @@ We do not exhaustively test submodules; that is their own CI's job.
 cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
-make test-scripts    # shell tests for the review tooling (no Rust toolchain needed)
+make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
+make check-wasm      # each family's unit tests for wasm32-unknown-emscripten, run under node
+make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
 
 The `build.rs` compiles C/C++ sources from submodules using the `cc` crate;
@@ -200,11 +210,47 @@ crate or anything runs `cmake`. The system dependencies are zlib
 SDK) and, on macOS, Homebrew's libomp for FastTree's OpenMP
 (`brew install libomp`; see "FastTree threads").
 
+Each tool family is a cargo feature (`prodigal`, `fasttree`, `bowtie2`; all
+in `default`): a build with one compiles and registers only that family.
+
+### WebAssembly
+
+`scripts/check-wasm.sh <variant>` builds a family's unit tests for
+`wasm32-unknown-emscripten` and runs them under node; `make check-wasm` runs
+every variant, and CI's `wasm` job runs each. There is a variant per tool
+family, and `bowtie2-threads` (bowtie2 with WebAssembly threads: the
+`atomics` and `bulk-memory` target features). The toolchain is miint's: the
+script pins emsdk (`source <emsdk>/emsdk_env.sh` first), Rust (with
+`rust-src` and the target; std is rebuilt with `-Zbuild-std` under
+`RUSTC_BOOTSTRAP=1`, with WebAssembly exceptions) and node, and checks each.
+`tests/shell/check_build_lanes.sh` holds `make check-features`, `make
+check-wasm` and CI's matrix and pins to the families and the script.
+
+- Flags every emscripten link of this crate needs live in `build.rs`
+  (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
+  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack,
+  a growable heap, `-pthread` with `atomics`). Test-only flags (NODERAWFS,
+  EXIT_RUNTIME, the `timeout` runner) stay in the script.
+- The native front end (`daemon.rs`, `frontend.rs`, `registry.rs`,
+  `rusage.rs`, `shm.rs`, `workers.rs`, `arrow_ipc`'s shared-memory half,
+  `test_util::shm`) is `#[cfg(not(target_os = "emscripten"))]`; `main` is a
+  stub there.
+- A knob the build cannot honour is refused, naming it: FastTree `threads`
+  above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics`, bowtie2
+  `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false there and
+  `--describe` says so). The describe surface is otherwise the same.
+- A test that cannot run on a target is gated with its reason. Under node the
+  test binaries see the host's file system (NODERAWFS), cannot start
+  processes (the FastTree fixture is extracted by the script) and have no
+  FIFOs; emscripten ignores the thread-pool limits there, so they are not
+  tested.
+
 ## Code organization
 
 ```
 src/
-  main.rs            # Entry point: CLI flags, stdin JSON dispatch, shm deregister
+  main.rs            # Entry point: the module list; runs the daemon (a stub on WebAssembly)
+  daemon.rs          # Native daemon: CLI flags, stdin JSON dispatch, --worker mode, shm deregister
   frontend.rs        # Native front end: input segment → tool → output segments (respond)
   arrow_ipc.rs       # Arrow IPC over shm: map_shm + decode_stream (read), ShmWriter/ShmOutputs (write)
   protocol.rs        # Request/Response/ShmOutput JSON types (serde)
@@ -212,7 +258,9 @@ src/
   workers.rs         # Worker implementations: in-process slots and subprocess workers
   rusage.rs          # Per-batch worker telemetry (the opt-in metrics object)
   shm.rs             # POSIX shared memory, cleanup registry, signal handlers
-  test_util.rs       # Shared test helpers (cfg(test) only); test_util::shm for shm tests
+  test_util/         # Shared test helpers (cfg(test) only): output checks, rows as TSV, a
+                     # generator for simulated data; bowtie2.rs, prodigal.rs and fasttree.rs
+                     # fixtures (per family); shm.rs for shm tests (native only)
   tools/
     mod.rs           # GplTool/StreamingContext traits, ToolOutput, Runner + open, inventory registry
     fasttree.rs      # FastTree FFI bindings + GplTool impl + tests
@@ -221,8 +269,9 @@ src/
     bowtie2_ffi.rs   # FFI declarations both bowtie2 tools share
     bowtie2_align.rs # Bowtie2 aligner FFI bindings + GplTool impl + tests
     bowtie2_build.rs # Bowtie2 index builder FFI bindings + GplTool impl + tests
+    testdata/        # Expected outputs the tool tests compare with
 ext/
-  fasttree/          # git submodule (GPL-2.0+, C99)
+  fasttree/          # git submodule (GPL-2.0+, C11)
   prodigal/          # git submodule (GPL-3.0, C99)
   bowtie2/           # git submodule (GPL-3.0, C++11)
 tests/
@@ -231,7 +280,7 @@ tests/
   streaming.rs       # Integration tests: NDJSON streaming protocol
   subprocess.rs      # Integration tests: subprocess-worker dispatch (bowtie2-align)
   metrics.rs         # Integration tests: the opt-in metrics object
-  shell/             # Shell tests for the review tooling (make test-scripts)
+  shell/             # Shell tests for the review tooling and the build lanes (make test-scripts)
 scripts/             # Developer and CI scripts
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
@@ -282,7 +331,9 @@ the landmark assertion in the same commit.
 ### FastTree threads
 
 `build.rs` defines `-DOPENMP -fopenmp` for fasttree's `cc::Build` and
-links the appropriate OpenMP runtime at link time:
+links the appropriate OpenMP runtime at link time (not on emscripten, which
+has no OpenMP: there FastTree runs on one thread and `threads` above 1 is
+refused):
 - Linux: probes `-fopenmp` via `cc::Build::is_flag_supported` (panics
   with a remediation message if absent), then picks `gomp` (gcc) or
   `omp` (clang) based on `cc::Compiler::is_like_clang()`.
@@ -327,9 +378,11 @@ thread.
   `non_null`, `c_strings`) give the messages.
 - **Tool registration**: tools self-register via `inventory::submit!`. No
   manual dispatch match arms. Duplicate names are caught at startup.
-- **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`, `cargo clippy`,
-  `cargo fmt --check` and `make test-scripts`; `review-loop-check` reads the
-  PR description (see "Reviewing a branch").
+- **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,
+  `cargo clippy --all-targets`, `make check-features`, `cargo fmt --check`,
+  `make test-scripts` and, on Linux, the `wasm` job (one per
+  `scripts/check-wasm.sh` variant); `review-loop-check` reads the PR
+  description (see "Reviewing a branch").
 - **No Newick output**: fasttree returns SOA tree structure as Arrow columnar
   data, not Newick strings.
 - **Arrow IPC stream format** (not file format) for shared memory exchange.
@@ -562,7 +615,7 @@ input row.
 | `topm` | f64 > 0 | `1.0` | sqrt(N) top-hits multiplier; conflicts with `slow=true`/`notop=true` |
 | `quote` | bool | `false` | Sets `quote_names`. Not observable via the SOA→Arrow path; for future Newick-emitting clients |
 | `fastest` | bool | `false` | **Rejected when `true`** (returns a JSON error response, not a tree). Library API exposes only a subset of CLI's `-fastest` (missing `tophitsRefresh`/`useTopHits2nd`); revisit when upstream catches up. |
-| `gamma` | bool | `false` | Reports `gamma_log_lk` AND rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. |
+| `gamma` | bool | `false` | Reports `gamma_log_lk` AND rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. FastTree fits the gamma model after ML NNI over the rate categories, so `gamma=true` with `noml=true`, `mlnni=0` or `cat=1` is refused. |
 
 The JSON adapter is **literal**: it does not replicate CLI auto-derivations (e.g. CLI's `-nni 0` setting `spr=0`, or `-fastest` clamping `nni` to 2). Cross-knob conflicts are surfaced as JSON errors, not silently downgraded. `fasttree_config_init` is called immediately before `apply_json_to_config`, so any knob the user omits sits at its C-library default.
 
@@ -714,7 +767,7 @@ adapter rejects MIN > MAX before the C library sees it.
 **Index memory-mapping (`--mm`) defaults on; caller-controllable since
 `describe_version=5`.** `build_config` sets the C API's `memory_mapped = 1`
 unless the request supplies `"memory_mapped": false`, and the knob is in the
-`--describe` surface. The bowtie2 C API (v0.4, commit `d35e377`) reconstructs
+`--describe` surface. The bowtie2 C API (v0.5) reconstructs
 the FM-index per `bt2_align_run` rather than holding it resident — the
 persistent-`Ebwt` fix was declined upstream as too complex — so `--mm` is the
 mitigation: the per-batch reload becomes a page-cache mmap (minor faults)
@@ -722,6 +775,7 @@ instead of a whole-index read-copy. It defaults to on for that reason;
 turning it off is a diagnostic lever (contrast the page-fault/RSS profile, e.g.
 alongside the opt-in `metrics` object below). Requires the `.bt2` files to stay
 on disk unmodified for the worker's lifetime (caller-owned, already true).
+On WebAssembly, see "WebAssembly" under "Build".
 
 Commit `d35e377` (bt2 C API v0.4) also added four seeding knobs, now exposed
 as config params (`describe_version=4`, later bumped to 5 — see below):

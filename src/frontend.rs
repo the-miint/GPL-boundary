@@ -5,7 +5,7 @@
 //! views of the mapping. It writes each output batch to a new segment
 //! through `arrow_ipc::ShmOutputs`, all or none. A segment is registered
 //! for signal-handler cleanup when it is created (`ShmWriter`); the front
-//! end never deregisters a segment the response names, since `main.rs`
+//! end never deregisters a segment the response names, since `daemon.rs`
 //! does that once the response is on stdout. A failed batch's segments
 //! leave the registry as `ShmOutputs` unlinks them.
 
@@ -475,6 +475,7 @@ mod tests {
 
     /// fasttree through the front end, on real shared memory, gives what
     /// a direct `execute` gives.
+    #[cfg(feature = "fasttree")]
     #[test]
     fn test_fasttree_on_shm() {
         use crate::tools::fasttree::{input_schema, FastTreeTool};

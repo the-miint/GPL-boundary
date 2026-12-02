@@ -11,9 +11,9 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    c_optional_strings, c_strings, non_null, optional_utf8_column, utf8_column, ConfigParam,
-    FieldDescription, GplTool, OutputDescription, StreamingContext, ToolDescription, ToolOutput,
-    ToolRegistration,
+    c_optional_strings, c_strings, config_cint, config_i64, non_null, optional_utf8_column,
+    thread_count, utf8_column, ConfigParam, FieldDescription, GplTool, OutputDescription,
+    StreamingContext, ToolDescription, ToolOutput, ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ extern "C" {
     fn bt2_align_last_error(ctx: *const bt2_align_ctx_t) -> *const c_char;
 }
 
-use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK};
+use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK, HAS_THREADS};
 
 // Preset constants
 const BT2_PRESET_VERY_FAST: c_int = 0;
@@ -173,8 +173,23 @@ const BT2_MATE_FF: c_int = 2;
 // emits the pair the same way, so these defaults mirror what bowtie2 will use.
 // bowtie2 rejects the pair when MN > MX; we pre-check that here so the batch
 // fails with a knob-named message instead of a generic parser error.
-const BT2_DEFAULT_MM_PENALTY_MIN: i64 = 2;
-const BT2_DEFAULT_MM_PENALTY_MAX: i64 = 6;
+const BT2_DEFAULT_MM_PENALTY_MIN: c_int = 2;
+const BT2_DEFAULT_MM_PENALTY_MAX: c_int = 6;
+
+// A WebAssembly build of bowtie2 has no memory-mapped index (build.rs builds
+// it without `BOWTIE_MM`), so there `memory_mapped` defaults to false and
+// `true` is refused.
+const MEMORY_MAPPED_DEFAULT: bool = !cfg!(target_os = "emscripten");
+const MEMORY_MAPPED_DESCRIPTION: &str = if cfg!(target_os = "emscripten") {
+    "Memory-map the index files (--mm). A WebAssembly build has no memory mapping: \
+     false is the default and the only value accepted"
+} else {
+    "Memory-map the index files (--mm) instead of reading them into \
+     a private buffer. Defaults to true: it turns the per-batch \
+     index reload into a page-cache mmap (minor faults) rather than \
+     a whole-index read-copy. Set false to contrast the fault/RSS \
+     profile for diagnostics"
+};
 
 // ---------------------------------------------------------------------------
 // Log callback
@@ -610,11 +625,11 @@ fn build_config(
     cstrings.push(index_path_c);
 
     // Core
-    if let Some(v) = config.get("seed").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "seed")? {
         bt2.seed = v;
     }
-    if let Some(v) = config.get("nthreads").and_then(|v| v.as_i64()) {
-        bt2.nthreads = v as c_int;
+    if let Some(v) = config_cint(config, "nthreads")? {
+        bt2.nthreads = thread_count("nthreads", v, HAS_THREADS)?;
     }
     if let Some(s) = config.get("preset").and_then(|v| v.as_str()) {
         let (preset, local) = parse_preset(s)?;
@@ -626,34 +641,34 @@ fn build_config(
     }
 
     // Reporting
-    if let Some(v) = config.get("k").and_then(|v| v.as_i64()) {
-        bt2.k = v as c_int;
+    if let Some(v) = config_cint(config, "k")? {
+        bt2.k = v;
     }
     if let Some(v) = config.get("report_all").and_then(|v| v.as_bool()) {
         bt2.report_all = if v { 1 } else { 0 };
     }
 
     // Trimming
-    if let Some(v) = config.get("trim5").and_then(|v| v.as_i64()) {
-        bt2.trim5 = v as c_int;
+    if let Some(v) = config_cint(config, "trim5")? {
+        bt2.trim5 = v;
     }
-    if let Some(v) = config.get("trim3").and_then(|v| v.as_i64()) {
-        bt2.trim3 = v as c_int;
+    if let Some(v) = config_cint(config, "trim3")? {
+        bt2.trim3 = v;
     }
 
     // Scoring (JSON null / absent -> keep sentinel -1 from config_init)
-    if let Some(v) = config.get("match_bonus").and_then(|v| v.as_i64()) {
-        bt2.match_bonus = v as c_int;
+    if let Some(v) = config_cint(config, "match_bonus")? {
+        bt2.match_bonus = v;
     }
     // `mismatch_penalty` maps to bowtie2's `--mp` MAX, `mismatch_penalty_min`
     // to the MIN. Either being set makes the C side emit a `MX,MN` pair.
-    let mp_max = config.get("mismatch_penalty").and_then(|v| v.as_i64());
-    let mp_min = config.get("mismatch_penalty_min").and_then(|v| v.as_i64());
+    let mp_max = config_cint(config, "mismatch_penalty")?;
+    let mp_min = config_cint(config, "mismatch_penalty_min")?;
     if let Some(v) = mp_max {
-        bt2.mismatch_penalty = v as c_int;
+        bt2.mismatch_penalty = v;
     }
     if let Some(v) = mp_min {
-        bt2.mismatch_penalty_min = v as c_int;
+        bt2.mismatch_penalty_min = v;
     }
     if mp_max.is_some() || mp_min.is_some() {
         // Mirror bowtie2's MX,MN validation: an unset side defaults to the
@@ -677,20 +692,20 @@ fn build_config(
             ));
         }
     }
-    if let Some(v) = config.get("n_penalty").and_then(|v| v.as_i64()) {
-        bt2.n_penalty = v as c_int;
+    if let Some(v) = config_cint(config, "n_penalty")? {
+        bt2.n_penalty = v;
     }
-    if let Some(v) = config.get("read_gap_open").and_then(|v| v.as_i64()) {
-        bt2.read_gap_open = v as c_int;
+    if let Some(v) = config_cint(config, "read_gap_open")? {
+        bt2.read_gap_open = v;
     }
-    if let Some(v) = config.get("read_gap_extend").and_then(|v| v.as_i64()) {
-        bt2.read_gap_extend = v as c_int;
+    if let Some(v) = config_cint(config, "read_gap_extend")? {
+        bt2.read_gap_extend = v;
     }
-    if let Some(v) = config.get("ref_gap_open").and_then(|v| v.as_i64()) {
-        bt2.ref_gap_open = v as c_int;
+    if let Some(v) = config_cint(config, "ref_gap_open")? {
+        bt2.ref_gap_open = v;
     }
-    if let Some(v) = config.get("ref_gap_extend").and_then(|v| v.as_i64()) {
-        bt2.ref_gap_extend = v as c_int;
+    if let Some(v) = config_cint(config, "ref_gap_extend")? {
+        bt2.ref_gap_extend = v;
     }
     if let Some(s) = config.get("score_min").and_then(|v| v.as_str()) {
         let c = CString::new(s).map_err(|_| "score_min contains interior null byte")?;
@@ -699,11 +714,11 @@ fn build_config(
     }
 
     // Paired-end
-    if let Some(v) = config.get("min_insert").and_then(|v| v.as_i64()) {
-        bt2.min_insert = v as c_int;
+    if let Some(v) = config_cint(config, "min_insert")? {
+        bt2.min_insert = v;
     }
-    if let Some(v) = config.get("max_insert").and_then(|v| v.as_i64()) {
-        bt2.max_insert = v as c_int;
+    if let Some(v) = config_cint(config, "max_insert")? {
+        bt2.max_insert = v;
     }
     if let Some(s) = config.get("mate_orientation").and_then(|v| v.as_str()) {
         bt2.mate_orientation = parse_mate_orientation(s)?;
@@ -733,17 +748,17 @@ fn build_config(
     }
 
     // Effort
-    if let Some(v) = config.get("seed_mismatches").and_then(|v| v.as_i64()) {
-        bt2.seed_mismatches = v as c_int;
+    if let Some(v) = config_cint(config, "seed_mismatches")? {
+        bt2.seed_mismatches = v;
     }
-    if let Some(v) = config.get("seed_length").and_then(|v| v.as_i64()) {
-        bt2.seed_length = v as c_int;
+    if let Some(v) = config_cint(config, "seed_length")? {
+        bt2.seed_length = v;
     }
-    if let Some(v) = config.get("max_dp_failures").and_then(|v| v.as_i64()) {
-        bt2.max_dp_failures = v as c_int;
+    if let Some(v) = config_cint(config, "max_dp_failures")? {
+        bt2.max_dp_failures = v;
     }
-    if let Some(v) = config.get("max_seed_rounds").and_then(|v| v.as_i64()) {
-        bt2.max_seed_rounds = v as c_int;
+    if let Some(v) = config_cint(config, "max_seed_rounds")? {
+        bt2.max_seed_rounds = v;
     }
 
     // Effort / seeding (bt2 C API v0.4, commit d35e377)
@@ -823,9 +838,17 @@ fn build_config(
     // with shared page-cache-backed mmap (cheap minor faults). It therefore
     // defaults to on. It is exposed as a caller knob so a diagnostic run can
     // turn it off and contrast the fault/RSS profile (the upstream C API caps
-    // the win — see the Bowtie2StreamingContext note).
-    bt2.memory_mapped = 1;
+    // the win — see the Bowtie2StreamingContext note). Not in a WebAssembly
+    // build (`MEMORY_MAPPED_DEFAULT`).
+    bt2.memory_mapped = c_int::from(MEMORY_MAPPED_DEFAULT);
     if let Some(v) = config.get("memory_mapped").and_then(|v| v.as_bool()) {
+        if v && !MEMORY_MAPPED_DEFAULT {
+            return Err(
+                "memory_mapped must be false in a WebAssembly build, which has no \
+                 memory-mapped index"
+                    .to_string(),
+            );
+        }
         bt2.memory_mapped = if v { 1 } else { 0 };
     }
 
@@ -847,7 +870,7 @@ fn build_config(
 /// daemon-side "one context = one resident worker" contract holds here.
 /// `execute` opens one for its single batch.
 ///
-/// CAVEAT (as of the v2.5.5-miint pin, bt2 C API v0.4): the C API does NOT keep
+/// CAVEAT (as of the v2.5.5-miint pin, bt2 C API v0.5): the C API does NOT keep
 /// the FM-index resident across calls. `bt2_align_create` loads no `Ebwt`; each
 /// `bt2_align_run` calls `driver<T>()`, which reconstructs the index every
 /// batch. The reuse above only amortizes process spawn + config-string
@@ -1355,7 +1378,7 @@ impl GplTool for Bowtie2AlignTool {
                     name: "nthreads",
                     param_type: "integer",
                     default: serde_json::json!(1),
-                    description: "Number of alignment threads",
+                    description: "Number of alignment threads (>= 1)",
                     allowed_values: vec![],
                 },
                 ConfigParam {
@@ -1666,12 +1689,8 @@ impl GplTool for Bowtie2AlignTool {
                 ConfigParam {
                     name: "memory_mapped",
                     param_type: "boolean",
-                    default: serde_json::json!(true),
-                    description: "Memory-map the index files (--mm) instead of reading them into \
-                                  a private buffer. Defaults to true: it turns the per-batch \
-                                  index reload into a page-cache mmap (minor faults) rather than \
-                                  a whole-index read-copy. Set false to contrast the fault/RSS \
-                                  profile for diagnostics",
+                    default: serde_json::json!(MEMORY_MAPPED_DEFAULT),
+                    description: MEMORY_MAPPED_DESCRIPTION,
                     allowed_values: vec![],
                 },
             ],
@@ -1770,7 +1789,10 @@ impl GplTool for Bowtie2AlignTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{assert_outputs_described, outputs_of};
+    use crate::test_util::{
+        assert_outputs_described, build_index, outputs_of, rows_tsv, scratch_dir, simulated_reads,
+        simulated_reference,
+    };
     use crate::tools::bowtie2_build::{
         bt2_build_config_init, bt2_build_create, bt2_build_destroy, bt2_build_run, Bt2BuildConfig,
         Bt2BuildStats,
@@ -2077,19 +2099,82 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     fn test_config_custom_values() {
         let config_json = serde_json::json!({
             "index_path": "/tmp/test",
-            "nthreads": 4,
             "preset": "very-sensitive-local",
             "k": 5,
             "trim5": 10,
             "seed": 42,
         });
         let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
-        assert_eq!(bt2.nthreads, 4);
         assert_eq!(bt2.preset, BT2_PRESET_VERY_SENSITIVE);
         assert_eq!(bt2.local_align, 1);
         assert_eq!(bt2.k, 5);
         assert_eq!(bt2.trim5, 10);
         assert_eq!(bt2.seed, 42);
+    }
+
+    /// In a build with threads, `nthreads` is passed on.
+    #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
+    #[test]
+    fn test_config_nthreads() {
+        let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 4});
+        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        assert_eq!(bt2.nthreads, 4);
+    }
+
+    /// A WebAssembly build without threads refuses `nthreads` above 1,
+    /// naming the knob, rather than align on one thread.
+    #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
+    #[test]
+    fn test_config_nthreads_above_one_refused_without_threads() {
+        let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 2});
+        let Err(err) = build_config(&config_json, false) else {
+            panic!("nthreads=2 accepted");
+        };
+        assert!(
+            err.contains("nthreads") && err.contains("WebAssembly"),
+            "expected the knob and the build named, got: {err}"
+        );
+    }
+
+    /// `nthreads` below 1 is refused, naming the knob, before a context is
+    /// created; so is one outside C int, which would wrap (2^32 + 1 to 1).
+    #[test]
+    fn test_config_nthreads_out_of_range_refused() {
+        for v in [0, -1, (1_i64 << 32) + 1] {
+            let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": v});
+            match build_config(&config_json, false) {
+                Ok(_) => panic!("nthreads={v} accepted"),
+                Err(err) => assert!(err.contains("nthreads"), "nthreads={v}: {err}"),
+            }
+        }
+    }
+
+    /// Every integer knob `describe()` lists is read as an integer of the
+    /// C field's width: a value that does not fit (2^32 + 1 would wrap to
+    /// one) or is not an integer is refused, naming the knob, not wrapped
+    /// or ignored. `seed` is 64-bit.
+    #[test]
+    fn test_config_integer_knobs_refuse_other_values() {
+        let params = Bowtie2AlignTool.describe().config_params;
+        let integers: Vec<&str> = (params.iter())
+            .filter(|p| p.param_type == "integer")
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(integers.len(), 19);
+        for knob in integers {
+            let mut refused = vec![serde_json::json!("4"), serde_json::json!(2.5)];
+            if knob != "seed" {
+                refused.push(serde_json::json!((1_i64 << 32) + 1));
+            }
+            for v in refused {
+                let mut config_json = serde_json::json!({"index_path": "/tmp/test"});
+                config_json[knob] = v.clone();
+                match build_config(&config_json, false) {
+                    Ok(_) => panic!("{knob}={v} accepted"),
+                    Err(err) => assert!(err.contains(knob), "{knob}={v}: {err}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -2138,6 +2223,9 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         assert_eq!(bt2.mismatch_penalty_min, 1);
     }
 
+    /// Native only: a WebAssembly build has no memory-mapped index (the
+    /// next tests).
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn test_config_memory_mapped_knob() {
         // --mm (memory-mapped index) is a caller-controllable knob defaulting to
@@ -2162,6 +2250,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         );
     }
 
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn test_describe_memory_mapped_param() {
         // The knob is advertised as a boolean defaulting to true.
@@ -2173,6 +2262,35 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             .expect("describe() must advertise the memory_mapped config param");
         assert_eq!(p.param_type, "boolean");
         assert_eq!(p.default, serde_json::json!(true));
+    }
+
+    /// A WebAssembly build of bowtie2 has no memory-mapped index (it is
+    /// built without `BOWTIE_MM`): there `memory_mapped` defaults to false,
+    /// `--describe` says so and why, and `true` is refused, naming the knob.
+    #[cfg(target_os = "emscripten")]
+    #[test]
+    fn test_memory_mapped_off_in_webassembly() {
+        let omitted = serde_json::json!({"index_path": "target/scratch/idx"});
+        let (bt2, _c) = build_config(&omitted, false).unwrap();
+        assert_eq!(bt2.memory_mapped, 0);
+        let off = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": false});
+        let (bt2, _c) = build_config(&off, false).unwrap();
+        assert_eq!(bt2.memory_mapped, 0);
+        let on = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": true});
+        let Err(err) = build_config(&on, false) else {
+            panic!("memory_mapped=true accepted");
+        };
+        assert!(
+            err.contains("memory_mapped") && err.contains("WebAssembly"),
+            "expected the knob and the build named, got: {err}"
+        );
+
+        let desc = Bowtie2AlignTool.describe();
+        let p = (desc.config_params.iter())
+            .find(|p| p.name == "memory_mapped")
+            .unwrap();
+        assert_eq!(p.default, serde_json::json!(false));
+        assert!(p.description.contains("WebAssembly"), "{}", p.description);
     }
 
     #[test]
@@ -3141,6 +3259,135 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         let batch2 =
             make_single_end_input(&["read_b"], &[read2], &[Some(&"I".repeat(read2.len()))]);
         let output = ctx.run_batch(vec![batch2]).expect("Batch 2 failed");
+        assert_eq!(output.result["n_aligned"], 1);
+    }
+
+    /// The rows of `testdata/bowtie2-align-simulated.tsv`: native Linux's,
+    /// at one thread (`align_simulated_reads(1)`). After a bowtie2 bump that
+    /// changes them, run the test on x86-64 Linux and take the file it
+    /// writes (`assert_rows`) once the differences are understood.
+    const SIMULATED_ROWS: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
+
+    /// The rows the simulated reads (`simulated_reads`) give against the
+    /// index of the simulated reference, at `nthreads` and otherwise the
+    /// defaults, through one context: the single-end batch, then the paired.
+    fn align_simulated_reads(nthreads: i64) -> String {
+        let reference = simulated_reference();
+        let dir = scratch_dir();
+        let index = build_index(&reference, dir.path());
+        let reads = simulated_reads(&reference);
+        let config = serde_json::json!({"index_path": index, "nthreads": nthreads});
+        let mut ctx = Bowtie2AlignTool
+            .create_streaming_context(&config)
+            .expect("context creation failed")
+            .expect("tool should support streaming");
+
+        let ids: Vec<&str> = reads.single.iter().map(|(id, _)| id.as_str()).collect();
+        let seqs: Vec<&str> = reads.single.iter().map(|(_, r)| r.seq.as_str()).collect();
+        let quals: Vec<Option<&str>> = (reads.single.iter())
+            .map(|(_, r)| Some(r.qual.as_str()))
+            .collect();
+        let single = make_single_end_input(&ids, &seqs, &quals);
+        let (_, single) = alignments_of(ctx.run_batch(vec![single]).expect("single-end"));
+
+        let ids: Vec<&str> = reads.paired.iter().map(|(id, _, _)| id.as_str()).collect();
+        let seqs1: Vec<&str> = (reads.paired.iter())
+            .map(|(_, r, _)| r.seq.as_str())
+            .collect();
+        let seqs2: Vec<&str> = (reads.paired.iter())
+            .map(|(_, _, r)| r.seq.as_str())
+            .collect();
+        let quals1: Vec<Option<&str>> = (reads.paired.iter())
+            .map(|(_, r, _)| Some(r.qual.as_str()))
+            .collect();
+        let quals2: Vec<Option<&str>> = (reads.paired.iter())
+            .map(|(_, _, r)| Some(r.qual.as_str()))
+            .collect();
+        let paired = make_paired_end_input(&ids, &seqs1, &seqs2, &quals1, &quals2);
+        let (_, paired) = alignments_of(ctx.run_batch(vec![paired]).expect("paired"));
+
+        rows_tsv(&[single, paired])
+    }
+
+    /// Rows as `rows_tsv` writes them, the header first and the rows sorted.
+    fn sorted_rows(tsv: &str) -> String {
+        let mut lines = tsv.lines();
+        let header = lines.next().unwrap_or_default();
+        let mut rows: Vec<&str> = lines.collect();
+        rows.sort_unstable();
+        std::iter::once(header)
+            .chain(rows)
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    /// Panic at the first line where `actual` differs from `expected`,
+    /// after writing `actual` to `target/test-scratch/<name>`.
+    fn assert_rows(actual: &str, expected: &str, name: &str) {
+        if actual == expected {
+            return;
+        }
+        let path = format!("{}/target/test-scratch/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(&path, actual).unwrap();
+        let (line, (got, want)) = (actual.lines().zip(expected.lines()).enumerate())
+            .find(|(_, (got, want))| got != want)
+            .unwrap_or((0, ("(a line count differs)", "")));
+        panic!(
+            "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
+            line + 1
+        );
+    }
+
+    /// The simulated reads at the defaults (one thread) give native Linux's
+    /// rows on every target.
+    #[test]
+    fn test_simulated_reads_align_as_natively() {
+        let rows = align_simulated_reads(1);
+        assert_rows(&rows, SIMULATED_ROWS, "bowtie2-align-simulated.tsv");
+    }
+
+    /// At two threads the simulated reads give the rows one thread gives,
+    /// in the order the threads finish them, on every target with threads.
+    #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
+    #[test]
+    fn test_simulated_reads_align_as_natively_on_two_threads() {
+        assert_rows(
+            &sorted_rows(&align_simulated_reads(2)),
+            &sorted_rows(SIMULATED_ROWS),
+            "bowtie2-align-simulated-2-threads.tsv",
+        );
+    }
+
+    /// A batch bowtie2 refuses (a quality string shorter or longer than its
+    /// read) is answered with an error, and the context aligns the next
+    /// batch.
+    #[test]
+    fn test_bowtie2_refused_batch_leaves_the_context_usable() {
+        let (_dir, prefix) = build_test_index();
+        let config = serde_json::json!({"index_path": prefix});
+        let mut ctx = Bowtie2AlignTool
+            .create_streaming_context(&config)
+            .expect("context creation failed")
+            .expect("tool should support streaming");
+
+        let read = &TEST_REF[10..37];
+        let long_qual = "I".repeat(read.len() + 5);
+        for qual in ["IIII", long_qual.as_str()] {
+            let refused = make_single_end_input(&["refused"], &[read], &[Some(qual)]);
+            let Err(err) = ctx.run_batch(vec![refused]) else {
+                panic!(
+                    "quality of {} accepted for a read of {}",
+                    qual.len(),
+                    read.len()
+                );
+            };
+            assert!(err.contains("bowtie2 driver threw an exception"), "{err}");
+        }
+
+        let batch = make_single_end_input(&["read"], &[read], &[Some(&"I".repeat(read.len()))]);
+        let output = ctx
+            .run_batch(vec![batch])
+            .expect("the batch after the refused one");
         assert_eq!(output.result["n_aligned"], 1);
     }
 }

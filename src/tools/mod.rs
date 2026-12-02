@@ -1,8 +1,21 @@
+// A build with some tool families leaves the helpers only the others use
+// unused; the build with every family is the one that reports dead code.
+#![cfg_attr(
+    not(all(feature = "bowtie2", feature = "fasttree", feature = "prodigal")),
+    allow(dead_code)
+)]
+
+#[cfg(feature = "bowtie2")]
 pub mod bowtie2_align;
+#[cfg(feature = "bowtie2")]
 pub mod bowtie2_build;
+#[cfg(feature = "bowtie2")]
 pub mod bowtie2_ffi;
+#[cfg(feature = "fasttree")]
 pub mod fasttree;
+#[cfg(feature = "prodigal")]
 pub mod prodigal;
+#[cfg(feature = "prodigal")]
 pub mod prodigal_train;
 
 use crate::protocol::Response;
@@ -206,13 +219,39 @@ pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Optio
     config_knob(config, name, "a number", serde_json::Value::as_f64)
 }
 
+/// A JSON integer, signed or unsigned (`i128` holds both ranges).
+fn json_integer(v: &serde_json::Value) -> Option<i128> {
+    v.as_number()?.as_i128()
+}
+
+/// An integer knob (64-bit).
+pub(crate) fn config_i64(config: &serde_json::Value, name: &str) -> Result<Option<i64>, String> {
+    config_knob(config, name, "an integer", json_integer)?
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| format!("{name}={v} exceeds 64-bit integer range (max {})", i64::MAX))
+        })
+        .transpose()
+}
+
+/// A thread-count knob's value, checked: below 1 is refused, and so is
+/// above 1 in a build without threads (`has_threads` false: a WebAssembly
+/// build without them), each naming the knob.
+pub(crate) fn thread_count(name: &str, n: c_int, has_threads: bool) -> Result<c_int, String> {
+    if n < 1 {
+        return Err(format!("{name} must be >= 1 (got {n})"));
+    }
+    if n > 1 && !has_threads {
+        return Err(format!(
+            "{name} must be 1 in a WebAssembly build, which has no threads (got {n})"
+        ));
+    }
+    Ok(n)
+}
+
 /// An integer knob, which must also fit a C int.
 pub(crate) fn config_cint(config: &serde_json::Value, name: &str) -> Result<Option<c_int>, String> {
-    let integer = |v: &serde_json::Value| {
-        let signed = v.as_i64().map(i128::from);
-        signed.or_else(|| v.as_u64().map(i128::from))
-    };
-    config_knob(config, name, "an integer", integer)?
+    config_knob(config, name, "an integer", json_integer)?
         .map(|v| checked_cint(name, v))
         .transpose()
 }
@@ -452,23 +491,45 @@ pub fn version_info() -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// The tools of the families this build enables, sorted.
+    fn enabled_tools() -> Vec<&'static str> {
+        let mut names = Vec::new();
+        if cfg!(feature = "bowtie2") {
+            names.extend(["bowtie2-align", "bowtie2-build"]);
+        }
+        if cfg!(feature = "fasttree") {
+            names.push("fasttree");
+        }
+        if cfg!(feature = "prodigal") {
+            names.extend(["prodigal", "prodigal-train"]);
+        }
+        names
+    }
+
     /// The registry is a contract: the init reply advertises it and miint
     /// detects capabilities from it, so a tool added or dropped by accident
-    /// fails here.
+    /// fails here. A build registers the tools of the families it enables.
     #[test]
     fn test_registry_is_exactly_the_supported_tools() {
         let mut names = list_tools();
         names.sort();
-        assert_eq!(
-            names,
-            [
-                "bowtie2-align",
-                "bowtie2-build",
-                "fasttree",
-                "prodigal",
-                "prodigal-train"
-            ]
-        );
+        assert_eq!(names, enabled_tools());
+        if cfg!(all(
+            feature = "bowtie2",
+            feature = "fasttree",
+            feature = "prodigal"
+        )) {
+            assert_eq!(
+                names,
+                [
+                    "bowtie2-align",
+                    "bowtie2-build",
+                    "fasttree",
+                    "prodigal",
+                    "prodigal-train"
+                ]
+            );
+        }
     }
 
     /// A required column missing or not Utf8 is refused, naming it; an
@@ -512,6 +573,30 @@ mod tests {
         assert_eq!(ok[1].as_deref(), Some(c"q"));
     }
 
+    /// The integer knob readers name the knob and the range a value is
+    /// past, and `thread_count` refuses below 1.
+    #[test]
+    fn test_integer_knobs_name_the_range() {
+        let past_i64 = serde_json::json!({"seed": u64::MAX});
+        let err = config_i64(&past_i64, "seed").unwrap_err();
+        assert!(err.contains("seed") && err.contains("64-bit"), "{err}");
+        let max = serde_json::json!({"seed": i64::MAX});
+        assert_eq!(config_i64(&max, "seed"), Ok(Some(i64::MAX)));
+        let past_cint = serde_json::json!({"k": 1_i64 << 31});
+        let err = config_cint(&past_cint, "k").unwrap_err();
+        assert!(err.contains("k=") && err.contains("C int"), "{err}");
+
+        assert_eq!(thread_count("nthreads", 1, false), Ok(1));
+        assert_eq!(thread_count("nthreads", 4, true), Ok(4));
+        let err = thread_count("nthreads", 0, true).unwrap_err();
+        assert!(err.contains("nthreads") && err.contains(">= 1"), "{err}");
+        let err = thread_count("threads", 2, false).unwrap_err();
+        assert!(
+            err.contains("threads") && err.contains("WebAssembly"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn test_open_unknown_tool() {
         match open("nonexistent", &serde_json::json!({})) {
@@ -526,26 +611,33 @@ mod tests {
     #[test]
     fn test_open_gives_each_tool_its_runner_or_its_error() {
         let schema_version = |name: &str| describe_tool(name).unwrap().schema_version;
-        match open("fasttree", &serde_json::json!({})) {
-            Ok((Runner::PerBatch(tool), sv)) => {
-                assert_eq!(tool.name(), "fasttree");
-                assert_eq!(sv, schema_version("fasttree"));
+        if cfg!(feature = "fasttree") {
+            match open("fasttree", &serde_json::json!({})) {
+                Ok((Runner::PerBatch(tool), sv)) => {
+                    assert_eq!(tool.name(), "fasttree");
+                    assert_eq!(sv, schema_version("fasttree"));
+                }
+                Ok((Runner::Streaming(_), _)) => panic!("fasttree has no streaming context"),
+                Err(resp) => panic!("fasttree: {:?}", resp.error),
             }
-            Ok((Runner::Streaming(_), _)) => panic!("fasttree has no streaming context"),
-            Err(resp) => panic!("fasttree: {:?}", resp.error),
         }
-        match open("prodigal", &serde_json::json!({})) {
-            Ok((Runner::Streaming(_), sv)) => assert_eq!(sv, schema_version("prodigal")),
-            Ok((Runner::PerBatch(_), _)) => panic!("prodigal streams"),
-            Err(resp) => panic!("prodigal: {:?}", resp.error),
+        if cfg!(feature = "prodigal") {
+            match open("prodigal", &serde_json::json!({})) {
+                Ok((Runner::Streaming(_), sv)) => assert_eq!(sv, schema_version("prodigal")),
+                Ok((Runner::PerBatch(_), _)) => panic!("prodigal streams"),
+                Err(resp) => panic!("prodigal: {:?}", resp.error),
+            }
         }
-        let config = serde_json::json!({"index_path": "/nonexistent/idx"});
-        match open("bowtie2-align", &config) {
-            Err(resp) => assert!(resp.error.unwrap().starts_with("bowtie2-align: ")),
-            Ok(_) => panic!("bowtie2-align opened without an index"),
+        if cfg!(feature = "bowtie2") {
+            let config = serde_json::json!({"index_path": "/nonexistent/idx"});
+            match open("bowtie2-align", &config) {
+                Err(resp) => assert!(resp.error.unwrap().starts_with("bowtie2-align: ")),
+                Ok(_) => panic!("bowtie2-align opened without an index"),
+            }
         }
     }
 
+    #[cfg(feature = "fasttree")]
     #[test]
     fn test_describe_from_registry() {
         let desc = describe_tool("fasttree");
@@ -585,13 +677,22 @@ mod tests {
     /// bumped-on-no-change drift in equal measure.
     #[test]
     fn test_describe_version_landmarks() {
-        let cases: &[(&str, u32)] = &[
+        let landmarks: &[(&str, u32)] = &[
             ("fasttree", 4),
             ("prodigal", 5),
             ("prodigal-train", 2),
             ("bowtie2-align", 6),
             ("bowtie2-build", 2),
         ];
+        let registered = list_tools();
+        let cases: Vec<_> = (landmarks.iter())
+            .filter(|(name, _)| registered.iter().any(|r| r == name))
+            .collect();
+        assert_eq!(
+            cases.len(),
+            registered.len(),
+            "a registered tool has no landmark"
+        );
         for (name, expected) in cases {
             let desc = describe_tool(name).expect("registered tool must describe");
             assert_eq!(
@@ -608,14 +709,18 @@ mod tests {
     /// `#[serde(skip)]` accident.
     #[test]
     fn test_describe_version_serializes() {
-        let desc = describe_tool("fasttree").unwrap();
-        let json = serde_json::to_value(&desc).unwrap();
-        assert_eq!(
-            json["describe_version"].as_u64(),
-            Some(desc.describe_version as u64)
-        );
+        for name in list_tools() {
+            let desc = describe_tool(&name).unwrap();
+            let json = serde_json::to_value(&desc).unwrap();
+            assert_eq!(
+                json["describe_version"].as_u64(),
+                Some(desc.describe_version as u64),
+                "{name}"
+            );
+        }
     }
 
+    #[cfg(feature = "fasttree")]
     #[test]
     fn test_default_create_streaming_context_returns_none() {
         let tools = all_tools();

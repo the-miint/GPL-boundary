@@ -87,7 +87,14 @@ for contributors already set up:
 cargo build          # debug build
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
+make check-features  # each tool family (a cargo feature) built and tested alone
+make check-wasm      # the tools' unit tests built for WebAssembly, run under node
 ```
+
+The tools also build for WebAssembly (`wasm32-unknown-emscripten`), without
+the daemon, which needs POSIX shared memory. `make check-wasm` needs emsdk's
+`emcc` on PATH, rustup and node, at the versions `scripts/check-wasm.sh`
+pins; the script checks each.
 
 ## Introspection
 

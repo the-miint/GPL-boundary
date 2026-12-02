@@ -14,14 +14,18 @@ The reference integration is FastTree (`ext/fasttree/`, `build.rs`,
 |------|--------|
 | `.gitmodules` | New submodule entry (automatic via `git submodule add`) |
 | `ext/<tool>/` | Submodule checkout |
-| `build.rs` | Add `build_<tool>()` function, call it from `main()` |
+| `Cargo.toml` | Add the tool family's feature to `[features]` and to `default` |
+| `build.rs` | Add `build_<tool>()` function, call it from `main()` when the feature is on (`feature_enabled`); call `emscripten_flags` on its `cc::Build`, and branch for emscripten where the library needs it |
 | `src/tools/<tool>.rs` | **New file**: FFI bindings, Arrow schemas, `GplTool` impl, tests |
-| `src/tools/mod.rs` | Add `pub mod <tool>;` |
+| `src/tools/mod.rs` | Add `#[cfg(feature = "<family>")] pub mod <tool>;` and the tool's `describe_version` landmark |
+| `Makefile`, `scripts/check-wasm.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
 
-You do **not** need to modify `main.rs`, `protocol.rs`, `frontend.rs`,
-`arrow_ipc.rs`, `shm.rs`, or `Cargo.toml` (unless the tool requires new Rust
-dependencies). The `inventory` crate handles dispatch, introspection, and
-registry automatically.
+You do **not** need to modify `main.rs`, `daemon.rs`, `protocol.rs`, `frontend.rs`,
+`arrow_ipc.rs` or `shm.rs`, nor `Cargo.toml`'s dependencies unless the tool
+requires new Rust ones. The `inventory` crate handles dispatch, introspection,
+and registry automatically. `make check-features` builds and tests each family
+alone, and `make check-wasm` its tests for WebAssembly under node (what the
+WebAssembly build refuses and gates: `CLAUDE.md`, "WebAssembly").
 
 A tool never touches shared memory. It takes its input as Arrow record
 batches and returns its outputs as record batches; the native front end
@@ -578,7 +582,7 @@ per-shard parallelism for free. The four invariants miint relies on:
    serialized through one subprocess worker.** bowtie2's
    process-wide alignment mutex makes within-fingerprint parallelism
    pointless; the `workers_per_fingerprint` init knob is accepted but
-   has no effect for bowtie2 (`src/main.rs::eviction_config_from`
+   has no effect for bowtie2 (`src/daemon.rs::eviction_config_from`
    discards it).
 4. **Distinct `index_path` values → distinct fingerprints → distinct
    subprocess workers running in parallel.** This is the sharded
@@ -586,19 +590,20 @@ per-shard parallelism for free. The four invariants miint relies on:
    schedules them concurrently up to the `max_workers` budget. No
    shard-aware tool variant needed on the gpl-boundary side.
 
-**Index loading — gpl-boundary always memory-maps the index (`--mm`).**
+**Index loading — gpl-boundary memory-maps the index (`--mm`) by default.**
 Invariant 1's "one loaded index" describes the daemon's worker model, not
-the C library. As of the v2.5.5-miint pin (bt2 C API v0.4), the bowtie2 C
+the C library. As of the v2.5.5-miint pin (bt2 C API v0.5), the bowtie2 C
 API *reconstructs* the FM-index on every `bt2_align_run` rather than holding
 it resident — the persistent-`Ebwt` refactor was declined upstream as too
 complex. To keep that per-batch reload cheap, gpl-boundary sets bowtie2's
-`--mm` unconditionally on every alignment (`memory_mapped = 1`): the index is
-mapped from the page cache (shared `MAP_SHARED` pages, cheap minor faults)
-instead of read-copied into a private buffer each batch, which removes the
-bulk of the prior ~30–40% per-batch reload tax. This is **implicit** and is
-**not** a config knob — there is no miint scenario that benefits from turning
-it off, so it does not appear in the `--describe` surface and does not affect
-`describe_version`. Two implications for miint: (a) the on-disk `.bt2` index
+`--mm` on every alignment unless the request says `"memory_mapped": false`
+(`memory_mapped = 1` by default): the index is mapped from the page cache
+(shared `MAP_SHARED` pages, cheap minor faults) instead of read-copied into a
+private buffer each batch, which removes the bulk of the prior ~30–40%
+per-batch reload tax. The `memory_mapped` knob is in the `--describe`
+surface (since bowtie2-align's `describe_version=5`); turning it off is a
+diagnostic lever (on WebAssembly, see `CLAUDE.md`, "WebAssembly" under
+"Build"). Two implications for miint: (a) the on-disk `.bt2` index
 files must stay present and unmodified for the lifetime of a worker (already
 true — miint owns them and builds them once); (b) per-worker RSS shifts toward
 shared page-cache pages rather than private anonymous memory, so resident-set

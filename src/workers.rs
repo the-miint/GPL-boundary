@@ -603,7 +603,7 @@ fn subprocess_reader_main(
                         }
                     }
                 }
-                // Hold the outputs for cleanup until main.rs has written the
+                // Hold the outputs for cleanup until daemon.rs has written the
                 // response (CLAUDE.md, "Cleanup registry")
                 for output in &resp.shm_outputs {
                     shm::register_for_cleanup(&output.name);
@@ -938,10 +938,12 @@ mod tests {
         let in_flight = Arc::new(AtomicU32::new(configs.len() as u32));
         // The batches must reach the tool: give them a readable input
         let name = crate::test_util::shm::unique_shm_name("wk-panic");
-        let input = crate::test_util::shm::write_arrow_to_shm(
-            &name,
-            &crate::test_util::prodigal_batch(&["c1"], &["ACGT"]),
-        );
+        let batch = RecordBatch::try_from_iter([(
+            "name",
+            Arc::new(arrow::array::StringArray::from(vec!["c1"])) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        let input = crate::test_util::shm::write_arrow_to_shm(&name, &batch);
         let thread = {
             let in_flight = Arc::clone(&in_flight);
             thread::spawn(move || {
@@ -1250,8 +1252,8 @@ mod tests {
     }
 
     /// The parent registers the child's outputs for cleanup as it forwards
-    /// them, so a signal before main.rs writes the response unlinks them;
-    /// main.rs deregisters them after the write.
+    /// them, so a signal before daemon.rs writes the response unlinks them;
+    /// daemon.rs deregisters them after the write.
     #[test]
     fn test_a_forwarded_child_output_stays_registered_until_written() {
         let _lock = crate::shm::REGISTRY_TEST_LOCK

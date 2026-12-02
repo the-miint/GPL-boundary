@@ -40,31 +40,38 @@
 //! memcpy on misalignment — and it refuses a stream without its EOS
 //! marker. The mmap stays alive until the last batch (and any column it
 //! carries) is dropped, even after `shm_unlink`.
+//!
+//! Only `decode_stream` is built for WebAssembly, which has no POSIX shared
+//! memory; the rest is the native front end's.
 
-use std::ffi::CString;
-use std::io::{self, Write};
-use std::os::raw::{c_int, c_void};
-use std::ptr::NonNull;
-use std::sync::Arc;
-
-use arrow::alloc::Allocation;
 use arrow::buffer::Buffer;
 use arrow::ipc::reader::StreamDecoder;
-use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 
-use crate::protocol::ShmOutput;
-use crate::shm::{ReadOnlyShm, SharedMemory};
+#[cfg(not(target_os = "emscripten"))]
+use {
+    crate::protocol::ShmOutput,
+    crate::shm::{ReadOnlyShm, SharedMemory},
+    arrow::alloc::Allocation,
+    arrow::ipc::writer::StreamWriter,
+    std::ffi::CString,
+    std::io::{self, Write},
+    std::os::raw::{c_int, c_void},
+    std::ptr::NonNull,
+    std::sync::Arc,
+};
 
 /// Default upper bound on the virtual reservation per output shm. POSIX shm
 /// segments are sparse — physical pages are allocated only on touch — so a
 /// 1 GiB ceiling is essentially free for normal-sized outputs and accommodates
 /// any realistic miint workload. Stress tests can lower this via the
 /// `GPL_BOUNDARY_MAX_SHM_BYTES` env var.
+#[cfg(not(target_os = "emscripten"))]
 const DEFAULT_MAX_SHM_BYTES: usize = 1 << 30;
 
 /// Resolve the per-writer capacity ceiling from the environment, falling back
 /// to `DEFAULT_MAX_SHM_BYTES`.
+#[cfg(not(target_os = "emscripten"))]
 fn default_max_shm_bytes() -> usize {
     std::env::var("GPL_BOUNDARY_MAX_SHM_BYTES")
         .ok()
@@ -91,11 +98,12 @@ fn default_max_shm_bytes() -> usize {
 ///   `max_capacity` reservation (no second `ftruncate` — Darwin POSIX shm
 ///   forbids it); the reader must use `ShmOutput::size`, not `fstat`, to
 ///   size its mapping. The shm remains linked for the reader; the
-///   cleanup-registry deregister happens in `main.rs` after the JSON
+///   cleanup-registry deregister happens in `daemon.rs` after the JSON
 ///   response is on stdout.
 /// - `Drop` (without `finish`) — munmaps, closes, deregisters cleanup, and
 ///   `shm_unlink`s. Used to clean up after a write error or an aborted
 ///   transaction.
+#[cfg(not(target_os = "emscripten"))]
 pub struct ShmWriter {
     fd: c_int,
     ptr: *mut u8,
@@ -108,8 +116,10 @@ pub struct ShmWriter {
 
 // SAFETY: ShmWriter owns its mapping and fd; no shared interior pointers
 // escape. Send/Sync mirror SharedMemory's bounds.
+#[cfg(not(target_os = "emscripten"))]
 unsafe impl Send for ShmWriter {}
 
+#[cfg(not(target_os = "emscripten"))]
 impl ShmWriter {
     pub fn new(label: &str) -> io::Result<Self> {
         Self::new_with_capacity(label, default_max_shm_bytes())
@@ -183,7 +193,7 @@ impl ShmWriter {
     /// The shm remains linked; the caller (typically
     /// `write_batch_to_output_shm`) passes ownership of cleanup to
     /// miint via the response and to the signal-handler registry
-    /// until `main.rs` deregisters after stdout flush.
+    /// until `daemon.rs` deregisters after stdout flush.
     pub fn finish(mut self) -> io::Result<ShmOutput> {
         let written = self.written;
         let fd = self.fd;
@@ -211,6 +221,7 @@ impl ShmWriter {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl Write for ShmWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let remaining = self.max_capacity.saturating_sub(self.written);
@@ -245,6 +256,7 @@ impl Write for ShmWriter {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl Drop for ShmWriter {
     fn drop(&mut self) {
         if self.finished {
@@ -276,8 +288,9 @@ impl Drop for ShmWriter {
 /// names the segment, its label, and the exact byte count written.
 ///
 /// The segment is registered for signal-handler cleanup when it is
-/// created; `main.rs` deregisters it once the response naming it is on
+/// created; `daemon.rs` deregisters it once the response naming it is on
 /// stdout.
+#[cfg(not(target_os = "emscripten"))]
 pub fn write_batch_to_output_shm(batch: &RecordBatch, label: &str) -> Result<ShmOutput, String> {
     let mut writer =
         ShmWriter::new(label).map_err(|e| format!("Failed to create output shm: {e}"))?;
@@ -298,9 +311,11 @@ pub fn write_batch_to_output_shm(batch: &RecordBatch, label: &str) -> Result<Shm
 /// A response's output segments, all or none: dropped before `into_vec`,
 /// it unlinks those written so far, so a batch whose second write fails
 /// leaves no first segment behind.
+#[cfg(not(target_os = "emscripten"))]
 #[derive(Default)]
 pub struct ShmOutputs(Vec<ShmOutput>);
 
+#[cfg(not(target_os = "emscripten"))]
 impl ShmOutputs {
     /// Write a batch to a new output segment (`write_batch_to_output_shm`).
     pub fn write(&mut self, batch: &RecordBatch, label: &str) -> Result<(), String> {
@@ -314,6 +329,7 @@ impl ShmOutputs {
     }
 }
 
+#[cfg(not(target_os = "emscripten"))]
 impl Drop for ShmOutputs {
     fn drop(&mut self) {
         for out in &self.0 {
@@ -347,6 +363,7 @@ impl Drop for ShmOutputs {
 /// A `size` of 0 maps nothing and gives an empty buffer; it is an error
 /// against a segment that is not empty, as is a `size` past the segment's
 /// end (`ReadOnlyShm::open`).
+#[cfg(not(target_os = "emscripten"))]
 pub fn map_shm(shm_name: &str, size: usize) -> Result<Buffer, String> {
     let shm = ReadOnlyShm::open(shm_name, size)
         .map_err(|e| format!("Failed to open shm '{shm_name}': {e}"))?;
@@ -378,6 +395,8 @@ pub fn map_shm(shm_name: &str, size: usize) -> Result<Buffer, String> {
 /// doesn't meet the type's natural alignment. Forcing strict alignment
 /// turns any misalignment into a decode error so a regression to the slow
 /// path is loud, not silent.
+// In a WebAssembly build only the tests call it so far.
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 pub fn decode_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>, String> {
     if stream.is_empty() {
         return Ok(Vec::new());
@@ -408,8 +427,121 @@ pub fn decode_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>, String> {
 // Tests
 // ---------------------------------------------------------------------------
 
+// Decoding needs no shared memory, so these tests run on every target.
 #[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use arrow::array::{Int32Array, Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::ipc::writer::StreamWriter;
+    use std::sync::Arc;
+
+    /// Build a RecordBatch large enough that the IPC body cannot be confused
+    /// with the small framing bytes — easily detects truncation, page-fault,
+    /// or off-by-one issues.
+    pub(super) fn make_large_batch(n_rows: usize, str_len: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Utf8, false),
+        ]));
+        let ids: Vec<i32> = (0..n_rows as i32).collect();
+        let val = "x".repeat(str_len);
+        let vals: Vec<&str> = (0..n_rows).map(|_| val.as_str()).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(vals)),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The bytes of an Arrow stream of `batches`, and how many of them
+    /// precede the last batch.
+    fn stream_bytes(batches: &[RecordBatch]) -> (Vec<u8>, usize) {
+        let mut writer = StreamWriter::try_new(Vec::new(), &batches[0].schema()).unwrap();
+        let mut before_last = 0;
+        for batch in batches {
+            before_last = writer.get_ref().len();
+            writer.write(batch).unwrap();
+        }
+        writer.finish().unwrap();
+        (writer.into_inner().unwrap(), before_last)
+    }
+
+    /// A stream cut short at a batch boundary is refused: it decodes to
+    /// whole batches, and would lose the later ones without a word.
+    #[test]
+    fn test_decode_stream_refuses_a_stream_without_its_end() {
+        let one = make_large_batch(3, 4);
+        let two = make_large_batch(2, 5);
+        let (stream, before_last) = stream_bytes(&[one, two]);
+
+        let whole = decode_stream(Buffer::from_vec(stream.clone())).unwrap();
+        assert_eq!(whole.len(), 2);
+
+        let cut = Buffer::from_vec(stream[..before_last].to_vec());
+        let err = decode_stream(cut).unwrap_err();
+        assert!(err.contains("EOS"), "{err}");
+    }
+
+    /// A stream whose bodies are not aligned for their types is refused,
+    /// not copied into aligned memory.
+    #[test]
+    fn test_decode_stream_refuses_a_misaligned_stream() {
+        let (stream, _) = stream_bytes(&[make_large_batch(3, 4)]);
+        let mut shifted = vec![0u8];
+        shifted.extend_from_slice(&stream);
+        let shifted = Buffer::from_vec(shifted).slice(1);
+        assert_eq!(shifted.as_ptr() as usize % 2, 1);
+
+        let err = decode_stream(shifted).unwrap_err();
+        assert!(err.to_lowercase().contains("align"), "{err}");
+    }
+
+    /// A stream decodes to the batches written, in place: every buffer of
+    /// a decoded column lies in the stream's own memory.
+    #[test]
+    fn test_decode_stream_round_trips_in_place() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("n", DataType::Int64, false),
+            Field::new("s", DataType::Utf8, true),
+        ]));
+        let batch = |base: i64| {
+            let columns: Vec<arrow::array::ArrayRef> = vec![
+                Arc::new(Int64Array::from(vec![base, base + 1, i64::MAX])),
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("ccc")])),
+            ];
+            RecordBatch::try_new(schema.clone(), columns).unwrap()
+        };
+        let written = [batch(1), batch(-7)];
+        let (bytes, _) = stream_bytes(&written);
+        let stream = Buffer::from_vec(bytes);
+        let start = stream.as_ptr() as usize;
+        let memory = start..start + stream.len();
+
+        let decoded = decode_stream(stream.clone()).unwrap();
+        assert_eq!(decoded, written);
+        for batch in &decoded {
+            for column in batch.columns() {
+                let data = column.to_data();
+                let buffers = data
+                    .buffers()
+                    .iter()
+                    .chain(data.nulls().map(|n| n.buffer()));
+                for buffer in buffers {
+                    let at = buffer.as_ptr() as usize;
+                    assert!(memory.contains(&at), "a buffer at {at:#x} is a copy");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "emscripten")))]
 mod tests {
+    use super::decode_tests::make_large_batch;
     use super::*;
     use crate::shm::SharedMemory;
     use crate::test_util::shm::{read_batches_from_shm, unique_shm_name, write_arrow_to_shm};
@@ -476,49 +608,6 @@ mod tests {
         let kept = outputs.into_vec();
         assert!(SharedMemory::open_readonly(&kept[0].name).is_ok());
         let _ = SharedMemory::unlink(&kept[0].name);
-    }
-
-    /// The bytes of an Arrow stream of `batches`, and how many of them
-    /// precede the last batch.
-    fn stream_bytes(batches: &[RecordBatch]) -> (Vec<u8>, usize) {
-        let mut writer = StreamWriter::try_new(Vec::new(), &batches[0].schema()).unwrap();
-        let mut before_last = 0;
-        for batch in batches {
-            before_last = writer.get_ref().len();
-            writer.write(batch).unwrap();
-        }
-        writer.finish().unwrap();
-        (writer.into_inner().unwrap(), before_last)
-    }
-
-    /// A stream cut short at a batch boundary is refused: it decodes to
-    /// whole batches, and would lose the later ones without a word.
-    #[test]
-    fn test_decode_stream_refuses_a_stream_without_its_end() {
-        let one = make_large_batch(3, 4);
-        let two = make_large_batch(2, 5);
-        let (stream, before_last) = stream_bytes(&[one, two]);
-
-        let whole = decode_stream(Buffer::from_vec(stream.clone())).unwrap();
-        assert_eq!(whole.len(), 2);
-
-        let cut = Buffer::from_vec(stream[..before_last].to_vec());
-        let err = decode_stream(cut).unwrap_err();
-        assert!(err.contains("EOS"), "{err}");
-    }
-
-    /// A stream whose bodies are not aligned for their types is refused,
-    /// not copied into aligned memory.
-    #[test]
-    fn test_decode_stream_refuses_a_misaligned_stream() {
-        let (stream, _) = stream_bytes(&[make_large_batch(3, 4)]);
-        let mut shifted = vec![0u8];
-        shifted.extend_from_slice(&stream);
-        let shifted = Buffer::from_vec(shifted).slice(1);
-        assert_eq!(shifted.as_ptr() as usize % 2, 1);
-
-        let err = decode_stream(shifted).unwrap_err();
-        assert!(err.to_lowercase().contains("align"), "{err}");
     }
 
     #[test]
@@ -610,27 +699,6 @@ mod tests {
     }
 
     // --- Zero-copy output and zero-copy input ---
-
-    /// Build a RecordBatch large enough that the IPC body cannot be confused
-    /// with the small framing bytes — easily detects truncation, page-fault,
-    /// or off-by-one issues.
-    fn make_large_batch(n_rows: usize, str_len: usize) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false),
-            Field::new("val", DataType::Utf8, false),
-        ]));
-        let ids: Vec<i32> = (0..n_rows as i32).collect();
-        let val = "x".repeat(str_len);
-        let vals: Vec<&str> = (0..n_rows).map(|_| val.as_str()).collect();
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int32Array::from(ids)),
-                Arc::new(StringArray::from(vals)),
-            ],
-        )
-        .unwrap()
-    }
 
     /// Read the on-disk size of a POSIX shm name (post-finish, not the
     /// 1 GiB virtual reservation). Equivalent to `fstat` on a freshly opened

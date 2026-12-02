@@ -2134,10 +2134,17 @@ mod tests {
         let missing = dir.path().join("missing.bin");
         let not_a_file = dir.path().to_path_buf();
         let fifo = dir.path().join("fifo.bin");
-        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
         let endless = PathBuf::from("/dev/zero");
-        for path in [&short, &large, &missing, &not_a_file, &fifo, &endless] {
+        let mut paths = vec![&short, &large, &missing, &not_a_file, &endless];
+        // emscripten has no FIFOs: its mkfifo makes an empty regular file
+        // on the host's file system (NODERAWFS, the WebAssembly tests') and
+        // fails in memory (MEMFS).
+        if cfg!(not(target_os = "emscripten")) {
+            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            paths.push(&fifo);
+        }
+        for path in paths {
             let config =
                 from_model(serde_json::json!({"training_path": path, "training_sha256": sha}));
             let err = ProdigalTool.create_streaming_context(&config).err();
