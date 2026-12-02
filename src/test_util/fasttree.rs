@@ -1,6 +1,7 @@
 //! Fixtures for the fasttree tests: the 16S alignment from the fork's
 //! test data, a PHYLIP reader, and a simulated alignment.
 
+use super::XorShift64;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -132,17 +133,12 @@ pub fn subset_alignment(alignment: &[(String, String)], n: usize) -> Vec<(String
 /// A nucleotide alignment of `n_seqs` sequences named `s0`, `s1`, ...,
 /// each `n_sites` long, evolved along a random tree: the first is random,
 /// each later one copies a random earlier one, and every sequence then
-/// redraws each site from ACGT with probability 1/20. Deterministic: the
-/// generator is xorshift64 from a fixed state.
+/// redraws each site from ACGT with probability 1/20. Deterministic
+/// (`XorShift64`).
 pub fn simulated_alignment(n_seqs: usize, n_sites: usize) -> Vec<(String, String)> {
     const ALPHABET: &[u8; 4] = b"ACGT";
-    let mut state: u64 = 0x243F_6A88_85A3_08D3;
-    let mut next = move || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        state
-    };
+    let mut rng = XorShift64(0x243F_6A88_85A3_08D3);
+    let mut next = || rng.next();
     let mut seqs: Vec<Vec<u8>> = Vec::with_capacity(n_seqs);
     for i in 0..n_seqs {
         let mut seq: Vec<u8> = if i == 0 {

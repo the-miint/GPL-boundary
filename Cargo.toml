@@ -24,8 +24,7 @@ libc = "0.2"
 # tempfile is used by bowtie2_build to materialize Arrow input as a FASTA
 # tempfile before invoking the bowtie2 C builder (which only accepts disk
 # paths), and by prodigal-train to write its model atomically.
-# TODO(phase-6): bowtie2's use goes once its C API gains an in-memory
-# bt2_build_input_t, per the Phase 1 follow-up in PLAN-p0-gaps-tdd.md.
+# bowtie2's use goes once its C API takes the reference in memory.
 tempfile = "3"
 # prodigal-train reports its model's SHA-256; prodigal checks it on load.
 sha2 = { version = "0.10", optional = true }
@@ -34,6 +33,8 @@ sha2 = { version = "0.10", optional = true }
 cc = "1"
 
 [dev-dependencies]
+# The bowtie2 tests compare index files by their SHA-256.
+sha2 = "0.10"
 
 [[bin]]
 name = "gpl-boundary"

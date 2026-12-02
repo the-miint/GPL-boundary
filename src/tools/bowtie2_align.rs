@@ -176,6 +176,28 @@ const BT2_MATE_FF: c_int = 2;
 const BT2_DEFAULT_MM_PENALTY_MIN: c_int = 2;
 const BT2_DEFAULT_MM_PENALTY_MAX: c_int = 6;
 
+// A WebAssembly build of bowtie2 has no memory-mapped index (build.rs builds
+// it without `BOWTIE_MM`), so there `memory_mapped` defaults to false and
+// `true` is refused.
+const MEMORY_MAPPED_DEFAULT: bool = !cfg!(target_os = "emscripten");
+const MEMORY_MAPPED_DESCRIPTION: &str = if cfg!(target_os = "emscripten") {
+    "Memory-map the index files (--mm). A WebAssembly build has no memory mapping: \
+     false is the default and the only value accepted"
+} else {
+    "Memory-map the index files (--mm) instead of reading them into \
+     a private buffer. Defaults to true: it turns the per-batch \
+     index reload into a page-cache mmap (minor faults) rather than \
+     a whole-index read-copy. Set false to contrast the fault/RSS \
+     profile for diagnostics"
+};
+
+// A WebAssembly build without threads (no `atomics` target feature) has
+// one thread for bowtie2.
+const NO_THREADS: bool = cfg!(all(
+    target_os = "emscripten",
+    not(target_feature = "atomics")
+));
+
 // ---------------------------------------------------------------------------
 // Log callback
 // ---------------------------------------------------------------------------
@@ -617,6 +639,11 @@ fn build_config(
         if v < 1 {
             return Err(format!("nthreads must be >= 1 (got {v})"));
         }
+        if NO_THREADS && v > 1 {
+            return Err(format!(
+                "nthreads must be 1 in a WebAssembly build, which has no threads (got {v})"
+            ));
+        }
         bt2.nthreads = v;
     }
     if let Some(s) = config.get("preset").and_then(|v| v.as_str()) {
@@ -826,9 +853,17 @@ fn build_config(
     // with shared page-cache-backed mmap (cheap minor faults). It therefore
     // defaults to on. It is exposed as a caller knob so a diagnostic run can
     // turn it off and contrast the fault/RSS profile (the upstream C API caps
-    // the win — see the Bowtie2StreamingContext note).
-    bt2.memory_mapped = 1;
+    // the win — see the Bowtie2StreamingContext note). Not in a WebAssembly
+    // build (`MEMORY_MAPPED_DEFAULT`).
+    bt2.memory_mapped = c_int::from(MEMORY_MAPPED_DEFAULT);
     if let Some(v) = config.get("memory_mapped").and_then(|v| v.as_bool()) {
+        if v && !MEMORY_MAPPED_DEFAULT {
+            return Err(
+                "memory_mapped must be false in a WebAssembly build, which has no \
+                 memory-mapped index"
+                    .to_string(),
+            );
+        }
         bt2.memory_mapped = if v { 1 } else { 0 };
     }
 
@@ -1669,12 +1704,8 @@ impl GplTool for Bowtie2AlignTool {
                 ConfigParam {
                     name: "memory_mapped",
                     param_type: "boolean",
-                    default: serde_json::json!(true),
-                    description: "Memory-map the index files (--mm) instead of reading them into \
-                                  a private buffer. Defaults to true: it turns the per-batch \
-                                  index reload into a page-cache mmap (minor faults) rather than \
-                                  a whole-index read-copy. Set false to contrast the fault/RSS \
-                                  profile for diagnostics",
+                    default: serde_json::json!(MEMORY_MAPPED_DEFAULT),
+                    description: MEMORY_MAPPED_DESCRIPTION,
                     allowed_values: vec![],
                 },
             ],
@@ -1773,7 +1804,10 @@ impl GplTool for Bowtie2AlignTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{assert_outputs_described, outputs_of};
+    use crate::test_util::{
+        assert_outputs_described, build_index, outputs_of, rows_tsv, scratch_dir, simulated_reads,
+        simulated_reference,
+    };
     use crate::tools::bowtie2_build::{
         bt2_build_config_init, bt2_build_create, bt2_build_destroy, bt2_build_run, Bt2BuildConfig,
         Bt2BuildStats,
@@ -2080,19 +2114,41 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     fn test_config_custom_values() {
         let config_json = serde_json::json!({
             "index_path": "/tmp/test",
-            "nthreads": 4,
             "preset": "very-sensitive-local",
             "k": 5,
             "trim5": 10,
             "seed": 42,
         });
         let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
-        assert_eq!(bt2.nthreads, 4);
         assert_eq!(bt2.preset, BT2_PRESET_VERY_SENSITIVE);
         assert_eq!(bt2.local_align, 1);
         assert_eq!(bt2.k, 5);
         assert_eq!(bt2.trim5, 10);
         assert_eq!(bt2.seed, 42);
+    }
+
+    /// In a build with threads, `nthreads` is passed on.
+    #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
+    #[test]
+    fn test_config_nthreads() {
+        let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 4});
+        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        assert_eq!(bt2.nthreads, 4);
+    }
+
+    /// A WebAssembly build without threads refuses `nthreads` above 1,
+    /// naming the knob, rather than align on one thread.
+    #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
+    #[test]
+    fn test_config_nthreads_above_one_refused_without_threads() {
+        let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 2});
+        let Err(err) = build_config(&config_json, false) else {
+            panic!("nthreads=2 accepted");
+        };
+        assert!(
+            err.contains("nthreads") && err.contains("WebAssembly"),
+            "expected the knob and the build named, got: {err}"
+        );
     }
 
     /// `nthreads` below 1 is refused, naming the knob, before a context is
@@ -2182,6 +2238,9 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         assert_eq!(bt2.mismatch_penalty_min, 1);
     }
 
+    /// Native only: a WebAssembly build has no memory-mapped index (the
+    /// next tests).
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn test_config_memory_mapped_knob() {
         // --mm (memory-mapped index) is a caller-controllable knob defaulting to
@@ -2206,6 +2265,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         );
     }
 
+    #[cfg(not(target_os = "emscripten"))]
     #[test]
     fn test_describe_memory_mapped_param() {
         // The knob is advertised as a boolean defaulting to true.
@@ -2217,6 +2277,35 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             .expect("describe() must advertise the memory_mapped config param");
         assert_eq!(p.param_type, "boolean");
         assert_eq!(p.default, serde_json::json!(true));
+    }
+
+    /// A WebAssembly build of bowtie2 has no memory-mapped index (it is
+    /// built without `BOWTIE_MM`): there `memory_mapped` defaults to false,
+    /// `--describe` says so and why, and `true` is refused, naming the knob.
+    #[cfg(target_os = "emscripten")]
+    #[test]
+    fn test_memory_mapped_off_in_webassembly() {
+        let omitted = serde_json::json!({"index_path": "target/scratch/idx"});
+        let (bt2, _c) = build_config(&omitted, false).unwrap();
+        assert_eq!(bt2.memory_mapped, 0);
+        let off = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": false});
+        let (bt2, _c) = build_config(&off, false).unwrap();
+        assert_eq!(bt2.memory_mapped, 0);
+        let on = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": true});
+        let Err(err) = build_config(&on, false) else {
+            panic!("memory_mapped=true accepted");
+        };
+        assert!(
+            err.contains("memory_mapped") && err.contains("WebAssembly"),
+            "expected the knob and the build named, got: {err}"
+        );
+
+        let desc = Bowtie2AlignTool.describe();
+        let p = (desc.config_params.iter())
+            .find(|p| p.name == "memory_mapped")
+            .unwrap();
+        assert_eq!(p.default, serde_json::json!(false));
+        assert!(p.description.contains("WebAssembly"), "{}", p.description);
     }
 
     #[test]
@@ -3186,6 +3275,68 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
             make_single_end_input(&["read_b"], &[read2], &[Some(&"I".repeat(read2.len()))]);
         let output = ctx.run_batch(vec![batch2]).expect("Batch 2 failed");
         assert_eq!(output.result["n_aligned"], 1);
+    }
+
+    /// The simulated reads (`simulated_reads`) against the index of the
+    /// simulated reference, at the defaults (one thread), give the rows of
+    /// `testdata/bowtie2-align-simulated.tsv` (single-end, then paired),
+    /// which are native Linux's, on every target. A mismatch writes the rows
+    /// it got to `target/test-scratch/bowtie2-align-simulated.tsv`.
+    #[test]
+    fn test_simulated_reads_align_as_natively() {
+        const EXPECTED: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
+        let reference = simulated_reference();
+        let dir = scratch_dir();
+        let index = build_index(&reference, dir.path());
+        let reads = simulated_reads(&reference);
+        let mut ctx = Bowtie2AlignTool
+            .create_streaming_context(&serde_json::json!({"index_path": index}))
+            .expect("context creation failed")
+            .expect("tool should support streaming");
+
+        let ids: Vec<&str> = reads.single.iter().map(|(id, _)| id.as_str()).collect();
+        let seqs: Vec<&str> = reads.single.iter().map(|(_, r)| r.seq.as_str()).collect();
+        let quals: Vec<Option<&str>> = (reads.single.iter())
+            .map(|(_, r)| Some(r.qual.as_str()))
+            .collect();
+        let single = make_single_end_input(&ids, &seqs, &quals);
+        let (_, single) = alignments_of(ctx.run_batch(vec![single]).expect("single-end"));
+
+        let ids: Vec<&str> = reads.paired.iter().map(|(id, _, _)| id.as_str()).collect();
+        let seqs1: Vec<&str> = reads
+            .paired
+            .iter()
+            .map(|(_, r, _)| r.seq.as_str())
+            .collect();
+        let seqs2: Vec<&str> = reads
+            .paired
+            .iter()
+            .map(|(_, _, r)| r.seq.as_str())
+            .collect();
+        let quals1: Vec<Option<&str>> = (reads.paired.iter())
+            .map(|(_, r, _)| Some(r.qual.as_str()))
+            .collect();
+        let quals2: Vec<Option<&str>> = (reads.paired.iter())
+            .map(|(_, _, r)| Some(r.qual.as_str()))
+            .collect();
+        let paired = make_paired_end_input(&ids, &seqs1, &seqs2, &quals1, &quals2);
+        let (_, paired) = alignments_of(ctx.run_batch(vec![paired]).expect("paired"));
+
+        let actual = rows_tsv(&[single, paired]);
+        if actual != EXPECTED {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/target/test-scratch/bowtie2-align-simulated.tsv"
+            );
+            std::fs::write(path, &actual).unwrap();
+            let (line, (got, want)) = (actual.lines().zip(EXPECTED.lines()).enumerate())
+                .find(|(_, (got, want))| got != want)
+                .unwrap_or((0, ("(a line count differs)", "")));
+            panic!(
+                "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
+                line + 1
+            );
+        }
     }
 
     /// A batch bowtie2 refuses (a quality string shorter than its read) is

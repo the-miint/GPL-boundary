@@ -358,7 +358,6 @@ fn build_bowtie2() {
         .define("BT2_NO_MAIN", None)
         .define("BT2_BUILD_NO_MAIN", None)
         .define("BOWTIE2", None)
-        .define("BOWTIE_MM", None)
         .define("_LARGEFILE_SOURCE", None)
         .define("_FILE_OFFSET_BITS", Some("64"))
         .define("_GNU_SOURCE", None)
@@ -371,6 +370,21 @@ fn build_bowtie2() {
         .define("BUILD_TIME", Some("\"embedded\""))
         .define("COMPILER_VERSION", Some("\"embedded\""))
         .define("COMPILER_OPTIONS", Some("\"embedded\""));
+    emscripten_flags(&mut build);
+
+    if is_emscripten() {
+        // As the fork's own WebAssembly build: C++ exceptions (cc turns them
+        // off for wasm32), no memory-mapped index (no `BOWTIE_MM`; the
+        // adapter refuses `memory_mapped`), SSE2 intrinsics on WebAssembly
+        // SIMD, and zlib from emscripten's port.
+        build
+            .flag("-fexceptions")
+            .flag("-msse2")
+            .flag("-msimd128")
+            .flag("-sUSE_ZLIB=1");
+    } else {
+        build.define("BOWTIE_MM", None);
+    }
 
     // Architecture-specific flags
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -397,9 +411,17 @@ fn build_bowtie2() {
         .compile("bowtie2_cpp");
 
     // After bowtie2_cpp, which references them: zlib (dynamic; every supported
-    // platform ships one) and pthreads on Linux. cc's compile() already emits
-    // the C++ runtime link for a cpp(true) build.
-    println!("cargo:rustc-link-lib=z");
+    // platform ships one, and emscripten links its port) and pthreads on
+    // Linux. cc's compile() already emits the C++ runtime link for a
+    // cpp(true) build.
+    if is_emscripten() {
+        println!("cargo:rustc-link-arg=-sUSE_ZLIB=1");
+        // emcc ignores the `-lstdc++` cc asks for and links libc++ only
+        // when linking as C++, which rustc's `emcc` link is not by default.
+        println!("cargo:rustc-link-arg=-sDEFAULT_TO_CXX=1");
+    } else {
+        println!("cargo:rustc-link-lib=z");
+    }
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "linux" {
         println!("cargo:rustc-link-lib=pthread");
     }

@@ -215,8 +215,9 @@ src/
   workers.rs         # Worker implementations: in-process slots and subprocess workers
   rusage.rs          # Per-batch worker telemetry (the opt-in metrics object)
   shm.rs             # POSIX shared memory, cleanup registry, signal handlers
-  test_util/         # Shared test helpers (cfg(test) only): output checks; prodigal.rs and
-                     # fasttree.rs fixtures (per family); shm.rs for shm tests (native only)
+  test_util/         # Shared test helpers (cfg(test) only): output checks, rows as TSV, a
+                     # generator for simulated data; bowtie2.rs, prodigal.rs and fasttree.rs
+                     # fixtures (per family); shm.rs for shm tests (native only)
   tools/
     mod.rs           # GplTool/StreamingContext traits, ToolOutput, Runner + open, inventory registry
     fasttree.rs      # FastTree FFI bindings + GplTool impl + tests
@@ -225,6 +226,7 @@ src/
     bowtie2_ffi.rs   # FFI declarations both bowtie2 tools share
     bowtie2_align.rs # Bowtie2 aligner FFI bindings + GplTool impl + tests
     bowtie2_build.rs # Bowtie2 index builder FFI bindings + GplTool impl + tests
+    testdata/        # Expected outputs the tool tests compare with
 ext/
   fasttree/          # git submodule (GPL-2.0+, C11)
   prodigal/          # git submodule (GPL-3.0, C99)

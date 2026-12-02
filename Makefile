@@ -18,7 +18,7 @@ fmt:
 	cargo fmt -- --check
 
 clippy:
-	cargo clippy -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 
 # Each tool family built alone (its cargo feature): every target compiles and
 # lints clean, and the family's tool tests pass. The front end's tests use
@@ -35,7 +35,7 @@ check-features:
 # Each tool family's unit tests built for wasm32-unknown-emscripten and run
 # under node. Needs emsdk's emcc on PATH and the pinned Rust toolchain (see
 # scripts/check-wasm.sh).
-WASM_VARIANTS := prodigal fasttree
+WASM_VARIANTS := prodigal fasttree bowtie2
 
 check-wasm:
 	@for v in $(WASM_VARIANTS); do \
