@@ -1378,7 +1378,7 @@ impl GplTool for Bowtie2AlignTool {
                     name: "nthreads",
                     param_type: "integer",
                     default: serde_json::json!(1),
-                    description: "Number of alignment threads (>= 1; above 1 needs a build with threads)",
+                    description: "Number of alignment threads (>= 1)",
                     allowed_values: vec![],
                 },
                 ConfigParam {

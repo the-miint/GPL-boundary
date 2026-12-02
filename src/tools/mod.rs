@@ -219,13 +219,15 @@ pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Optio
     config_knob(config, name, "a number", serde_json::Value::as_f64)
 }
 
+/// A JSON integer, signed or unsigned, widened so neither range is cut.
+fn json_integer(v: &serde_json::Value) -> Option<i128> {
+    let signed = v.as_i64().map(i128::from);
+    signed.or_else(|| v.as_u64().map(i128::from))
+}
+
 /// An integer knob (64-bit).
 pub(crate) fn config_i64(config: &serde_json::Value, name: &str) -> Result<Option<i64>, String> {
-    let integer = |v: &serde_json::Value| {
-        let signed = v.as_i64().map(i128::from);
-        signed.or_else(|| v.as_u64().map(i128::from))
-    };
-    config_knob(config, name, "an integer", integer)?
+    config_knob(config, name, "an integer", json_integer)?
         .map(|v| {
             i64::try_from(v)
                 .map_err(|_| format!("{name}={v} exceeds 64-bit integer range (max {})", i64::MAX))
@@ -250,11 +252,7 @@ pub(crate) fn thread_count(name: &str, n: c_int, has_threads: bool) -> Result<c_
 
 /// An integer knob, which must also fit a C int.
 pub(crate) fn config_cint(config: &serde_json::Value, name: &str) -> Result<Option<c_int>, String> {
-    let integer = |v: &serde_json::Value| {
-        let signed = v.as_i64().map(i128::from);
-        signed.or_else(|| v.as_u64().map(i128::from))
-    };
-    config_knob(config, name, "an integer", integer)?
+    config_knob(config, name, "an integer", json_integer)?
         .map(|v| checked_cint(name, v))
         .transpose()
 }

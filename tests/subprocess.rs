@@ -981,7 +981,9 @@ fn test_subprocess_refused_batch_leaves_the_worker_running() {
         assert_eq!(refused["success"].as_bool(), Some(false), "{refused}");
         let error = refused["error"].as_str().unwrap();
         assert!(
-            !error.contains("dead") && !error.contains("crash"),
+            ["dead", "crash", "exited unexpectedly"]
+                .iter()
+                .all(|s| !error.contains(s)),
             "{error}"
         );
     }

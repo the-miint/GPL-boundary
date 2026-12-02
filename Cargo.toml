@@ -32,7 +32,8 @@ sha2 = { version = "0.10", optional = true }
 cc = "1"
 
 [dev-dependencies]
-# Test scratch directories (`test_util::scratch_dir`) in every family's tests.
+# Test scratch directories: `test_util::scratch_dir`, built into every
+# family's tests, and the integration tests in `tests/`.
 tempfile = "3"
 # The bowtie2 tests compare index files by their SHA-256.
 sha2 = "0.10"

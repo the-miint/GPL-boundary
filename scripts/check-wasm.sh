@@ -3,9 +3,9 @@
 # them under node.
 #
 # Usage: scripts/check-wasm.sh <variant>
-#   variant: prodigal | fasttree | bowtie2   (the cargo feature of that name)
-#            bowtie2-threads   (bowtie2 built with threads: the atomics and
-#                               bulk-memory target features)
+#   variant: one of VARIANTS below: a tool family (the cargo feature of
+#            that name), or bowtie2-threads (bowtie2 built with threads: the
+#            atomics and bulk-memory target features)
 #
 # Needs on PATH, at the versions pinned below: emcc from emsdk (source
 # <emsdk>/emsdk_env.sh first), node, and rustup with the Rust toolchain, its

@@ -602,8 +602,8 @@ complex. To keep that per-batch reload cheap, gpl-boundary sets bowtie2's
 private buffer each batch, which removes the bulk of the prior ~30–40%
 per-batch reload tax. The `memory_mapped` knob is in the `--describe`
 surface (since bowtie2-align's `describe_version=5`); turning it off is a
-diagnostic lever. A WebAssembly build has no memory mapping: there the knob
-defaults to false and `true` is refused. Two implications for miint: (a) the on-disk `.bt2` index
+diagnostic lever (on WebAssembly, see `CLAUDE.md`, "WebAssembly" under
+"Build"). Two implications for miint: (a) the on-disk `.bt2` index
 files must stay present and unmodified for the lifetime of a worker (already
 true — miint owns them and builds them once); (b) per-worker RSS shifts toward
 shared page-cache pages rather than private anonymous memory, so resident-set

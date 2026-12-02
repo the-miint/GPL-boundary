@@ -200,7 +200,7 @@ cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
 make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
 make check-wasm      # each family's unit tests for wasm32-unknown-emscripten, run under node
-make test-scripts    # shell tests for the review tooling and the wasm lane (no Rust toolchain needed)
+make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
 
 The `build.rs` compiles C/C++ sources from submodules using the `cc` crate;
@@ -280,7 +280,7 @@ tests/
   streaming.rs       # Integration tests: NDJSON streaming protocol
   subprocess.rs      # Integration tests: subprocess-worker dispatch (bowtie2-align)
   metrics.rs         # Integration tests: the opt-in metrics object
-  shell/             # Shell tests for the review tooling (make test-scripts)
+  shell/             # Shell tests for the review tooling and the build lanes (make test-scripts)
 scripts/             # Developer and CI scripts
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
@@ -775,8 +775,7 @@ instead of a whole-index read-copy. It defaults to on for that reason;
 turning it off is a diagnostic lever (contrast the page-fault/RSS profile, e.g.
 alongside the opt-in `metrics` object below). Requires the `.bt2` files to stay
 on disk unmodified for the worker's lifetime (caller-owned, already true).
-In a WebAssembly build the knob defaults to false and `true` is refused (see
-"WebAssembly" under "Build").
+On WebAssembly, see "WebAssembly" under "Build".
 
 Commit `d35e377` (bt2 C API v0.4) also added four seeding knobs, now exposed
 as config params (`describe_version=4`, later bumped to 5 — see below):
