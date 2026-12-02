@@ -24,21 +24,38 @@ fn is_emscripten() -> bool {
     env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() == "emscripten"
 }
 
+/// Whether the target has WebAssembly threads (the `atomics` target
+/// feature, with which Rust's standard library is then built).
+fn has_atomics() -> bool {
+    (env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default())
+        .split(',')
+        .any(|f| f == "atomics")
+}
+
 /// Flags every C and C++ object needs on emscripten: WebAssembly exception
 /// handling, which Rust's standard library for this target is built with,
-/// so no object falls back to emscripten's JavaScript exceptions.
+/// so no object falls back to emscripten's JavaScript exceptions; and, in a
+/// build with threads, `-pthread`. Without it the objects still link, but
+/// are compiled for a single thread: bowtie2 then refuses `nthreads` above 1.
 fn emscripten_flags(build: &mut cc::Build) {
     if is_emscripten() {
         build.flag("-fwasm-exceptions");
+        if has_atomics() {
+            build.flag("-pthread");
+        }
     }
 }
 
 /// Link flags every emscripten link of this crate needs: an 8 MB stack
 /// (emscripten's default of 64 KB is too small for these libraries; Prodigal's
-/// training.c has a 558 KB frame) and a heap that grows on demand.
+/// training.c has a 558 KB frame), a heap that grows on demand and, in a
+/// build with threads, `-pthread`.
 fn link_emscripten() {
     println!("cargo:rustc-link-arg=-sSTACK_SIZE=8MB");
     println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
+    if has_atomics() {
+        println!("cargo:rustc-link-arg=-pthread");
+    }
 }
 
 /// Whether the cargo feature `name` (upper case, as cargo exports it) is on.

@@ -3277,20 +3277,21 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         assert_eq!(output.result["n_aligned"], 1);
     }
 
-    /// The simulated reads (`simulated_reads`) against the index of the
-    /// simulated reference, at the defaults (one thread), give the rows of
-    /// `testdata/bowtie2-align-simulated.tsv` (single-end, then paired),
-    /// which are native Linux's, on every target. A mismatch writes the rows
-    /// it got to `target/test-scratch/bowtie2-align-simulated.tsv`.
-    #[test]
-    fn test_simulated_reads_align_as_natively() {
-        const EXPECTED: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
+    /// The rows of `testdata/bowtie2-align-simulated.tsv`: native Linux's,
+    /// at one thread (`align_simulated_reads(1)`).
+    const SIMULATED_ROWS: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
+
+    /// The rows the simulated reads (`simulated_reads`) give against the
+    /// index of the simulated reference, at `nthreads` and otherwise the
+    /// defaults, through one context: the single-end batch, then the paired.
+    fn align_simulated_reads(nthreads: i64) -> String {
         let reference = simulated_reference();
         let dir = scratch_dir();
         let index = build_index(&reference, dir.path());
         let reads = simulated_reads(&reference);
+        let config = serde_json::json!({"index_path": index, "nthreads": nthreads});
         let mut ctx = Bowtie2AlignTool
-            .create_streaming_context(&serde_json::json!({"index_path": index}))
+            .create_streaming_context(&config)
             .expect("context creation failed")
             .expect("tool should support streaming");
 
@@ -3303,14 +3304,10 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         let (_, single) = alignments_of(ctx.run_batch(vec![single]).expect("single-end"));
 
         let ids: Vec<&str> = reads.paired.iter().map(|(id, _, _)| id.as_str()).collect();
-        let seqs1: Vec<&str> = reads
-            .paired
-            .iter()
+        let seqs1: Vec<&str> = (reads.paired.iter())
             .map(|(_, r, _)| r.seq.as_str())
             .collect();
-        let seqs2: Vec<&str> = reads
-            .paired
-            .iter()
+        let seqs2: Vec<&str> = (reads.paired.iter())
             .map(|(_, _, r)| r.seq.as_str())
             .collect();
         let quals1: Vec<Option<&str>> = (reads.paired.iter())
@@ -3322,21 +3319,56 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         let paired = make_paired_end_input(&ids, &seqs1, &seqs2, &quals1, &quals2);
         let (_, paired) = alignments_of(ctx.run_batch(vec![paired]).expect("paired"));
 
-        let actual = rows_tsv(&[single, paired]);
-        if actual != EXPECTED {
-            let path = concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/target/test-scratch/bowtie2-align-simulated.tsv"
-            );
-            std::fs::write(path, &actual).unwrap();
-            let (line, (got, want)) = (actual.lines().zip(EXPECTED.lines()).enumerate())
-                .find(|(_, (got, want))| got != want)
-                .unwrap_or((0, ("(a line count differs)", "")));
-            panic!(
-                "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
-                line + 1
-            );
+        rows_tsv(&[single, paired])
+    }
+
+    /// Rows as `rows_tsv` writes them, the header first and the rows sorted.
+    fn sorted_rows(tsv: &str) -> String {
+        let mut lines = tsv.lines();
+        let header = lines.next().unwrap_or_default();
+        let mut rows: Vec<&str> = lines.collect();
+        rows.sort_unstable();
+        std::iter::once(header)
+            .chain(rows)
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    /// Panic at the first line where `actual` differs from `expected`,
+    /// after writing `actual` to `target/test-scratch/<name>`.
+    fn assert_rows(actual: &str, expected: &str, name: &str) {
+        if actual == expected {
+            return;
         }
+        let path = format!("{}/target/test-scratch/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::write(&path, actual).unwrap();
+        let (line, (got, want)) = (actual.lines().zip(expected.lines()).enumerate())
+            .find(|(_, (got, want))| got != want)
+            .unwrap_or((0, ("(a line count differs)", "")));
+        panic!(
+            "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
+            line + 1
+        );
+    }
+
+    /// The simulated reads at the defaults (one thread) give native Linux's
+    /// rows on every target.
+    #[test]
+    fn test_simulated_reads_align_as_natively() {
+        let rows = align_simulated_reads(1);
+        assert_rows(&rows, SIMULATED_ROWS, "bowtie2-align-simulated.tsv");
+    }
+
+    /// At two threads the simulated reads give the rows one thread gives,
+    /// in the order the threads finish them, on every target with threads.
+    #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
+    #[test]
+    fn test_simulated_reads_align_as_natively_on_two_threads() {
+        assert_rows(
+            &sorted_rows(&align_simulated_reads(2)),
+            &sorted_rows(SIMULATED_ROWS),
+            "bowtie2-align-simulated-2-threads.tsv",
+        );
     }
 
     /// A batch bowtie2 refuses (a quality string shorter than its read) is

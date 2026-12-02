@@ -4,6 +4,8 @@
 #
 # Usage: scripts/check-wasm.sh <variant>
 #   variant: prodigal | fasttree | bowtie2   (the cargo feature of that name)
+#            bowtie2-threads   (bowtie2 built with threads: the atomics and
+#                               bulk-memory target features)
 #
 # Needs on PATH: emcc from emsdk 6.0.9 (source <emsdk>/emsdk_env.sh first),
 # node 22.12 or later, and rustup with the 1.96.0 toolchain, its rust-src
@@ -13,7 +15,11 @@
 # The flags that every link of this crate for emscripten needs are in
 # build.rs. The ones here are for the test binaries only: NODERAWFS gives
 # them the host's file system, so they read fixtures from the checkout, and
-# EXIT_RUNTIME makes the test harness's exit status node's.
+# EXIT_RUNTIME makes the test harness's exit status node's. The threads
+# variant's test binaries each run under `timeout`, so a hang fails the run.
+# They have no thread pool: under node emscripten starts a worker for each
+# new thread and ignores the pool settings (PTHREAD_POOL_SIZE_STRICT), so a
+# pool's limits are not testable here.
 set -euo pipefail
 
 EMSDK_VERSION=6.0.9
@@ -21,7 +27,8 @@ RUST_TOOLCHAIN=1.96.0
 NODE_MIN_MAJOR=22
 NODE_MIN_MINOR=12
 TARGET=wasm32-unknown-emscripten
-VARIANTS="prodigal fasttree bowtie2"
+VARIANTS="prodigal fasttree bowtie2 bowtie2-threads"
+TIMEOUT_SECONDS=600
 
 die() {
     echo "check-wasm: $*" >&2
@@ -34,6 +41,13 @@ case " $VARIANTS " in
     *) die "usage: $0 <$(echo "$VARIANTS" | tr ' ' '|')>" ;;
 esac
 features=$variant
+target_dir=target/wasm
+threads=
+if [ "$variant" = bowtie2-threads ]; then
+    features=bowtie2
+    target_dir=target/wasm-threads
+    threads=yes
+fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 
@@ -67,6 +81,11 @@ export RUSTC_BOOTSTRAP=1
 export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node
 rustflags="-Zemscripten-wasm-eh -Dwarnings"
 rustflags="$rustflags -Clink-arg=-sNODERAWFS=1 -Clink-arg=-sEXIT_RUNTIME=1"
+if [ -n "$threads" ]; then
+    command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
+    export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER="timeout $TIMEOUT_SECONDS node"
+    rustflags="$rustflags -Ctarget-feature=+atomics,+bulk-memory"
+fi
 export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="$rustflags"
 
 cd "$root"
@@ -83,5 +102,5 @@ if [ "$variant" = fasttree ]; then
 fi
 
 exec cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
-    --target "$TARGET" --target-dir target/wasm \
+    --target "$TARGET" --target-dir "$target_dir" \
     --bin gpl-boundary --no-default-features --features "$features"
