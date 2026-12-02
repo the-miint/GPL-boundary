@@ -17,13 +17,21 @@ use std::os::raw::{c_char, c_int};
 /// submodule is upgraded.
 ///
 /// This is deliberately NOT the C **API** version (`BT2_API_VERSION_*` in
-/// `bt2_api.h`, currently 0.3.0) nor a per-tool `schema_version`. `version()`
+/// `bt2_api.h`) nor a per-tool `schema_version`. `version()`
 /// reports the upstream tool version, matching `FASTTREE_VERSION`. The bowtie2
 /// C API exposes no runtime version accessor (unlike prodigal's
 /// `prodigal_version_string()`), so this is a
 /// manual constant; if the submodule ever adds a `bt2_version()` symbol,
 /// prefer querying it at runtime.
 pub const BOWTIE2_VERSION: &str = "2.5.5";
+
+/// Whether this build of bowtie2 has threads: not a WebAssembly build without
+/// the `atomics` target feature (`build.rs` adds `-pthread` with it). Both
+/// tools refuse `nthreads` above 1 without them.
+pub const HAS_THREADS: bool = !cfg!(all(
+    target_os = "emscripten",
+    not(target_feature = "atomics")
+));
 
 /// Success return code shared by every bt2_*_run function.
 pub const BT2_OK: c_int = 0;

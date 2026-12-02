@@ -7,10 +7,11 @@
 #            bowtie2-threads   (bowtie2 built with threads: the atomics and
 #                               bulk-memory target features)
 #
-# Needs on PATH: emcc from emsdk 6.0.9 (source <emsdk>/emsdk_env.sh first),
-# node 22.12 or later, and rustup with the 1.96.0 toolchain, its rust-src
-# component and the wasm32-unknown-emscripten target. These are the pins of
-# miint's own WebAssembly build; when miint moves one, it moves here.
+# Needs on PATH, at the versions pinned below: emcc from emsdk (source
+# <emsdk>/emsdk_env.sh first), node, and rustup with the Rust toolchain, its
+# rust-src component and the wasm32-unknown-emscripten target. These are the
+# pins of miint's own WebAssembly build; when miint moves one, it moves here
+# (and in CI's wasm job: tests/shell/check_build_lanes.sh).
 #
 # The flags that every link of this crate for emscripten needs are in
 # build.rs. The ones here are for the test binaries only: NODERAWFS gives
@@ -61,9 +62,13 @@ esac
 command -v rustup >/dev/null || die "rustup not on PATH"
 rustup run "$RUST_TOOLCHAIN" rustc --version >/dev/null 2>&1 ||
     die "Rust $RUST_TOOLCHAIN not installed: rustup toolchain install $RUST_TOOLCHAIN"
-rustup +"$RUST_TOOLCHAIN" component list --installed | grep -qx 'rust-src' ||
+# Captured first: `grep -q` stops reading at its match, and rustup writing on
+# into the closed pipe would then fail the pipeline (pipefail).
+components=$(rustup +"$RUST_TOOLCHAIN" component list --installed)
+printf '%s\n' "$components" | grep -qx 'rust-src' ||
     die "rust-src missing: rustup +$RUST_TOOLCHAIN component add rust-src"
-rustup +"$RUST_TOOLCHAIN" target list --installed | grep -qx "$TARGET" ||
+targets=$(rustup +"$RUST_TOOLCHAIN" target list --installed)
+printf '%s\n' "$targets" | grep -qx "$TARGET" ||
     die "$TARGET missing: rustup +$RUST_TOOLCHAIN target add $TARGET"
 command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
 node_version=$(node -p 'process.versions.node')

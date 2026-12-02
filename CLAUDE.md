@@ -21,8 +21,8 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   macOS (not `/dev/shm` file paths, which are Linux-only)
 - **WebAssembly**: the tools build for `wasm32-unknown-emscripten`, without
   the daemon (it needs POSIX shared memory and worker processes), and their
-  unit tests run under node (see "WebAssembly" under "Build"). No module a
-  WebAssembly host loads is built yet.
+  unit tests run under node (see "WebAssembly" under "Build"). The binary
+  there is a stub; this repository builds no module for a WebAssembly host.
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -217,14 +217,14 @@ in `default`): a build with one compiles and registers only that family.
 
 `scripts/check-wasm.sh <variant>` builds a family's unit tests for
 `wasm32-unknown-emscripten` and runs them under node; `make check-wasm` runs
-every variant, and CI's `wasm` job runs each. The variants are `prodigal`,
-`fasttree`, `bowtie2` and `bowtie2-threads` (bowtie2 with WebAssembly
-threads: the `atomics` and `bulk-memory` target features). The toolchain is
-miint's, and the script checks it: emsdk 6.0.9 (`source
-<emsdk>/emsdk_env.sh` first), Rust 1.96.0 with `rust-src` and the
-`wasm32-unknown-emscripten` target (std is rebuilt with `-Zbuild-std`, under
-`RUSTC_BOOTSTRAP=1`, with WebAssembly exceptions), node 22.12 or later.
-`tests/shell/check_wasm_lane.sh` holds CI's matrix and pins to the script's.
+every variant, and CI's `wasm` job runs each. There is a variant per tool
+family, and `bowtie2-threads` (bowtie2 with WebAssembly threads: the
+`atomics` and `bulk-memory` target features). The toolchain is miint's: the
+script pins emsdk (`source <emsdk>/emsdk_env.sh` first), Rust (with
+`rust-src` and the target; std is rebuilt with `-Zbuild-std` under
+`RUSTC_BOOTSTRAP=1`, with WebAssembly exceptions) and node, and checks each.
+`tests/shell/check_build_lanes.sh` holds `make check-features`, `make
+check-wasm` and CI's matrix and pins to the families and the script.
 
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
@@ -775,10 +775,8 @@ instead of a whole-index read-copy. It defaults to on for that reason;
 turning it off is a diagnostic lever (contrast the page-fault/RSS profile, e.g.
 alongside the opt-in `metrics` object below). Requires the `.bt2` files to stay
 on disk unmodified for the worker's lifetime (caller-owned, already true).
-A WebAssembly build of bowtie2 has no memory mapping (`BOWTIE_MM` is not
-defined there): `memory_mapped` defaults to false, `--describe` says so, and
-`true` is refused. Both bowtie2 tools refuse `nthreads` above 1 in a
-WebAssembly build without threads.
+In a WebAssembly build the knob defaults to false and `true` is refused (see
+"WebAssembly" under "Build").
 
 Commit `d35e377` (bt2 C API v0.4) also added four seeding knobs, now exposed
 as config params (`describe_version=4`, later bumped to 5 — see below):

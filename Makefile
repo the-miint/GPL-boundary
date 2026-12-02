@@ -13,7 +13,7 @@ check: fmt clippy test test-scripts
 test-scripts:
 	bash tests/shell/check_review_loop.sh
 	bash tests/shell/check_reviewer_files.sh
-	bash tests/shell/check_wasm_lane.sh
+	bash tests/shell/check_build_lanes.sh
 
 fmt:
 	cargo fmt -- --check

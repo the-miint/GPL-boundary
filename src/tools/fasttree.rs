@@ -2,8 +2,8 @@
 //! and returns the SOA tree as a record batch.
 
 use crate::tools::{
-    c_strings, checked_cint, non_null, utf8_column, ConfigParam, FieldDescription, GplTool,
-    OutputDescription, ToolDescription, ToolOutput,
+    c_strings, checked_cint, non_null, thread_count, utf8_column, ConfigParam, FieldDescription,
+    GplTool, OutputDescription, ToolDescription, ToolOutput,
 };
 use arrow::array::{
     BooleanArray, Float64Builder, Int32Array, Int64Array, Int64Builder, StringArray,
@@ -389,20 +389,10 @@ fn apply_json_to_config(
     // which would make adapter behavior depend on the daemon's
     // environment. We override to 1 unless the caller explicitly opts
     // in — single-thread is deterministic, multi-thread is not.
+    // A WebAssembly build has no OpenMP (build.rs), so it has one thread.
     let threads = config.get("threads").and_then(|v| v.as_i64()).unwrap_or(1);
-    if threads < 1 {
-        return Err(format!(
-            "threads must be >= 1 (got {threads}); set explicitly or omit for default 1"
-        ));
-    }
-    // A WebAssembly build has no OpenMP (build.rs), so it would run on one
-    // thread whatever was asked.
-    if cfg!(target_os = "emscripten") && threads > 1 {
-        return Err(format!(
-            "threads must be 1 in a WebAssembly build, which has no threads (got {threads})"
-        ));
-    }
-    ft_config.n_threads = checked_cint("threads", threads)?;
+    let has_threads = !cfg!(target_os = "emscripten");
+    ft_config.n_threads = thread_count("threads", checked_cint("threads", threads)?, has_threads)?;
 
     // model + gtrrates + gtrfreq.
     // Resolve the model string before consulting GTR arrays so a single

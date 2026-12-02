@@ -18,15 +18,14 @@ The reference integration is FastTree (`ext/fasttree/`, `build.rs`,
 | `build.rs` | Add `build_<tool>()` function, call it from `main()` when the feature is on (`feature_enabled`); call `emscripten_flags` on its `cc::Build`, and branch for emscripten where the library needs it |
 | `src/tools/<tool>.rs` | **New file**: FFI bindings, Arrow schemas, `GplTool` impl, tests |
 | `src/tools/mod.rs` | Add `#[cfg(feature = "<family>")] pub mod <tool>;` and the tool's `describe_version` landmark |
-| `scripts/check-wasm.sh`, `Makefile`, `.github/workflows/ci.yml` | Add the family to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix; `tests/shell/check_wasm_lane.sh` checks they agree) |
+| `Makefile`, `scripts/check-wasm.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
 
 You do **not** need to modify `main.rs`, `daemon.rs`, `protocol.rs`, `frontend.rs`,
 `arrow_ipc.rs` or `shm.rs`, nor `Cargo.toml`'s dependencies unless the tool
 requires new Rust ones. The `inventory` crate handles dispatch, introspection,
 and registry automatically. `make check-features` builds and tests each family
-alone, and `make check-wasm` its tests for WebAssembly under node: a knob the
-WebAssembly build cannot honour (threads, memory mapping) is refused there,
-naming it, and a test that cannot run there is gated with its reason.
+alone, and `make check-wasm` its tests for WebAssembly under node (what the
+WebAssembly build refuses and gates: `CLAUDE.md`, "WebAssembly").
 
 A tool never touches shared memory. It takes its input as Arrow record
 batches and returns its outputs as record batches; the native front end

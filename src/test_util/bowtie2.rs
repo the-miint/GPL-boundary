@@ -10,10 +10,8 @@ use arrow::record_batch::RecordBatch;
 use std::path::Path;
 use std::sync::Arc;
 
-const BASES: &[u8; 4] = b"ACGT";
-
 fn random_bases(rng: &mut XorShift64, n: usize) -> Vec<u8> {
-    (0..n).map(|_| BASES[(rng.next() & 3) as usize]).collect()
+    (0..n).map(|_| rng.base()).collect()
 }
 
 fn reverse_complement(seq: &[u8]) -> Vec<u8> {
@@ -87,7 +85,7 @@ fn sequenced(rng: &mut XorShift64, bases: &[u8]) -> Read {
         .iter()
         .map(|&b| {
             if rng.next().is_multiple_of(50) {
-                BASES[(rng.next() & 3) as usize]
+                rng.base()
             } else {
                 b
             }
@@ -98,7 +96,7 @@ fn sequenced(rng: &mut XorShift64, bases: &[u8]) -> Read {
         0 => {
             seq.remove(at);
         }
-        1 => seq.insert(at, BASES[(rng.next() & 3) as usize]),
+        1 => seq.insert(at, rng.base()),
         _ => {}
     }
     let qual: Vec<u8> = (0..seq.len())

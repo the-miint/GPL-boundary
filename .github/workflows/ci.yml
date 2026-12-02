@@ -74,7 +74,7 @@ jobs:
 
   # Each tool family's unit tests built for wasm32-unknown-emscripten and run
   # under node, with the toolchain scripts/check-wasm.sh pins (miint's);
-  # tests/shell/check_wasm_lane.sh holds the matrix and the pins to it.
+  # tests/shell/check_build_lanes.sh holds the matrix and the pins to it.
   wasm:
     strategy:
       fail-fast: false

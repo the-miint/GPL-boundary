@@ -5,8 +5,8 @@ use std::os::raw::{c_char, c_int, c_void};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    config_cint, config_i64, holds_nul, non_null, utf8_column, ConfigParam, FieldDescription,
-    GplTool, ToolDescription, ToolOutput, ToolRegistration,
+    config_cint, config_i64, holds_nul, non_null, thread_count, utf8_column, ConfigParam,
+    FieldDescription, GplTool, ToolDescription, ToolOutput, ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ extern "C" {
     pub fn bt2_build_last_error(ctx: *const bt2_build_ctx_t) -> *const c_char;
 }
 
-use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK};
+use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK, HAS_THREADS};
 
 const INDEX_SUFFIXES_SMALL: &[&str] = &[
     ".1.bt2",
@@ -228,7 +228,8 @@ impl GplTool for Bowtie2BuildTool {
                     name: "nthreads",
                     param_type: "integer",
                     default: serde_json::json!(1),
-                    description: "Number of build threads",
+                    description:
+                        "Number of build threads (>= 1; above 1 needs a build with threads)",
                     allowed_values: vec![],
                 },
                 ConfigParam {
@@ -318,21 +319,9 @@ impl GplTool for Bowtie2BuildTool {
             .get("verbose")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let nthreads = config_cint(config, "nthreads")?;
-        if let Some(n) = nthreads.filter(|&n| n < 1) {
-            return Err(format!("nthreads must be >= 1 (got {n})"));
-        }
-        // A WebAssembly build without threads (no `atomics` target feature)
-        // has one thread for bowtie2.
-        let no_threads = cfg!(all(
-            target_os = "emscripten",
-            not(target_feature = "atomics")
-        ));
-        if let Some(n) = nthreads.filter(|&n| no_threads && n > 1) {
-            return Err(format!(
-                "nthreads must be 1 in a WebAssembly build, which has no threads (got {n})"
-            ));
-        }
+        let nthreads = (config_cint(config, "nthreads")?)
+            .map(|n| thread_count("nthreads", n, HAS_THREADS))
+            .transpose()?;
         let seed = config_i64(config, "seed")?;
         let offrate = config_cint(config, "offrate")?;
 
@@ -536,6 +525,9 @@ mod tests {
 
     /// The index of the simulated reference (`simulated_reference`) at the
     /// defaults: each file's SHA-256 is native Linux's, on every target.
+    /// After a bowtie2 bump that changes them, the failure prints the
+    /// hashes x86-64 Linux gives (`left`); an index holds no floating point,
+    /// so a difference between targets is a bug, not a tolerance.
     #[test]
     fn test_simulated_reference_index_as_natively() {
         const EXPECTED: [(&str, &str); 6] = [

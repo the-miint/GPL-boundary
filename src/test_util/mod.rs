@@ -110,4 +110,9 @@ impl XorShift64 {
         self.0 ^= self.0 << 17;
         self.0
     }
+
+    /// A base drawn from ACGT.
+    pub fn base(&mut self) -> u8 {
+        b"ACGT"[(self.next() & 3) as usize]
+    }
 }

@@ -221,7 +221,31 @@ pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Optio
 
 /// An integer knob (64-bit).
 pub(crate) fn config_i64(config: &serde_json::Value, name: &str) -> Result<Option<i64>, String> {
-    config_knob(config, name, "an integer", serde_json::Value::as_i64)
+    let integer = |v: &serde_json::Value| {
+        let signed = v.as_i64().map(i128::from);
+        signed.or_else(|| v.as_u64().map(i128::from))
+    };
+    config_knob(config, name, "an integer", integer)?
+        .map(|v| {
+            i64::try_from(v)
+                .map_err(|_| format!("{name}={v} exceeds 64-bit integer range (max {})", i64::MAX))
+        })
+        .transpose()
+}
+
+/// A thread-count knob's value, checked: below 1 is refused, and so is
+/// above 1 in a build without threads (`has_threads` false: a WebAssembly
+/// build without them), each naming the knob.
+pub(crate) fn thread_count(name: &str, n: c_int, has_threads: bool) -> Result<c_int, String> {
+    if n < 1 {
+        return Err(format!("{name} must be >= 1 (got {n})"));
+    }
+    if n > 1 && !has_threads {
+        return Err(format!(
+            "{name} must be 1 in a WebAssembly build, which has no threads (got {n})"
+        ));
+    }
+    Ok(n)
 }
 
 /// An integer knob, which must also fit a C int.
@@ -550,6 +574,30 @@ mod tests {
         let ok = c_optional_strings(&optional[..2], "qual1").unwrap();
         assert!(ok[0].is_none());
         assert_eq!(ok[1].as_deref(), Some(c"q"));
+    }
+
+    /// The integer knob readers name the knob and the range a value is
+    /// past, and `thread_count` refuses below 1.
+    #[test]
+    fn test_integer_knobs_name_the_range() {
+        let past_i64 = serde_json::json!({"seed": u64::MAX});
+        let err = config_i64(&past_i64, "seed").unwrap_err();
+        assert!(err.contains("seed") && err.contains("64-bit"), "{err}");
+        let max = serde_json::json!({"seed": i64::MAX});
+        assert_eq!(config_i64(&max, "seed"), Ok(Some(i64::MAX)));
+        let past_cint = serde_json::json!({"k": 1_i64 << 31});
+        let err = config_cint(&past_cint, "k").unwrap_err();
+        assert!(err.contains("k=") && err.contains("C int"), "{err}");
+
+        assert_eq!(thread_count("nthreads", 1, false), Ok(1));
+        assert_eq!(thread_count("nthreads", 4, true), Ok(4));
+        let err = thread_count("nthreads", 0, true).unwrap_err();
+        assert!(err.contains("nthreads") && err.contains(">= 1"), "{err}");
+        let err = thread_count("threads", 2, false).unwrap_err();
+        assert!(
+            err.contains("threads") && err.contains("WebAssembly"),
+            "{err}"
+        );
     }
 
     #[test]

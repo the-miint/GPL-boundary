@@ -12,8 +12,8 @@ use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
     c_optional_strings, c_strings, config_cint, config_i64, non_null, optional_utf8_column,
-    utf8_column, ConfigParam, FieldDescription, GplTool, OutputDescription, StreamingContext,
-    ToolDescription, ToolOutput, ToolRegistration,
+    thread_count, utf8_column, ConfigParam, FieldDescription, GplTool, OutputDescription,
+    StreamingContext, ToolDescription, ToolOutput, ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -154,7 +154,7 @@ extern "C" {
     fn bt2_align_last_error(ctx: *const bt2_align_ctx_t) -> *const c_char;
 }
 
-use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK};
+use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK, HAS_THREADS};
 
 // Preset constants
 const BT2_PRESET_VERY_FAST: c_int = 0;
@@ -190,13 +190,6 @@ const MEMORY_MAPPED_DESCRIPTION: &str = if cfg!(target_os = "emscripten") {
      a whole-index read-copy. Set false to contrast the fault/RSS \
      profile for diagnostics"
 };
-
-// A WebAssembly build without threads (no `atomics` target feature) has
-// one thread for bowtie2.
-const NO_THREADS: bool = cfg!(all(
-    target_os = "emscripten",
-    not(target_feature = "atomics")
-));
 
 // ---------------------------------------------------------------------------
 // Log callback
@@ -636,15 +629,7 @@ fn build_config(
         bt2.seed = v;
     }
     if let Some(v) = config_cint(config, "nthreads")? {
-        if v < 1 {
-            return Err(format!("nthreads must be >= 1 (got {v})"));
-        }
-        if NO_THREADS && v > 1 {
-            return Err(format!(
-                "nthreads must be 1 in a WebAssembly build, which has no threads (got {v})"
-            ));
-        }
-        bt2.nthreads = v;
+        bt2.nthreads = thread_count("nthreads", v, HAS_THREADS)?;
     }
     if let Some(s) = config.get("preset").and_then(|v| v.as_str()) {
         let (preset, local) = parse_preset(s)?;
@@ -1393,7 +1378,7 @@ impl GplTool for Bowtie2AlignTool {
                     name: "nthreads",
                     param_type: "integer",
                     default: serde_json::json!(1),
-                    description: "Number of alignment threads",
+                    description: "Number of alignment threads (>= 1; above 1 needs a build with threads)",
                     allowed_values: vec![],
                 },
                 ConfigParam {
@@ -3278,7 +3263,9 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
     }
 
     /// The rows of `testdata/bowtie2-align-simulated.tsv`: native Linux's,
-    /// at one thread (`align_simulated_reads(1)`).
+    /// at one thread (`align_simulated_reads(1)`). After a bowtie2 bump that
+    /// changes them, run the test on x86-64 Linux and take the file it
+    /// writes (`assert_rows`) once the differences are understood.
     const SIMULATED_ROWS: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
 
     /// The rows the simulated reads (`simulated_reads`) give against the
@@ -3371,8 +3358,9 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         );
     }
 
-    /// A batch bowtie2 refuses (a quality string shorter than its read) is
-    /// answered with an error, and the context aligns the next batch.
+    /// A batch bowtie2 refuses (a quality string shorter or longer than its
+    /// read) is answered with an error, and the context aligns the next
+    /// batch.
     #[test]
     fn test_bowtie2_refused_batch_leaves_the_context_usable() {
         let (_dir, prefix) = build_test_index();
@@ -3383,11 +3371,18 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
             .expect("tool should support streaming");
 
         let read = &TEST_REF[10..37];
-        let short_qual = make_single_end_input(&["short"], &[read], &[Some("IIII")]);
-        let Err(err) = ctx.run_batch(vec![short_qual]) else {
-            panic!("short quality accepted");
-        };
-        assert!(!err.is_empty());
+        let long_qual = "I".repeat(read.len() + 5);
+        for qual in ["IIII", long_qual.as_str()] {
+            let refused = make_single_end_input(&["refused"], &[read], &[Some(qual)]);
+            let Err(err) = ctx.run_batch(vec![refused]) else {
+                panic!(
+                    "quality of {} accepted for a read of {}",
+                    qual.len(),
+                    read.len()
+                );
+            };
+            assert!(!err.is_empty());
+        }
 
         let batch = make_single_end_input(&["read"], &[read], &[Some(&"I".repeat(read.len()))]);
         let output = ctx

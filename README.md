@@ -92,9 +92,9 @@ make check-wasm      # the tools' unit tests built for WebAssembly, run under no
 ```
 
 The tools also build for WebAssembly (`wasm32-unknown-emscripten`), without
-the daemon, which needs POSIX shared memory. `make check-wasm` needs emsdk
-6.0.9's `emcc` on PATH, Rust 1.96.0 with `rust-src` and the target, and
-node 22.12 or later; `scripts/check-wasm.sh` checks each.
+the daemon, which needs POSIX shared memory. `make check-wasm` needs emsdk's
+`emcc` on PATH, rustup and node, at the versions `scripts/check-wasm.sh`
+pins; the script checks each.
 
 ## Introspection
 

@@ -136,21 +136,17 @@ pub fn subset_alignment(alignment: &[(String, String)], n: usize) -> Vec<(String
 /// redraws each site from ACGT with probability 1/20. Deterministic
 /// (`XorShift64`).
 pub fn simulated_alignment(n_seqs: usize, n_sites: usize) -> Vec<(String, String)> {
-    const ALPHABET: &[u8; 4] = b"ACGT";
     let mut rng = XorShift64(0x243F_6A88_85A3_08D3);
-    let mut next = || rng.next();
     let mut seqs: Vec<Vec<u8>> = Vec::with_capacity(n_seqs);
     for i in 0..n_seqs {
         let mut seq: Vec<u8> = if i == 0 {
-            (0..n_sites)
-                .map(|_| ALPHABET[(next() & 3) as usize])
-                .collect()
+            (0..n_sites).map(|_| rng.base()).collect()
         } else {
-            seqs[(next() % i as u64) as usize].clone()
+            seqs[(rng.next() % i as u64) as usize].clone()
         };
         for site in seq.iter_mut() {
-            if next() % 100 < 5 {
-                *site = ALPHABET[(next() & 3) as usize];
+            if rng.next() % 100 < 5 {
+                *site = rng.base();
             }
         }
         seqs.push(seq);
