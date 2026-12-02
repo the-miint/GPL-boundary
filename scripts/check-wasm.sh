@@ -101,6 +101,9 @@ if [ "$variant" = fasttree ]; then
     fi
 fi
 
-exec cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
-    --target "$TARGET" --target-dir "$target_dir" \
-    --bin gpl-boundary --no-default-features --features "$features"
+# The binary itself (a stub there) builds without warnings, then the tests run.
+for command in build test; do
+    cargo +"$RUST_TOOLCHAIN" "$command" -Zbuild-std=std,panic_unwind \
+        --target "$TARGET" --target-dir "$target_dir" \
+        --bin gpl-boundary --no-default-features --features "$features"
+done

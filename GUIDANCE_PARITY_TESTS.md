@@ -134,9 +134,10 @@ Newick strings match there exactly. One more test,
 `test_simulated_alignment_matches_native`, builds a tree from a simulated
 alignment (`test_util::simulated_alignment(60, 600)`) and compares it with
 the adapter's own output on x86-64 Linux, not with the CLI: names,
-structure, branch lengths and log-likelihood must be equal, and support
-values may differ by one of the 1000 SH-like resamples (under node one
-value does: 0.791 natively, 0.792 there). To regenerate it, run the test on
+structure and branch lengths (as printed) must be equal, the log-likelihood
+within 1e-6 (another libm or fused multiply-adds may move its last bits),
+and support values may differ by one of the 1000 SH-like resamples (under
+node one value does: 0.791 natively, 0.792 there). To regenerate it, run the test on
 x86-64 Linux; a failure prints the tree it got.
 
 ## When to regenerate

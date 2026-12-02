@@ -395,6 +395,8 @@ pub fn map_shm(shm_name: &str, size: usize) -> Result<Buffer, String> {
 /// doesn't meet the type's natural alignment. Forcing strict alignment
 /// turns any misalignment into a decode error so a regression to the slow
 /// path is loud, not silent.
+// In a WebAssembly build only the tests call it so far.
+#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 pub fn decode_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>, String> {
     if stream.is_empty() {
         return Ok(Vec::new());

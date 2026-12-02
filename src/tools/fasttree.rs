@@ -2368,11 +2368,14 @@ mod tests {
 
     /// A simulated alignment (`simulated_alignment(60, 600)`, the
     /// adapter's defaults) gives native Linux's tree on every target: the
-    /// same names, structure, branch lengths and log-likelihood, and
-    /// support values that differ by at most one of the 1000 SH-like
-    /// resamples. Under node one support value differs by one resample
-    /// (0.791 natively, 0.792); the 16S parity tests above are exact
-    /// there.
+    /// same names, structure and branch lengths (as the Newick prints
+    /// them), a log-likelihood within `LOG_LK_BOUND`, and support values
+    /// that differ by at most one of the 1000 SH-like resamples. Under node
+    /// the log-likelihood is bit-equal and one support value differs by
+    /// one resample (0.791 natively, 0.792); the 16S parity tests above
+    /// are exact there. Another libm, or fused multiply-adds (macOS
+    /// arm64), may move the log-likelihood's last bits: the bound allows
+    /// that and nothing a change to the tree would do.
     ///
     /// `EXPECTED` and `EXPECTED_LOG_LK` are the output of this test on
     /// x86-64 Linux (gcc); a failure prints the tree it got.
@@ -2380,6 +2383,7 @@ mod tests {
     fn test_simulated_alignment_matches_native() {
         const EXPECTED: &str = "(((s17:0.000000005,s31:0.044300198)1.000:0.044275331,s19:0.039035554)0.879:0.000000005,((s11:0.000000005,((s12:0.000000005,(s45:0.048525743,s18:0.036610236)0.726:0.000000005)1.000:0.035491869,(s14:0.000000005,((s25:0.000556649,s50:0.029989752)1.000:0.042654882,(s21:0.000000005,(s36:0.000000005,(s47:0.044132968,(s53:0.000000005,(s56:0.002086604,s58:0.058592459)1.000:0.047538871)1.000:0.040010687)0.000:0.000000005)1.000:0.024690005)0.412:0.002397569)1.000:0.038351156)1.000:0.051769704)0.744:0.001505468)1.000:0.030700138,((s7:0.000000005,(s20:0.037879375,s29:0.049082712)0.913:0.000000005)0.989:0.000000005,s10:0.040031480)1.000:0.036320946)0.736:0.001850489,(((s6:0.030308218,(s27:0.000000005,(s42:0.000000005,s44:0.038241541)1.000:0.024606069)1.000:0.034452528)0.754:0.001837142,((s9:0.000000005,((s16:0.000000005,s57:0.044250065)0.999:0.037388407,(s40:0.034760007,((s24:0.000000005,s51:0.037405691)1.000:0.028940763,s22:0.000000005)0.000:0.000000005)0.999:0.030877127)0.743:0.001593312)1.000:0.039575692,((s5:0.003464763,s13:0.032468247)1.000:0.036192241,(s0:0.000000006,(s1:0.044474961,((s2:0.000000005,(((s3:0.000000005,((s15:0.036971719,s37:0.059423187)0.904:0.000000005,((s30:0.000160134,s33:0.055209621)1.000:0.057308248,((s23:0.001827999,s28:0.035392969)1.000:0.050839074,(s8:0.000000005,(s26:0.000000005,((s32:0.001848947,s54:0.026542900)1.000:0.034743640,(s34:0.000000005,(s41:0.000000005,s48:0.045363995)1.000:0.044516715)1.000:0.046588726)0.761:0.000000005)1.000:0.026554847)1.000:0.045216670)0.379:0.004058363)0.908:0.000000005)0.000:0.000000005)0.883:0.000000005,(s39:0.055056656,((s49:0.000000005,s55:0.033492846)1.000:0.039502092,(s35:0.000000005,(s59:0.052327489,(s38:0.000000005,s43:0.042567547)0.763:0.002934489)1.000:0.032148201)0.721:0.000000005)1.000:0.047316539)0.427:0.002871090)1.000:0.051063189,s46:0.044065193)0.881:0.007494718)1.000:0.053904061,s52:0.056581929)0.742:0.001538959)0.209:0.000000005)0.756:0.002333702)1.000:0.040227992)0.926:0.000000006)0.791:0.000000005,s4:0.000000005)0.000:0.000000005);\n";
         const EXPECTED_LOG_LK: f64 = -10930.437394140266;
+        const LOG_LK_BOUND: f64 = 1e-6;
         const RESAMPLES: f64 = 1000.0;
 
         let alignment = simulated_alignment(60, 600);
@@ -2402,7 +2406,7 @@ mod tests {
             "a branch length differs by {length}; tree: {newick}"
         );
         assert!(
-            log_lk == EXPECTED_LOG_LK,
+            (log_lk - EXPECTED_LOG_LK).abs() <= LOG_LK_BOUND,
             "log-likelihood {log_lk:?}, expected {EXPECTED_LOG_LK:?}"
         );
     }
