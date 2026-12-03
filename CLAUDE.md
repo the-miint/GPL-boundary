@@ -70,9 +70,9 @@ child whose context does not open (a bad `index_path`) is not a crash:
 it answers every batch with the error, under that batch's `batch_id`;
 those answers do count as use, so a caller that keeps sending gets the
 same answer until it pauses past `worker_idle_ms` and the next batch's
-new child tries again. Nor is a batch bowtie2 refuses (a quality string
-longer or shorter than its read): the child answers it with an error and
-aligns the next batch. A child's response line the parent cannot parse
+new child tries again. Nor is a refused batch (a quality string longer or
+shorter than its read): the child answers it with an error and aligns the
+next batch. A child's response line the parent cannot parse
 is still answered under the in-flight batch's `batch_id`, and a batch
 still queued when a worker is closed is answered with an error.
 In an in-process worker, a batch whose handling panics (decode, tool call
@@ -730,6 +730,12 @@ to `prodigal`), `model` (as Prodigal's result), `closed_ends` and
 A null `read_id` or `sequence1`, or a NUL byte in any of the strings, is
 refused, naming the input row. A batch without `qual2` counts as null
 `qual2`; each quality column must be all null or all set across the input.
+A `.` in a sequence is read as `N`, as bowtie2's FASTA and FASTQ parsers
+read it. Refused, naming the input row, are the reads bowtie2's in-memory
+parser would shorten, skip or fail the batch on without a reason: an empty
+sequence, a sequence character other than a letter or `.`, a quality string
+whose length differs from its read's, a quality character outside Phred+33
+(`!` to DEL), and a tab in `read_id`.
 
 **Bowtie2-align output** (written by gpl-boundary to shm_outputs, label "alignments"; schema_version=2):
 - `read_id: Utf8` -- read name (QNAME)

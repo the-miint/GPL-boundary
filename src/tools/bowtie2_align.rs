@@ -12,7 +12,7 @@ use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
     c_optional_strings, c_strings, config_bool, config_cint, config_i64, config_knobs_known,
-    config_str, non_null, optional_utf8_column, thread_count, utf8_column, ConfigParam,
+    config_str, holds_nul, non_null, optional_utf8_column, thread_count, utf8_column, ConfigParam,
     FieldDescription, GplTool, OutputDescription, StreamingContext, ToolDescription, ToolOutput,
     ToolRegistration,
 };
@@ -479,6 +479,62 @@ fn validate_qual_uniformity(
     Ok(())
 }
 
+/// Check a read as bowtie2's in-memory parser would take it, reading a `.`
+/// in its sequence as `N`, as bowtie2's FASTA and FASTQ parsers do. That
+/// parser drops a sequence character that is not a letter, skips an empty
+/// read (no output row), and fails the batch, without a reason, on a quality
+/// outside Phred+33 or a quality count unlike the read's length; each is
+/// refused here instead, naming the input row and column.
+fn check_read(
+    row: usize,
+    seq_column: &str,
+    seq: &mut String,
+    qual_column: &str,
+    qual: Option<&str>,
+) -> Result<(), String> {
+    if seq.is_empty() {
+        return Err(format!(
+            "input row {row}: {seq_column} is empty (bowtie2 would skip the read, with no \
+             output row)"
+        ));
+    }
+    let not_a_base = |c: &char| !c.is_ascii_alphabetic() && *c != '.';
+    if let Some((i, c)) = seq.chars().enumerate().find(|(_, c)| not_a_base(c)) {
+        if c == '\0' {
+            return Err(holds_nul(row, seq_column));
+        }
+        return Err(format!(
+            "input row {row}: {seq_column} holds {c:?} at position {} (bowtie2 reads letters, \
+             and '.' as N, and would drop it)",
+            i + 1
+        ));
+    }
+    if seq.contains('.') {
+        *seq = seq.replace('.', "N");
+    }
+    if let Some(qual) = qual {
+        let phred33 = '!'..='\u{7f}';
+        if let Some((i, c)) = qual.chars().enumerate().find(|(_, c)| !phred33.contains(c)) {
+            if c == '\0' {
+                return Err(holds_nul(row, qual_column));
+            }
+            return Err(format!(
+                "input row {row}: {qual_column} holds {c:?} at position {}, outside Phred+33 \
+                 ('!' to DEL)",
+                i + 1
+            ));
+        }
+        if qual.len() != seq.len() {
+            return Err(format!(
+                "input row {row}: {qual_column} has {} qualities for a read of {} bases",
+                qual.len(),
+                seq.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Bowtie2AlignTool {
     /// The reads of the input batches, copied out; at least one.
     fn reads(batches: &[RecordBatch]) -> Result<Bt2InputData, String> {
@@ -565,6 +621,27 @@ impl Bowtie2AlignTool {
         // No qual2 column in any batch: no qual2 array at all
         let quals2 = any_qual2_column.then_some(paired_quals2);
         validate_qual_uniformity(&quals1, &seqs2, &quals2)?;
+
+        for (i, read_id) in read_ids.iter().enumerate() {
+            let row = i + 1;
+            if read_id.contains('\t') {
+                return Err(format!(
+                    "input row {row}: read_id holds a tab (bowtie2 would read it as a field \
+                     separator)"
+                ));
+            }
+            check_read(
+                row,
+                "sequence1",
+                &mut seqs1[i],
+                "qual1",
+                quals1[i].as_deref(),
+            )?;
+            if let Some(seqs2) = seqs2.as_mut() {
+                let qual2 = quals2.as_ref().and_then(|q| q[i].as_deref());
+                check_read(row, "sequence2", &mut seqs2[i], "qual2", qual2)?;
+            }
+        }
 
         Ok(Bt2InputData {
             read_ids,
@@ -3367,9 +3444,8 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         );
     }
 
-    /// A batch bowtie2 refuses (a quality string shorter or longer than its
-    /// read) is answered with an error, and the context aligns the next
-    /// batch.
+    /// A refused batch (a quality string shorter or longer than its read) is
+    /// answered with an error, and the context aligns the next batch.
     #[test]
     fn test_bowtie2_refused_batch_leaves_the_context_usable() {
         let (_dir, prefix) = build_test_index();
@@ -3390,7 +3466,12 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
                     read.len()
                 );
             };
-            assert!(err.contains("bowtie2 driver threw an exception"), "{err}");
+            let wanted = format!(
+                "input row 1: qual1 has {} qualities for a read of {} bases",
+                qual.len(),
+                read.len()
+            );
+            assert!(err.contains(&wanted), "{err}");
         }
 
         let batch = make_single_end_input(&["read"], &[read], &[Some(&"I".repeat(read.len()))]);
@@ -3398,5 +3479,161 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
             .run_batch(vec![batch])
             .expect("the batch after the refused one");
         assert_eq!(output.result["n_aligned"], 1);
+    }
+
+    /// A read bowtie2's in-memory parser would drop or refuse is refused
+    /// before bowtie2 sees it (and before the index is loaded), naming its
+    /// input row and column. A letter of any case and `.` pass.
+    #[test]
+    fn test_reads_bowtie2_would_drop_or_refuse_are_refused() {
+        let config = serde_json::json!({"index_path": "/nonexistent/index"});
+        let good = "ACGTACGTAC";
+        let good_qual = "IIIIIIIIII";
+        let run = |batch: RecordBatch| Bowtie2AlignTool.execute(&config, vec![batch]);
+        // Row 2 of a single-end input: its sequence, and its quality (row 1
+        // gets a good quality when row 2 has one)
+        let single = |seq: &str, qual: Option<&str>| {
+            make_single_end_input(
+                &["ok", "bad"],
+                &[good, seq],
+                &[qual.map(|_| good_qual), qual],
+            )
+        };
+        let cases = [
+            (
+                single("ACG-TACGTA", None),
+                "input row 2: sequence1 holds '-' at position 4",
+            ),
+            (
+                single("ACGT*CGTAC", None),
+                "input row 2: sequence1 holds '*' at position 5",
+            ),
+            (
+                single("ACGT1CGTAC", None),
+                "input row 2: sequence1 holds '1' at position 5",
+            ),
+            (
+                single("ACGT CGTAC", None),
+                "input row 2: sequence1 holds ' ' at position 5",
+            ),
+            (
+                single("ACGTéCGTA", None),
+                "input row 2: sequence1 holds 'é' at position 5",
+            ),
+            (single("", None), "input row 2: sequence1 is empty"),
+            (
+                single("ACGT\0CGTAC", None),
+                "input row 2: sequence1 holds a NUL byte",
+            ),
+            (
+                single(good, Some("IIII")),
+                "input row 2: qual1 has 4 qualities for a read of 10 bases",
+            ),
+            (
+                single(good, Some("IIIIIIIIIIII")),
+                "input row 2: qual1 has 12 qualities for a read of 10 bases",
+            ),
+            (
+                single(good, Some("IIII IIIII")),
+                "input row 2: qual1 holds ' ' at position 5",
+            ),
+            (
+                single(good, Some("IIII\u{1f}IIIII")),
+                "input row 2: qual1 holds '\\u{1f}' at position 5",
+            ),
+            (
+                single(good, Some("IIIIéIIII")),
+                "input row 2: qual1 holds 'é' at position 5",
+            ),
+            (
+                single(good, Some("IIII\0IIIII")),
+                "input row 2: qual1 holds a NUL byte",
+            ),
+            (
+                make_single_end_input(&["ok", "a\tb"], &[good, good], &[None, None]),
+                "input row 2: read_id holds a tab",
+            ),
+            (
+                make_paired_end_input(
+                    &["ok", "bad"],
+                    &[good, good],
+                    &[good, "ACG-TACGTA"],
+                    &[None, None],
+                    &[None, None],
+                ),
+                "input row 2: sequence2 holds '-' at position 4",
+            ),
+            (
+                make_paired_end_input(
+                    &["ok", "bad"],
+                    &[good, good],
+                    &[good, ""],
+                    &[None, None],
+                    &[None, None],
+                ),
+                "input row 2: sequence2 is empty",
+            ),
+            (
+                make_paired_end_input(
+                    &["ok", "bad"],
+                    &[good, good],
+                    &[good, good],
+                    &[Some(good_qual), Some(good_qual)],
+                    &[Some(good_qual), Some("III")],
+                ),
+                "input row 2: qual2 has 3 qualities for a read of 10 bases",
+            ),
+        ];
+        for (batch, wanted) in cases {
+            let Err(err) = run(batch) else {
+                panic!("accepted: {wanted}")
+            };
+            assert!(err.contains(wanted), "wanted {wanted:?}, got {err:?}");
+        }
+        // Letters of either case (bowtie2 reads a non-ACGT letter as N) and
+        // `.` reach the index, which does not exist here
+        for seq in ["acgtacgtac", "ACGTRYKMAC", "ACGT.CGTAC"] {
+            let Err(err) = run(single(seq, None)) else {
+                panic!("{seq}: aligned without an index")
+            };
+            assert!(!err.contains("input row"), "{seq}: {err}");
+        }
+    }
+
+    /// A `.` in a read is read as `N`, as bowtie2's FASTA and FASTQ parsers
+    /// read it: the read aligns as it would with `N` there.
+    #[test]
+    fn test_a_dot_in_a_read_aligns_as_n() {
+        let (_dir, prefix) = build_test_index();
+        let config = serde_json::json!({"index_path": prefix});
+        let with = |range: std::ops::Range<usize>, c: &str| {
+            let mut read = TEST_REF[range].to_string();
+            read.replace_range(20..21, c);
+            read
+        };
+        let rows = |batch: RecordBatch| {
+            let output = Bowtie2AlignTool.execute(&config, vec![batch]).unwrap();
+            let (_, alignments) = alignments_of(output);
+            rows_tsv(&[alignments])
+        };
+        let qual = "I".repeat(50);
+        for quals in [None, Some(qual.as_str())] {
+            let single = |c| {
+                let read = with(10..60, c);
+                rows(make_single_end_input(&["r"], &[&read], &[quals]))
+            };
+            assert_eq!(single("."), single("N"), "single-end, quality {quals:?}");
+            let paired = |c| {
+                let (mate1, mate2) = (with(0..50, c), with(120..170, c));
+                rows(make_paired_end_input(
+                    &["r"],
+                    &[&mate1],
+                    &[&mate2],
+                    &[quals],
+                    &[quals],
+                ))
+            };
+            assert_eq!(paired("."), paired("N"), "paired, quality {quals:?}");
+        }
     }
 }
