@@ -30,9 +30,11 @@ export const EXPORTS = [
   '_gb_reply_free',
 ];
 
-// A new instance of the module.
-export async function instantiate() {
+// A new instance of the module. `options` are the factory's (a test passes
+// `printErr`, which gets what the instance writes to stderr).
+export async function instantiate(options = {}) {
   const module = await createGplBoundary({
+    ...options,
     instantiateWasm(imports, receive) {
       WebAssembly.instantiate(compiled, imports).then((instance) => receive(instance, compiled));
       return {};
@@ -47,7 +49,8 @@ export class Instance {
   }
 
   // Module memory, viewed afresh: when memory grows its buffer is
-  // replaced, and a view of the old one is empty.
+  // replaced, and a view of the old one is empty (or, in the threads
+  // variant, ends where memory did).
   memory() {
     return new Uint8Array(this.module.wasmMemory.buffer);
   }

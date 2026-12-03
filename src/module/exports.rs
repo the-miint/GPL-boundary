@@ -8,11 +8,11 @@
 //!
 //! The instance's one `Module` is held by one call at a time (`Instance`).
 //! A call that finds it held, by a call still running on another thread or
-//! by one that trapped and so never released it, gets an error reply: after
-//! a trap the host must discard the instance.
+//! by one a trap or an exception ended, gets an error reply: after either
+//! the host must discard the instance.
 
 use super::{Block, Module, Reply, ABI_VERSION};
-use crate::tools::panic_message;
+use crate::batch::panic_message;
 use std::cell::UnsafeCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -43,8 +43,10 @@ impl Instance {
     }
 }
 
-/// A call's hold on the instance's `Module`, released when dropped (also
-/// by a panic's unwinding, but not by a trap).
+/// A call's hold on the instance's `Module`, until `release`. Not released
+/// when dropped: a JavaScript exception thrown inside a call (emscripten's
+/// `abort` throws one) unwinds through the call's frames, dropping what
+/// they hold, and leaves the module mid-update.
 struct Hold<'a>(&'a Instance);
 
 impl Hold<'_> {
@@ -52,10 +54,8 @@ impl Hold<'_> {
         // SAFETY: this hold is the only one (`Instance::try_hold`).
         unsafe { &mut *self.0.module.get() }
     }
-}
 
-impl Drop for Hold<'_> {
-    fn drop(&mut self) {
+    fn release(self) {
         self.0.held.store(false, Ordering::Release);
     }
 }
@@ -95,9 +95,8 @@ pub unsafe extern "C" fn gb_dealloc(ptr: *mut u8, len: usize) {
 /// # Safety
 ///
 /// `request` points to `request_len` readable bytes, or `request_len` is 0.
-/// `payload` is null with a `payload_len` of 0, or a block
-/// `gb_alloc(payload_len)` returned that has not been freed or passed to
-/// `gb_call` since.
+/// `payload` is null, or a block `gb_alloc(payload_len)` returned that has
+/// not been freed or passed to `gb_call` since.
 #[no_mangle]
 pub unsafe extern "C" fn gb_call(
     request: *const u8,
@@ -108,31 +107,33 @@ pub unsafe extern "C" fn gb_call(
     // Taken first, so that every path below frees it.
     // SAFETY: as the caller promises.
     let block = unsafe { Block::from_raw(payload, payload_len) };
-    let answer = || {
-        if request.is_null() && request_len > 0 {
-            return Reply::error(&format!("request: null with a length of {request_len}"));
-        }
-        if payload.is_null() && payload_len > 0 {
-            return Reply::error(&format!("payload: null with a length of {payload_len}"));
-        }
+    let reply = if request.is_null() && request_len > 0 {
+        Reply::error(&format!("request: null with a length of {request_len}"))
+    } else if payload.is_null() && payload_len > 0 {
+        Reply::error(&format!("payload: null with a length of {payload_len}"))
+    } else if !payload.is_null() && payload_len == 0 {
+        // `gb_alloc` makes no block of 0 bytes.
+        Reply::error("payload: a pointer with a length of 0")
+    } else if let Some(mut hold) = INSTANCE.try_hold() {
         let request = match request_len {
             0 => &[][..],
             // SAFETY: as the caller promises.
             _ => unsafe { std::slice::from_raw_parts(request, request_len) },
         };
-        match INSTANCE.try_hold() {
-            Some(mut hold) => hold.module().call(request, block),
-            None => Reply::error(
-                "the module is in another call, or a call trapped: discard this instance",
-            ),
-        }
+        let call = || hold.module().call(request, block);
+        let reply = catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
+            Reply::error(&format!(
+                "gpl-boundary panicked: {}",
+                panic_message(&*panic)
+            ))
+        });
+        // Only here: a trap or an exception that ends the call leaves the
+        // module held.
+        hold.release();
+        reply
+    } else {
+        Reply::error("the module is in another call, or one ended in a trap: discard this instance")
     };
-    let reply = catch_unwind(AssertUnwindSafe(answer)).unwrap_or_else(|panic| {
-        Reply::error(&format!(
-            "gpl-boundary panicked: {}",
-            panic_message(&*panic)
-        ))
-    });
     Box::into_raw(Box::new(reply))
 }
 
@@ -200,6 +201,28 @@ mod tests {
         take(unsafe { gb_call(request.as_ptr(), request.len(), payload, payload_len) })
     }
 
+    /// A streaming context whose every batch succeeds, with nothing, and
+    /// whose drop panics.
+    struct PanicsOnDrop;
+
+    impl crate::tools::StreamingContext for PanicsOnDrop {
+        fn run_batch(
+            &mut self,
+            _input: Vec<arrow::record_batch::RecordBatch>,
+        ) -> Result<crate::tools::ToolOutput, String> {
+            Ok(crate::tools::ToolOutput {
+                outputs: vec![],
+                result: serde_json::json!({}),
+            })
+        }
+    }
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic!("the context's drop panics");
+        }
+    }
+
     /// The exports, in the one test that uses the instance's `Module`
     /// (another running at the same time would find it held).
     #[test]
@@ -240,29 +263,67 @@ mod tests {
         let reply = call(br#"{"close":{}}"#, ptr::null_mut(), 0);
         assert_eq!(reply["success"], true);
 
-        // A null pointer with a length, from either side, is refused.
-        // SAFETY: neither null pointer is read.
-        let reply = take(unsafe { gb_call(ptr::null(), 4, ptr::null_mut(), 0) });
+        // A null pointer with a length, from either side, or a pointer with a
+        // length of 0, is refused; a payload with it is freed.
+        // SAFETY: the null request is not read; the payload is a block.
+        let reply = take(unsafe { gb_call(ptr::null(), 4, gb_alloc(8), 8) });
         assert_eq!(reply["error"], "request: null with a length of 4");
         let reply = call(init, ptr::null_mut(), 4);
         assert_eq!(reply["error"], "payload: null with a length of 4");
+        let unsized_payload = gb_alloc(8);
+        let reply = call(init, unsized_payload, 0);
+        assert_eq!(reply["error"], "payload: a pointer with a length of 0");
+        // SAFETY: the block `gb_call` refused, which is still the caller's.
+        unsafe { gb_dealloc(unsized_payload, 8) };
+        assert_eq!(live::blocks(), 0);
 
-        // A module another call holds (as one that trapped leaves it): an
-        // error reply, not a wait; and answered again once released.
+        // A module another call holds: an error reply, not a wait, and the
+        // payload freed; answered again once released.
         let hold = INSTANCE.try_hold().unwrap();
-        let reply = call(init, ptr::null_mut(), 0);
+        let reply = call(init, gb_alloc(8), 8);
         assert_eq!(reply["success"], false);
         let error = reply["error"].as_str().unwrap();
         assert!(error.contains("discard this instance"), "{error}");
-        drop(hold);
+        assert_eq!(live::blocks(), 0);
+        hold.release();
         assert_eq!(call(init, ptr::null_mut(), 0)["success"], true);
 
-        // A panic releases the hold.
-        let _ = catch_unwind(|| {
-            let _hold = INSTANCE.try_hold().unwrap();
-            panic!("unwind through a hold");
-        });
-        assert_eq!(call(init, ptr::null_mut(), 0)["success"], true);
+        // A hold dropped, not released (what an exception unwinding through
+        // a call does), leaves the module held.
+        let unreleased = INSTANCE.try_hold().unwrap();
+        let _ = unreleased;
+        let reply = call(init, ptr::null_mut(), 0);
+        assert!(reply["error"]
+            .as_str()
+            .unwrap()
+            .contains("discard this instance"));
+        INSTANCE.held.store(false, Ordering::Release);
+
+        // A panic outside a batch's guard is answered, and the module is
+        // released: here a context's drop, on close.
+        {
+            let mut hold = INSTANCE.try_hold().unwrap();
+            hold.module().open = Some(Box::new(|_, _| {
+                Ok((crate::tools::Runner::Streaming(Box::new(PanicsOnDrop)), 1))
+            }));
+            hold.release();
+        }
+        let reply = call(br#"{"batch":{"tool":"t"}}"#, ptr::null_mut(), 0);
+        assert_eq!(reply["success"], true, "{reply}");
+        let reply = call(br#"{"close":{}}"#, ptr::null_mut(), 0);
+        assert_eq!(
+            reply,
+            serde_json::json!({"success": false, "error": "gpl-boundary panicked: the context's drop panics"})
+        );
+        assert_eq!(
+            call(br#"{"close":{}}"#, ptr::null_mut(), 0)["success"],
+            true
+        );
+        {
+            let mut hold = INSTANCE.try_hold().unwrap();
+            hold.module().open = None;
+            hold.release();
+        }
 
         // A null reply reads as nothing, and frees nothing.
         // SAFETY: null.

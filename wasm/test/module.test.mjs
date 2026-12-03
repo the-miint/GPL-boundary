@@ -8,6 +8,7 @@ import { EXPORTS, instantiate } from './module.mjs';
 
 const cargoToml = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8');
 const VERSION = /^version = "(.*)"$/m.exec(cargoToml)[1];
+// The ABI this host speaks: a host checks the module's against its own.
 const ABI_VERSION = 1;
 
 test('the module has its exports, its memory and its file system, and no main', async () => {
@@ -126,9 +127,12 @@ test('requests the module cannot read are refused, saying why', async () => {
   assert.equal(gb.call({ init: {} }).success, true);
 });
 
-test('each instance has its own memory', async () => {
+test('each instance has its own memory and file system', async () => {
   const [a, b] = [await instantiate(), await instantiate()];
   assert.notEqual(a.module.wasmMemory, b.module.wasmMemory);
+  a.module.FS.writeFile('/only-in-a', 'a');
+  assert.equal(a.module.FS.analyzePath('/only-in-a').exists, true);
+  assert.equal(b.module.FS.analyzePath('/only-in-a').exists, false);
   assert.equal(a.call({ init: {} }).success, true);
   assert.equal(b.call({ init: {} }).success, true);
 });

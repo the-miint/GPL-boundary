@@ -2,46 +2,28 @@
 //! module's exports (`exports`): it writes a request, a JSON object whose
 //! one key names its kind, into module memory, with a payload if the kind
 //! takes one, calls `gb_call`, and reads the reply there. `Module` is one
-//! instance's state and answers the requests. `wasm/ABI.md` is the ABI's
-//! specification.
+//! instance's state and answers the requests. `wasm/ABI.md` specifies the
+//! ABI: the exports, the request kinds and their replies, and failures.
 //!
 //! Built for emscripten, and natively for the tests, so the native test
 //! suite and clippy cover it too.
-//!
-//! The request kinds:
-//! - `{"init":{}}`: the ABI's version, gpl-boundary's version and the
-//!   module's tools, each with its `schema_version`;
-//! - `{"describe":{"tool"}}`: the tool's description, as `--describe`
-//!   prints it natively;
-//! - `{"fingerprint":{"tool","config"}}`: the fingerprint of a batch of that
-//!   tool and config, as one string (`Fingerprint::abi`);
-//! - `{"batch":{"tool","config","batch_id"}}`, with the batch's input as its
-//!   payload (an Arrow IPC stream; none for no input): the tool's result and
-//!   its outputs, Arrow IPC streams in module memory;
-//! - `{"close":{}}`: drop the instance's runner.
-//!
-//! An instance serves one fingerprint: the first batch whose runner opens
-//! binds it, a batch of another is refused, and `close` unbinds it.
-//!
-//! Every reply has `success`; a failed request's reply has `error`.
 
 mod memory;
 
 pub mod exports;
 
-use crate::batch::{self, Guarded};
+use crate::batch::{self, panic_message, Guarded};
 use crate::fingerprint::Fingerprint;
-use crate::tools::{self, describe_tool, registered_tools_with_versions, Runner};
+use crate::tools::{self, describe_tool, registered_tools_with_versions, unknown_tool, Runner};
 use arrow::buffer::Buffer;
 pub use memory::Block;
 use memory::{Output, Outputs};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
-/// The ABI's version, which `init` and `gb_abi_version` report. Bumped on
-/// any change to an export's signature or meaning, to a request kind, or to
-/// a reply field (one added, renamed, removed or given another type), in
-/// the commit that makes it.
+/// The ABI's version, which `init` and `gb_abi_version` report; when it is
+/// bumped: `wasm/ABI.md`, "Versions".
 pub const ABI_VERSION: u32 = 1;
 
 /// One request: an object whose one key names its kind.
@@ -94,11 +76,6 @@ struct CloseArgs {}
 /// context that cannot be made.
 type Open = dyn FnMut(&str, &Value) -> Result<(Runner, u32), String> + Send;
 
-/// The registered tools' runners (`tools::open`).
-fn open_registered(tool: &str, config: &Value) -> Result<(Runner, u32), String> {
-    tools::open(tool, config).map_err(|response| response.error.unwrap_or_default())
-}
-
 /// The fingerprint an instance serves, and its runner.
 struct Bound {
     fingerprint: Fingerprint,
@@ -110,9 +87,10 @@ struct Bound {
 pub struct Module {
     bound: Option<Bound>,
     /// How a batch's runner is made: `None` for the registered tools'
-    /// (`open_registered`); a test gives its own.
+    /// (`tools::open`); a test gives its own.
     open: Option<Box<Open>>,
-    /// The longest output a batch may write, in bytes.
+    /// The longest output a batch may write, in bytes: no limit but
+    /// memory's, except in a test.
     output_cap: usize,
 }
 
@@ -144,18 +122,19 @@ impl Module {
             }),
             Request::Describe(DescribeArgs { tool }) => takes_no_payload("describe", payload)
                 .and_then(|()| {
-                    let description =
-                        describe_tool(&tool).ok_or_else(|| format!("Unknown tool: {tool}"))?;
+                    let description = describe_tool(&tool).ok_or_else(|| unknown_tool(&tool))?;
                     Ok(json!({"success": true, "description": description}))
                 }),
             Request::Fingerprint(FingerprintArgs { tool, config }) => {
                 takes_no_payload("fingerprint", payload).map(|()| {
-                    let fingerprint = Fingerprint::new(&tool, &config).abi();
+                    let fingerprint = Fingerprint::new(&tool, &config).json();
                     json!({"success": true, "fingerprint": fingerprint})
                 })
             }
             Request::Close(CloseArgs {}) => takes_no_payload("close", payload).map(|()| {
-                self.bound = None;
+                // Unbound before the runner drops: a panic dropping it
+                // leaves the instance serving none.
+                drop(self.bound.take());
                 json!({"success": true})
             }),
             Request::Batch(args) => return self.batch(args, payload),
@@ -180,7 +159,7 @@ impl Module {
         let cap = self.output_cap;
         let fingerprint = Fingerprint::new(&tool, &config);
         let (mut reply, outputs) = match self.bind(fingerprint, &tool, &config) {
-            Err(error) => (json!({"success": false, "error": error}), None),
+            Err(error) => (refusal(&error), None),
             Ok(bound) => {
                 let handled = bound.runner.handle(|runner| {
                     batch::run(input, Outputs::new(cap), |batches| {
@@ -196,7 +175,7 @@ impl Module {
                         });
                         (reply, Some(outputs))
                     }
-                    Err(error) => (json!({"success": false, "error": error}), None),
+                    Err(error) => (refusal(&error), None),
                 }
             }
         };
@@ -231,17 +210,22 @@ impl Module {
             Some(bound) => {
                 let error = format!(
                     "this instance serves {}, not {}: close it to serve another",
-                    bound.fingerprint.abi(),
-                    fingerprint.abi()
+                    bound.fingerprint.json(),
+                    fingerprint.json()
                 );
                 self.bound = Some(bound);
                 return Err(error);
             }
             None => {
-                let (runner, schema_version) = match &mut self.open {
-                    Some(open) => open(tool, config)?,
-                    None => open_registered(tool, config)?,
+                let open = || match &mut self.open {
+                    Some(open) => open(tool, config),
+                    None => tools::open(tool, config),
                 };
+                let opened = catch_unwind(AssertUnwindSafe(open)).map_err(|panic| {
+                    let why = panic_message(&*panic);
+                    format!("Tool '{tool}' panicked opening its runner: {why}")
+                })?;
+                let (runner, schema_version) = opened?;
                 Bound {
                     fingerprint,
                     runner: Guarded::new(runner, tool),
@@ -251,6 +235,11 @@ impl Module {
         };
         Ok(self.bound.insert(bound))
     }
+}
+
+/// A refused request's reply.
+fn refusal(error: &str) -> Value {
+    json!({"success": false, "error": error})
 }
 
 /// Refuse a payload on a request of a kind that takes none.
@@ -303,7 +292,7 @@ impl Reply {
 
     /// A failed request's reply.
     pub fn error(message: &str) -> Self {
-        Self::new(json!({"success": false, "error": message}))
+        Self::new(refusal(message))
     }
 
     /// The reply's JSON, UTF-8.
@@ -342,7 +331,7 @@ mod tests {
     }
 
     /// A batch of one column, `n`: the integers `0..rows`.
-    fn numbers(rows: i64) -> RecordBatch {
+    pub(super) fn numbers(rows: i64) -> RecordBatch {
         let column = Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef;
         RecordBatch::try_from_iter([("n", column)]).unwrap()
     }
@@ -356,6 +345,37 @@ mod tests {
             (*name, array)
         }))
         .unwrap()
+    }
+
+    /// FastTree's input: a simulated alignment of 8 sequences.
+    #[cfg(feature = "fasttree")]
+    fn alignment() -> RecordBatch {
+        let alignment = crate::test_util::simulated_alignment(8, 120);
+        let (names, sequences) = alignment.into_iter().unzip();
+        utf8_batch(&[("name", names), ("sequence", sequences)])
+    }
+
+    /// bowtie2-build's input: the simulated reference.
+    #[cfg(feature = "bowtie2")]
+    fn reference() -> RecordBatch {
+        let (names, sequences) = crate::test_util::simulated_reference().into_iter().unzip();
+        utf8_batch(&[("name", names), ("sequence", sequences)])
+    }
+
+    /// bowtie2-align's input: the simulated single-end reads, with their
+    /// qualities if `qualities`.
+    #[cfg(feature = "bowtie2")]
+    fn reads(qualities: bool) -> RecordBatch {
+        use crate::test_util::{simulated_reads, simulated_reference};
+        let reads = simulated_reads(&simulated_reference()).single;
+        let ids = reads.iter().map(|(id, _)| id.clone()).collect();
+        let seqs = reads.iter().map(|(_, read)| read.seq.clone()).collect();
+        let quals = reads.iter().map(|(_, read)| read.qual.clone()).collect();
+        let mut columns = vec![("read_id", ids), ("sequence1", seqs)];
+        if qualities {
+            columns.push(("qual1", quals));
+        }
+        utf8_batch(&columns)
     }
 
     /// `batch` as an Arrow IPC stream.
@@ -435,9 +455,11 @@ mod tests {
     }
 
     /// A module whose runners are the tests': `echo` for the tool `echo`,
-    /// a context that panics for `panics`, a per-batch tool that panics on
-    /// request for `panicky`, and an error for any other. Each runner's
-    /// schema_version is 7. `opens` counts the runners opened.
+    /// a context that panics for `panics`, one that refuses every batch for
+    /// `refuses`, a per-batch tool that panics on request for `panicky`; a
+    /// panic for `opening-panics`, and an error for any other. Each
+    /// runner's schema_version is 7. `opens` counts the opens tried, those
+    /// that fail too.
     fn test_module(opens: Arc<AtomicUsize>, dropped: Arc<AtomicBool>) -> Module {
         let open = move |tool: &str, _config: &Value| {
             opens.fetch_add(1, Ordering::SeqCst);
@@ -445,6 +467,14 @@ mod tests {
                 "echo" => echo(Arc::default(), Arc::clone(&dropped)),
                 "panics" => Runner::Streaming(Box::new(PanickingContext)),
                 "panicky" => Runner::PerBatch(Box::new(PanicsOnRequest)),
+                "refuses" => {
+                    let run = |_| Err("the test tool refuses this batch".to_string());
+                    Runner::Streaming(Box::new(Context {
+                        run,
+                        dropped: Arc::default(),
+                    }))
+                }
+                "opening-panics" => panic!("the test tool cannot open"),
                 _ => return Err(format!("{tool}: no such index")),
             };
             Ok((runner, 7))
@@ -460,9 +490,8 @@ mod tests {
         test_module(Arc::default(), Arc::default())
     }
 
-    /// The ABI's version. A change to an export's signature or meaning, to
-    /// a request kind, or to a reply field bumps `ABI_VERSION`, and this
-    /// value with it, in the same commit.
+    /// The ABI's version: a change `wasm/ABI.md`, "Versions", names bumps
+    /// it, and this value with it, in the same commit.
     #[test]
     fn test_abi_version_landmark() {
         assert_eq!(ABI_VERSION, 1);
@@ -530,7 +559,7 @@ mod tests {
         let mut module = Module::new();
         let config = json!({"b": 1, "a": [2, {"d": 3, "c": 4}]});
         let reordered = json!({"a": [2, {"c": 4, "d": 3}], "b": 1});
-        let native = Fingerprint::new("prodigal", &config).abi();
+        let native = Fingerprint::new("prodigal", &config).json();
         for config in [config, reordered] {
             let reply = ask(
                 &mut module,
@@ -541,7 +570,7 @@ mod tests {
         let reply = ask(&mut module, json!({"fingerprint": {"tool": "prodigal"}}));
         assert_eq!(
             reply["fingerprint"],
-            Fingerprint::new("prodigal", &Value::Null).abi()
+            Fingerprint::new("prodigal", &Value::Null).json()
         );
     }
 
@@ -563,6 +592,15 @@ mod tests {
         assert_eq!(live::blocks(), 0);
         let json = json_of(&reply);
         assert_eq!(json["success"], true, "{json}");
+        let keys: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            ["batch_id", "outputs", "result", "schema_version", "success"]
+        );
+        for output in json["outputs"].as_array().unwrap() {
+            let keys: Vec<&String> = output.as_object().unwrap().keys().collect();
+            assert_eq!(keys, ["label", "ptr", "size"]);
+        }
         assert_eq!(json["schema_version"], 7);
         assert_eq!(json["batch_id"], 7);
         assert_eq!(json["result"], json!({"batches": 1, "rows": 1000}));
@@ -631,6 +669,19 @@ mod tests {
                 &good,
             ),
             case("a dead instance", Some(&panics), &panics, &good),
+            case("a batch that panics", None, &panics, &good),
+            case(
+                "a batch the tool refuses",
+                None,
+                &batch_request("refuses", json!({})),
+                &good,
+            ),
+            case(
+                "a runner that panics opening",
+                None,
+                &batch_request("opening-panics", json!({})),
+                &good,
+            ),
             case("a request that is not JSON", None, b"{", &good),
             case("an unknown kind", None, br#"{"nope":{}}"#, &good),
             case(
@@ -671,8 +722,8 @@ mod tests {
         assert_eq!(run(&mut module, json!({"b": 2, "a": 1}))["success"], true);
         assert_eq!(opens.load(Ordering::SeqCst), 1);
         let refused = run(&mut module, json!({"a": 1}));
-        let bound = Fingerprint::new("echo", &json!({"a": 1, "b": 2})).abi();
-        let asked = Fingerprint::new("echo", &json!({"a": 1})).abi();
+        let bound = Fingerprint::new("echo", &json!({"a": 1, "b": 2})).json();
+        let asked = Fingerprint::new("echo", &json!({"a": 1})).json();
         let error = format!("this instance serves {bound}, not {asked}: close it to serve another");
         assert_eq!(
             refused,
@@ -695,6 +746,21 @@ mod tests {
         assert_eq!(
             reply,
             json!({"success": false, "error": "missing: no such index", "batch_id": 7})
+        );
+        let reply = json_of(&module.call(&batch_request("echo", json!({})), None));
+        assert_eq!(reply["success"], true, "{reply}");
+    }
+
+    /// A panic while the runner opens is the batch's refusal, under its id,
+    /// and binds nothing.
+    #[test]
+    fn test_a_panic_opening_the_runner_binds_nothing() {
+        let mut module = module();
+        let reply = json_of(&module.call(&batch_request("opening-panics", json!({})), None));
+        let error = "Tool 'opening-panics' panicked opening its runner: the test tool cannot open";
+        assert_eq!(
+            reply,
+            json!({"success": false, "error": error, "batch_id": 7})
         );
         let reply = json_of(&module.call(&batch_request("echo", json!({})), None));
         assert_eq!(reply["success"], true, "{reply}");
@@ -748,12 +814,11 @@ mod tests {
             (&json!(true), &json!(7))
         );
         let second = json_of(&module.call(&panics, None));
-        let error = second["error"].as_str().unwrap();
-        assert!(
-            error.contains("no streaming context: an earlier batch panicked"),
-            "{error}"
+        let error = "Tool 'panics' has no streaming context: an earlier batch panicked";
+        assert_eq!(
+            second,
+            json!({"success": false, "error": error, "batch_id": 7, "dead": true})
         );
-        assert_eq!(second["dead"], true);
         let other = json_of(&module.call(&batch_request("echo", json!({})), None));
         assert_eq!(
             (&other["success"], &other["dead"]),
@@ -817,7 +882,7 @@ mod tests {
     /// and has nothing else.
     #[test]
     fn test_unreadable_requests_are_refused() {
-        let cases: [(&[u8], &str); 11] = [
+        let cases: [(&[u8], &str); 12] = [
             (b"", "EOF while parsing"),
             (b"{", "EOF while parsing"),
             (b"\xff", "expected value"),
@@ -832,6 +897,10 @@ mod tests {
             (br#"{"batch":{"config":{}}}"#, "missing field `tool`"),
             (br#"{"batch":{"tool":"t","batch_id":-1}}"#, "invalid value"),
             (br#"{"init":{},"close":{}}"#, ""),
+            (
+                br#"{"batch":{"tool":"t","batch_id":3,"x":1}}"#,
+                "unknown field `x`",
+            ),
         ];
         let mut module = module();
         for (request, wanted) in cases {
@@ -865,7 +934,7 @@ mod tests {
         );
         let json = json_of(&reply);
         assert_eq!(json["success"], true, "{tool}: {json}");
-        let (mut runner, schema_version) = open_registered(tool, &config).unwrap();
+        let (mut runner, schema_version) = tools::open(tool, &config).unwrap();
         let direct = runner.run(&config, vec![input]).unwrap();
         assert_eq!(json["schema_version"], schema_version);
         let untimed = |result: &Value| {
@@ -892,11 +961,8 @@ mod tests {
     #[cfg(feature = "fasttree")]
     #[test]
     fn test_fasttree_through_the_module() {
-        let alignment = crate::test_util::simulated_alignment(8, 120);
-        let (names, sequences) = alignment.into_iter().unzip();
-        let input = utf8_batch(&[("name", names), ("sequence", sequences)]);
         let config = json!({"seq_type": "nucleotide", "bootstrap": 0});
-        assert_module_runs_as_the_tool(&mut Module::new(), "fasttree", config, input);
+        assert_module_runs_as_the_tool(&mut Module::new(), "fasttree", config, alignment());
     }
 
     /// bowtie2-build writes its index through the module; after `close`,
@@ -904,31 +970,16 @@ mod tests {
     #[cfg(feature = "bowtie2")]
     #[test]
     fn test_bowtie2_through_the_module() {
-        use crate::test_util::{scratch_dir, simulated_reads, simulated_reference};
-        let dir = scratch_dir();
+        let dir = crate::test_util::scratch_dir();
         let index = dir.path().join("ref").to_string_lossy().into_owned();
-        let reference = simulated_reference();
-        let reads = simulated_reads(&reference);
-        let (names, sequences) = reference.into_iter().unzip();
         let mut module = Module::new();
-        let config = json!({"index_path": index});
-        let input = utf8_batch(&[("name", names), ("sequence", sequences)]);
-        let reply = json_of(&module.call(
-            &batch_request("bowtie2-build", config),
-            Some(block(&stream(&input))),
-        ));
+        let build = batch_request("bowtie2-build", json!({"index_path": index}));
+        let reply = json_of(&module.call(&build, Some(block(&stream(&reference())))));
         assert_eq!(reply["success"], true, "{reply}");
         assert!(reply["outputs"].as_array().unwrap().is_empty());
         assert_eq!(ask(&mut module, json!({"close": {}}))["success"], true);
-        let (mut ids, mut seqs, mut quals) = (Vec::new(), Vec::new(), Vec::new());
-        for (id, read) in reads.single {
-            ids.push(id);
-            seqs.push(read.seq);
-            quals.push(read.qual);
-        }
-        let input = utf8_batch(&[("read_id", ids), ("sequence1", seqs), ("qual1", quals)]);
         let config = json!({"index_path": index, "nthreads": 1});
-        assert_module_runs_as_the_tool(&mut module, "bowtie2-align", config, input);
+        assert_module_runs_as_the_tool(&mut module, "bowtie2-align", config, reads(true));
     }
 
     /// The payloads of the JavaScript tests in wasm/test/, written to the
@@ -940,35 +991,9 @@ mod tests {
         #[cfg(feature = "prodigal")]
         payloads.extend([("anthus", crate::test_util::anthus_batch())]);
         #[cfg(feature = "fasttree")]
-        {
-            let (names, sequences) = crate::test_util::simulated_alignment(8, 120)
-                .into_iter()
-                .unzip();
-            payloads.push((
-                "alignment",
-                utf8_batch(&[("name", names), ("sequence", sequences)]),
-            ));
-        }
+        payloads.extend([("alignment", alignment())]);
         #[cfg(feature = "bowtie2")]
-        {
-            use crate::test_util::{simulated_reads, simulated_reference};
-            let reference = simulated_reference();
-            let reads = simulated_reads(&reference);
-            let (names, sequences) = reference.into_iter().unzip();
-            payloads.push((
-                "reference",
-                utf8_batch(&[("name", names), ("sequence", sequences)]),
-            ));
-            let (ids, seqs): (Vec<String>, Vec<String>) = reads
-                .single
-                .into_iter()
-                .map(|(id, read)| (id, read.seq))
-                .unzip();
-            payloads.push((
-                "reads",
-                utf8_batch(&[("read_id", ids), ("sequence1", seqs)]),
-            ));
-        }
+        payloads.extend([("reference", reference()), ("reads", reads(false))]);
         let dir = std::env::var("GB_ABI_PAYLOADS").ok();
         if let Some(dir) = &dir {
             std::fs::create_dir_all(dir).unwrap();

@@ -51,7 +51,9 @@ fn emscripten_flags(build: &mut cc::Build) {
 /// training.c has a 558 KB frame), placed below static data, where an
 /// overflow traps (emscripten places it there only in a build without
 /// optimizations; above static data an overflow overwrites it); a heap
-/// that grows on demand; and, in a build with threads, `-pthread`.
+/// that grows on demand, up to emscripten's default maximum, 2 GB
+/// (`wasm/ABI.md` names it; setting it would change how emscripten sizes
+/// the initial memory); and, in a build with threads, `-pthread`.
 fn link_emscripten() {
     println!("cargo:rustc-link-arg=-sSTACK_SIZE=8MB");
     println!("cargo:rustc-link-arg=-Wl,--stack-first");

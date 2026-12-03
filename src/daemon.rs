@@ -100,7 +100,7 @@ pub fn main() {
                         println!("{}", serde_json::to_string_pretty(&desc).unwrap());
                     }
                     None => {
-                        eprintln!("Unknown tool: {tool_name}");
+                        eprintln!("{}", tools::unknown_tool(tool_name));
                         eprintln!("Available: {:?}", tools::list_tools());
                         process::exit(1);
                     }
@@ -393,7 +393,10 @@ fn run_worker(tool_name: &str) -> i32 {
             ));
             return refuse_batches(tool_name, &mut reader, &mut stdout, resp);
         }
-        Err(resp) => return refuse_batches(tool_name, &mut reader, &mut stdout, resp),
+        Err(e) => {
+            let resp = Response::error(e);
+            return refuse_batches(tool_name, &mut reader, &mut stdout, resp);
+        }
     };
 
     // Counts batches actually run against this resident context. Used to set

@@ -5,7 +5,7 @@
 //! (`Guarded`).
 
 use crate::arrow_ipc::decode_stream;
-use crate::tools::{panic_message, Runner, ToolOutput};
+use crate::tools::{Runner, ToolOutput};
 use arrow::buffer::Buffer;
 use arrow::record_batch::RecordBatch;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -39,6 +39,15 @@ pub fn run<S: OutputSink>(
         sink.write(&batch, label)?;
     }
     Ok((result, sink.finish()))
+}
+
+/// A panic's message, when it has one.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(no message)")
 }
 
 /// The runner a fingerprint's batches run on, one at a time, guarded

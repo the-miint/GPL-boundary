@@ -1,5 +1,6 @@
 //! Shared test utilities: checks on the tools' outputs, a scratch directory
-//! and a random number generator for simulated data; each family's fixtures
+//! and a random number generator for simulated data, runners that panic (for
+//! the tests of what a front end does then); each family's fixtures
 //! (`bowtie2`, `prodigal`, `fasttree`), re-exported here in a build with that
 //! family; and (`shm`) helpers for tests on shared memory.
 //!

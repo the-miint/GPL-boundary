@@ -23,7 +23,7 @@ impl Fingerprint {
     /// The fingerprint as one string, the canonical JSON of `[tool,
     /// config]`: equal for two fingerprints exactly when they are equal.
     #[cfg_attr(not(any(target_os = "emscripten", test)), allow(dead_code))]
-    pub fn abi(&self) -> String {
+    pub fn json(&self) -> String {
         format!(
             "[{},{}]",
             Value::from(self.tool.as_str()),
@@ -49,7 +49,7 @@ fn canonical_json(value: &Value) -> String {
             other => other.clone(),
         }
     }
-    serde_json::to_string(&canonicalize(value)).unwrap_or_default()
+    canonicalize(value).to_string()
 }
 
 #[cfg(test)]
@@ -89,7 +89,7 @@ mod tests {
     /// The string form is equal for two fingerprints exactly when the
     /// fingerprints are, and is JSON: `[tool, config]`, config canonical.
     #[test]
-    fn test_the_abi_string_is_equal_exactly_when_the_fingerprints_are() {
+    fn test_the_json_is_equal_exactly_when_the_fingerprints_are() {
         let cases = [
             ("prodigal", json!({"meta_mode": true, "trans_table": 11})),
             ("prodigal", json!({"trans_table": 11, "meta_mode": true})),
@@ -118,11 +118,11 @@ mod tests {
                     Fingerprint::new(tool_a, config_a),
                     Fingerprint::new(tool_b, config_b),
                 );
-                assert_eq!(a == b, a.abi() == b.abi(), "{} vs {}", a.abi(), b.abi());
+                assert_eq!(a == b, a.json() == b.json(), "{} vs {}", a.json(), b.json());
             }
-            let abi = Fingerprint::new(tool_a, config_a).abi();
-            let parsed: Value = serde_json::from_str(&abi).unwrap();
-            assert_eq!(parsed, json!([tool_a, config_a]), "{abi}");
+            let string = Fingerprint::new(tool_a, config_a).json();
+            let parsed: Value = serde_json::from_str(&string).unwrap();
+            assert_eq!(parsed, json!([tool_a, config_a]), "{string}");
         }
     }
 }

@@ -59,4 +59,5 @@ GB_ABI_PAYLOADS=$payloads cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_un
 # The module (built, as the tests are, with warnings as errors), through its
 # exports.
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
-GB_MODULE=$module GB_ABI_PAYLOADS=$payloads $runner --test wasm/test/*.test.mjs
+GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_VARIANT=$variant \
+    $runner --test wasm/test/*.test.mjs

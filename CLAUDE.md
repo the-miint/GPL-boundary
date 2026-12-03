@@ -188,7 +188,7 @@ returns each output as a record batch that owns its memory (copy out of C
 memory before the C library frees it), under the label of its
 `OutputDescription`, and does not keep its input batches past the call. The
 front end writes the outputs through `arrow_ipc::ShmOutputs`, which unlinks
-what it wrote unless the response takes the segments (`into_vec`), so a
+what it wrote unless the response takes the segments (`finish`), so a
 failed batch leaves none behind.
 
 We do not exhaustively test submodules; that is their own CI's job.
@@ -236,8 +236,8 @@ and `wasm-env.sh`, and the exports `build-wasm.sh` links and
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
   `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack
-  below static data, where an overflow traps, a growable heap, `-pthread`
-  with `atomics`). The module's own link flags (a factory, its exports, no
+  below static data, where an overflow traps, a heap that grows to 2 GB,
+  `-pthread` with `atomics`). The module's own link flags (a factory, its exports, no
   `main`, `wasmMemory` and `FS` for the host) are in `build-wasm.sh`;
   test-only flags (NODERAWFS, EXIT_RUNTIME, the `timeout` runner) in
   `check-wasm.sh`.
@@ -841,8 +841,9 @@ directory of `index_path` exists. Config knobs: `nthreads`, `seed`, `offrate`,
 which `shm_open`s a fresh segment, sparsely reserves `GPL_BOUNDARY_MAX_SHM_BYTES`
 virtual bytes (default 1 GiB) via a single `ftruncate`, and `mmap`s once. The
 Arrow `StreamWriter` writes directly into the mapping. On `finish()` the
-writer `munmap`s and closes. There is no intermediate `Vec<u8>` and no remap
-during writing. POSIX shm objects are sparse on Linux and macOS, so the 1 GiB
+writer `munmap`s and closes. There is no copy of the whole stream (Arrow's
+encoder builds each message in a buffer of its own, then writes it into the
+mapping) and no remap during writing. POSIX shm objects are sparse on Linux and macOS, so the 1 GiB
 reservation is virtually free for normal-sized outputs. If a tool produces an
 output larger than the cap, `Write::write` returns `WriteZero` and the
 writer's `Drop` unlinks the partial segment.

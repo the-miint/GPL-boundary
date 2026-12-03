@@ -158,7 +158,7 @@ impl InProcessSlot {
         config: &serde_json::Value,
         response_tx: ResponseTx,
     ) -> Result<Self, Response> {
-        let (runner, schema_version) = tools::open(tool_name, config)?;
+        let (runner, schema_version) = tools::open(tool_name, config).map_err(Response::error)?;
         let streaming_supported = matches!(runner, Runner::Streaming(_));
 
         let (tx, rx) = mpsc::channel::<BatchRequest>();

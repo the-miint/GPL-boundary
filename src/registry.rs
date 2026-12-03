@@ -12,7 +12,7 @@
 //!   live in distinct child processes).
 //! - everything else → `InProcessSlot`.
 //!
-//! ## Eviction (step 4)
+//! ## Eviction
 //!
 //! Two eviction triggers:
 //! 1. **Idle deadline** — any worker whose `last_used + worker_idle_ms <
@@ -36,9 +36,8 @@
 //!
 //! ## Fingerprint
 //!
-//! A fingerprint (`crate::fingerprint`) is the tool name plus the canonical
-//! (recursively key-sorted) JSON serialization of the config. Two configs
-//! that differ only in JSON key ordering produce identical fingerprints.
+//! Workers are keyed by `crate::fingerprint::Fingerprint`: the tool and its
+//! config in canonical JSON.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};

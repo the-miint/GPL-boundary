@@ -9,7 +9,8 @@
 //! allocated on first touch — so the reservation is virtually free. The
 //! Arrow `StreamWriter` writes directly into the mapping; on `finish()` we
 //! `munmap` and `close`. There is exactly one `mmap`, no remaps during
-//! writing, and no `Vec<u8>` intermediate buffer.
+//! writing, and no copy of the whole stream: Arrow's encoder builds each
+//! message in a buffer of its own, which it writes into the mapping.
 //!
 //! The segment's reported file size stays at the over-allocated reservation,
 //! not the actual byte count written. **The reader must use the explicit
@@ -41,8 +42,9 @@
 //! marker. The mmap stays alive until the last batch (and any column it
 //! carries) is dropped, even after `shm_unlink`.
 //!
-//! Only `decode_stream` is built for WebAssembly, which has no POSIX shared
-//! memory; the rest is the native front end's.
+//! `decode_stream` and `encode_stream` work on any buffer and writer, and
+//! are built for WebAssembly too, which has no POSIX shared memory; the
+//! rest is the native front end's.
 
 use arrow::buffer::Buffer;
 use arrow::ipc::reader::StreamDecoder;
@@ -86,7 +88,7 @@ fn default_max_shm_bytes() -> usize {
 // ---------------------------------------------------------------------------
 
 /// A `std::io::Write` adapter that streams bytes directly into a POSIX shm
-/// region without an intermediate `Vec<u8>`. Used by
+/// region, with no copy of the whole stream. Used by
 /// `write_batch_to_output_shm` to drive Arrow's `StreamWriter` straight at
 /// shared memory.
 ///
@@ -286,7 +288,7 @@ impl Drop for ShmWriter {
 // ---------------------------------------------------------------------------
 
 /// Serialize a RecordBatch to Arrow IPC stream format directly into a new
-/// POSIX shm region — no intermediate `Vec<u8>`. The returned `ShmOutput`
+/// POSIX shm region (`encode_stream` into a `ShmWriter`). The returned `ShmOutput`
 /// names the segment, its label, and the exact byte count written.
 ///
 /// The segment is registered for signal-handler cleanup when it is
@@ -311,15 +313,13 @@ pub fn encode_stream<W: Write>(writer: W, batch: &RecordBatch) -> Result<W, Stri
     stream
         .write(batch)
         .map_err(|e| format!("Failed to write Arrow batch: {e}"))?;
-    stream
-        .finish()
-        .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))?;
+    // Writes the end-of-stream marker first.
     stream
         .into_inner()
         .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))
 }
 
-/// A response's output segments, all or none: dropped before `into_vec`,
+/// A response's output segments, all or none: dropped before `finish`,
 /// it unlinks those written so far, so a batch whose second write fails
 /// leaves no first segment behind.
 #[cfg(not(target_os = "emscripten"))]
@@ -408,8 +408,6 @@ pub fn map_shm(shm_name: &str, size: usize) -> Result<Buffer, String> {
 /// doesn't meet the type's natural alignment. Forcing strict alignment
 /// turns any misalignment into a decode error so a regression to the slow
 /// path is loud, not silent.
-// In a WebAssembly build only the tests call it so far.
-#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 pub fn decode_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>, String> {
     if stream.is_empty() {
         return Ok(Vec::new());
