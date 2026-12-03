@@ -66,8 +66,9 @@ export class Instance {
   }
 
   // Send `request` (an object, sent as JSON) with `payload` (bytes, or
-  // none) and return the reply, parsed. An exception from the module (a
-  // trap) loses the instance: the caller discards it.
+  // none) and return the reply, parsed; each of a batch's outputs gains its
+  // bytes, copied out before the reply is freed. An exception from the
+  // module (a trap) loses the instance: the caller discards it.
   call(request, payload = new Uint8Array()) {
     const json = new TextEncoder().encode(JSON.stringify(request));
     const requestBlock = this.write(json);
@@ -84,8 +85,12 @@ export class Instance {
     const at = this.module._gb_reply_json(reply) >>> 0;
     const length = this.module._gb_reply_json_len(reply) >>> 0;
     // Copied out (slice), and so readable after the reply is freed.
-    const text = new TextDecoder().decode(this.memory().slice(at, at + length));
+    const memory = this.memory();
+    const parsed = JSON.parse(new TextDecoder().decode(memory.slice(at, at + length)));
+    for (const output of parsed.outputs ?? []) {
+      output.bytes = memory.slice(output.ptr, output.ptr + output.size);
+    }
     this.module._gb_reply_free(reply);
-    return JSON.parse(text);
+    return parsed;
   }
 }

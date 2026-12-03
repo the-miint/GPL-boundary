@@ -48,11 +48,15 @@ if [ "$variant" = fasttree ]; then
     fi
 fi
 
-cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
+# The tests also write the JavaScript tests' payloads (NODERAWFS shows
+# them the host's environment).
+payloads=$root/target/wasm-dist/$variant/payloads
+rm -rf -- "$payloads"
+GB_ABI_PAYLOADS=$payloads cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
     --target "$TARGET" --target-dir "$target_dir" \
     --bin gpl-boundary --no-default-features --features "$features"
 
 # The module (built, as the tests are, with warnings as errors), through its
 # exports.
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
-GB_MODULE=$module $runner --test wasm/test/*.test.mjs
+GB_MODULE=$module GB_ABI_PAYLOADS=$payloads $runner --test wasm/test/*.test.mjs

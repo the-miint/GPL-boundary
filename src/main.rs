@@ -1,6 +1,8 @@
 mod arrow_ipc;
+mod batch;
 #[cfg(not(target_os = "emscripten"))]
 mod daemon;
+mod fingerprint;
 #[cfg(not(target_os = "emscripten"))]
 mod frontend;
 #[cfg(any(target_os = "emscripten", test))]

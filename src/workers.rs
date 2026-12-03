@@ -28,7 +28,6 @@
 //! parallelism.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::panic::{self, AssertUnwindSafe};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -36,10 +35,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::batch::Guarded;
 use crate::frontend;
 use crate::protocol::{BatchRequest, Response};
 use crate::shm;
-use crate::tools::{self, panic_message, Runner};
+use crate::tools::{self, Runner};
 
 /// Channel the coordinator listens on for completed batch responses. Every
 /// `Worker` impl is constructed with a clone of this sender. The coordinator
@@ -171,7 +171,7 @@ impl InProcessSlot {
             .spawn(move || {
                 worker_thread_main(
                     rx,
-                    Some(runner),
+                    runner,
                     schema_version,
                     tool_name_for_thread,
                     worker_response_tx,
@@ -201,39 +201,25 @@ impl InProcessSlot {
 /// registry's eviction sweeper, which checks `in_flight() == 0`, never
 /// observes idle while a response is still in transit.
 ///
-/// A panic while a batch is handled (decoding it, the tool call, writing
-/// its outputs) answers the batch with an error rather than ending the
-/// thread, which would leave that batch and the queued ones unanswered and
-/// `in_flight` raised. A streaming context, which the panic may have left
-/// mid-update, is dropped, so later batches fail fast; a per-batch runner
-/// holds no state and runs on.
+/// A panic while a batch is handled answers the batch with an error
+/// (`Guarded`) rather than ending the thread, which would leave that batch
+/// and the queued ones unanswered and `in_flight` raised.
 fn worker_thread_main(
     rx: mpsc::Receiver<BatchRequest>,
-    mut runner: Option<Runner>,
+    runner: Runner,
     schema_version: u32,
     tool_name: String,
     response_tx: ResponseTx,
     in_flight: Arc<AtomicU32>,
 ) {
+    let mut runner = Guarded::new(runner, &tool_name);
     while let Ok(batch) = rx.recv() {
-        let run = panic::catch_unwind(AssertUnwindSafe(|| match runner.as_mut() {
-            Some(runner) => frontend::respond(&batch, schema_version, |input| {
+        let handled = runner.handle(|runner| {
+            frontend::respond(&batch, schema_version, |input| {
                 runner.run(&batch.config, input)
-            }),
-            None => Response::error(format!(
-                "Worker for tool '{tool_name}' has no streaming context: \
-                 an earlier batch panicked"
-            )),
-        }));
-        let mut response = run.unwrap_or_else(|payload| {
-            if matches!(runner, Some(Runner::Streaming(_))) {
-                runner = None;
-            }
-            Response::error(format!(
-                "Tool '{tool_name}' panicked handling this batch: {}",
-                panic_message(payload.as_ref())
-            ))
+            })
         });
+        let mut response = handled.unwrap_or_else(Response::error);
         response.batch_id = batch.batch_id;
         // If the coordinator is gone (channel closed) there's nothing useful
         // we can do with the response — drop it and exit. The cleanup
@@ -859,65 +845,11 @@ impl Worker for SubprocessWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{GplTool, StreamingContext, ToolDescription, ToolOutput};
+    use crate::test_util::{PanickingContext, PanicsOnRequest};
     use arrow::record_batch::RecordBatch;
 
     fn make_response_channel() -> (ResponseTx, mpsc::Receiver<Response>) {
         mpsc::channel()
-    }
-
-    /// A streaming context whose every batch panics.
-    struct PanickingContext;
-
-    impl StreamingContext for PanickingContext {
-        fn run_batch(&mut self, _input: Vec<RecordBatch>) -> Result<ToolOutput, String> {
-            panic!("the test context panics");
-        }
-    }
-
-    /// A tool that panics when its batch's config asks it to.
-    struct PanicsOnRequest;
-
-    impl GplTool for PanicsOnRequest {
-        fn name(&self) -> &str {
-            "panicky"
-        }
-
-        fn version(&self) -> String {
-            "0.0.1".to_string()
-        }
-
-        fn schema_version(&self) -> u32 {
-            1
-        }
-
-        fn describe(&self) -> ToolDescription {
-            ToolDescription {
-                name: "panicky",
-                version: self.version(),
-                schema_version: 1,
-                describe_version: 1,
-                description: "Panics on request",
-                config_params: vec![],
-                input_schema: vec![],
-                outputs: vec![],
-                response_metadata: vec![],
-            }
-        }
-
-        fn execute(
-            &self,
-            config: &serde_json::Value,
-            _input: Vec<RecordBatch>,
-        ) -> Result<ToolOutput, String> {
-            if config["panic"] == true {
-                panic!("asked to panic");
-            }
-            Ok(ToolOutput {
-                outputs: vec![],
-                result: serde_json::json!({}),
-            })
-        }
     }
 
     /// Run `runner` on a worker thread over one batch per config, in
@@ -938,14 +870,7 @@ mod tests {
         let thread = {
             let in_flight = Arc::clone(&in_flight);
             thread::spawn(move || {
-                worker_thread_main(
-                    rx,
-                    Some(runner),
-                    1,
-                    "panicky".to_string(),
-                    response_tx,
-                    in_flight,
-                )
+                worker_thread_main(rx, runner, 1, "panicky".to_string(), response_tx, in_flight)
             })
         };
         for (batch_id, config) in (1..).zip(configs) {

@@ -74,10 +74,55 @@ test('gb_alloc gives aligned blocks, and null for none or for more than memory h
 
 test('a payload on a request that takes none is refused, and the instance answers on', async () => {
   const gb = await instantiate();
-  assert.deepEqual(gb.call({ init: {} }, new Uint8Array(5)), {
-    success: false,
-    error: 'init takes no payload (got 5 bytes)',
-  });
+  const requests = {
+    init: {},
+    describe: { tool: 'no-such' },
+    fingerprint: { tool: 'no-such' },
+    close: {},
+  };
+  for (const [kind, args] of Object.entries(requests)) {
+    assert.deepEqual(gb.call({ [kind]: args }, new Uint8Array(5)), {
+      success: false,
+      error: `${kind} takes no payload (got 5 bytes)`,
+    });
+  }
+  assert.equal(gb.call({ init: {} }).success, true);
+});
+
+test('fingerprint is [tool, config] as JSON, the keys sorted', async () => {
+  const gb = await instantiate();
+  const reply = gb.call({ fingerprint: { tool: 't', config: { b: 1, a: { d: 2, c: [3, 1] } } } });
+  assert.deepEqual(reply, { success: true, fingerprint: '["t",{"a":{"c":[3,1],"d":2},"b":1}]' });
+  assert.equal(gb.call({ fingerprint: { tool: 't' } }).fingerprint, '["t",null]');
+});
+
+test('close answers on an instance that serves nothing', async () => {
+  assert.deepEqual((await instantiate()).call({ close: {} }), { success: true });
+});
+
+test('a batch of an unknown tool is refused under its batch_id', async () => {
+  const gb = await instantiate();
+  const reply = gb.call({ batch: { tool: 'no-such', batch_id: 9 } }, new Uint8Array(16));
+  assert.deepEqual(reply, { success: false, error: 'Unknown tool: no-such', batch_id: 9 });
+});
+
+test('requests the module cannot read are refused, saying why', async () => {
+  const gb = await instantiate();
+  const requests = [
+    { nope: {} },
+    { init: { x: 1 } },
+    { batch: { config: {} } },
+    { batch: { tool: 't', shm_input: '/x' } },
+    { init: {}, close: {} },
+    [],
+    'init',
+  ];
+  for (const request of requests) {
+    const reply = gb.call(request);
+    assert.deepEqual(Object.keys(reply).sort(), ['error', 'success'], JSON.stringify(request));
+    assert.equal(reply.success, false);
+    assert.match(reply.error, /^request: /);
+  }
   assert.equal(gb.call({ init: {} }).success, true);
 });
 

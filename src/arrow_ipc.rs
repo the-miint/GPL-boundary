@@ -46,16 +46,18 @@
 
 use arrow::buffer::Buffer;
 use arrow::ipc::reader::StreamDecoder;
+use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
+use std::io::Write;
 
 #[cfg(not(target_os = "emscripten"))]
 use {
+    crate::batch::OutputSink,
     crate::protocol::ShmOutput,
     crate::shm::{ReadOnlyShm, SharedMemory},
     arrow::alloc::Allocation,
-    arrow::ipc::writer::StreamWriter,
     std::ffi::CString,
-    std::io::{self, Write},
+    std::io,
     std::os::raw::{c_int, c_void},
     std::ptr::NonNull,
     std::sync::Arc,
@@ -294,18 +296,27 @@ impl Drop for ShmWriter {
 pub fn write_batch_to_output_shm(batch: &RecordBatch, label: &str) -> Result<ShmOutput, String> {
     let mut writer =
         ShmWriter::new(label).map_err(|e| format!("Failed to create output shm: {e}"))?;
-    {
-        let mut sw = StreamWriter::try_new(&mut writer, &batch.schema())
-            .map_err(|e| format!("Failed to create Arrow IPC writer: {e}"))?;
-        sw.write(batch)
-            .map_err(|e| format!("Failed to write Arrow batch: {e}"))?;
-        sw.finish()
-            .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))?;
-        // sw drops here, releasing its borrow of `writer`.
-    }
+    encode_stream(&mut writer, batch)?;
     writer
         .finish()
         .map_err(|e| format!("Failed to finalize output shm: {e}"))
+}
+
+/// Write `batch` to `writer` as an Arrow IPC stream (the schema, the
+/// batch, the end-of-stream marker), and return the writer. A writer's
+/// error fails the encoding: the stream it holds is then incomplete.
+pub fn encode_stream<W: Write>(writer: W, batch: &RecordBatch) -> Result<W, String> {
+    let mut stream = StreamWriter::try_new(writer, &batch.schema())
+        .map_err(|e| format!("Failed to create Arrow IPC writer: {e}"))?;
+    stream
+        .write(batch)
+        .map_err(|e| format!("Failed to write Arrow batch: {e}"))?;
+    stream
+        .finish()
+        .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))?;
+    stream
+        .into_inner()
+        .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))
 }
 
 /// A response's output segments, all or none: dropped before `into_vec`,
@@ -316,15 +327,17 @@ pub fn write_batch_to_output_shm(batch: &RecordBatch, label: &str) -> Result<Shm
 pub struct ShmOutputs(Vec<ShmOutput>);
 
 #[cfg(not(target_os = "emscripten"))]
-impl ShmOutputs {
+impl OutputSink for ShmOutputs {
+    /// The segments, for the response, which hands them to the caller.
+    type Written = Vec<ShmOutput>;
+
     /// Write a batch to a new output segment (`write_batch_to_output_shm`).
-    pub fn write(&mut self, batch: &RecordBatch, label: &str) -> Result<(), String> {
+    fn write(&mut self, batch: &RecordBatch, label: &str) -> Result<(), String> {
         self.0.push(write_batch_to_output_shm(batch, label)?);
         Ok(())
     }
 
-    /// The segments, for the response, which hands them to the caller.
-    pub fn into_vec(mut self) -> Vec<ShmOutput> {
+    fn finish(mut self) -> Vec<ShmOutput> {
         std::mem::take(&mut self.0)
     }
 }
@@ -605,7 +618,7 @@ mod tests {
         // Handed over, they stay
         let mut outputs = ShmOutputs::default();
         outputs.write(&batch, "kept").unwrap();
-        let kept = outputs.into_vec();
+        let kept = outputs.finish();
         assert!(SharedMemory::open_readonly(&kept[0].name).is_ok());
         let _ = SharedMemory::unlink(&kept[0].name);
     }

@@ -176,7 +176,8 @@ pub unsafe extern "C" fn gb_reply_free(reply: *mut Reply) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::module::BLOCK_ALIGN;
+    use crate::module::memory::live;
+    use crate::module::memory::BLOCK_ALIGN;
     use serde_json::Value;
 
     /// A reply's JSON, read through the exports; the reply is freed.
@@ -220,9 +221,24 @@ mod tests {
         assert_eq!(reply["success"], true, "{reply}");
         assert_eq!(reply["abi_version"], ABI_VERSION);
 
-        // The payload is the module's from the call on: refused, and freed.
+        // The payload is the module's from the call on: refused, and freed;
+        // or given to a batch's input, and freed.
         let reply = call(init, gb_alloc(8), 8);
         assert_eq!(reply["error"], "init takes no payload (got 8 bytes)");
+        let batch = br#"{"batch":{"tool":"no-such","batch_id":3}}"#;
+        let reply = call(batch, gb_alloc(8), 8);
+        assert_eq!(reply["error"], "Unknown tool: no-such");
+        assert_eq!(reply["batch_id"], 3);
+        assert_eq!(live::blocks(), 0);
+
+        let reply = call(
+            br#"{"fingerprint":{"tool":"t","config":{}}}"#,
+            ptr::null_mut(),
+            0,
+        );
+        assert_eq!(reply["fingerprint"], r#"["t",{}]"#);
+        let reply = call(br#"{"close":{}}"#, ptr::null_mut(), 0);
+        assert_eq!(reply["success"], true);
 
         // A null pointer with a length, from either side, is refused.
         // SAFETY: neither null pointer is read.

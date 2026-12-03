@@ -262,10 +262,13 @@ and `wasm-env.sh`, and the exports `build-wasm.sh` links and
 src/
   main.rs            # Entry point: the module list; runs the daemon (not run on WebAssembly)
   module/            # WebAssembly module (emscripten and tests only): mod.rs answers requests,
-                     # exports.rs is the C ABI a JavaScript host calls
+                     # memory.rs holds blocks and outputs, exports.rs is the C ABI a host calls
   daemon.rs          # Native daemon: CLI flags, stdin JSON dispatch, --worker mode, shm deregister
   frontend.rs        # Native front end: input segment → tool → output segments (respond)
-  arrow_ipc.rs       # Arrow IPC over shm: map_shm + decode_stream (read), ShmWriter/ShmOutputs (write)
+  batch.rs           # One batch's run (decode, call, write outputs all or none) and the panic guard,
+                     # shared by the native front end and the WebAssembly module
+  fingerprint.rs     # A batch's (tool, canonical config) fingerprint, and its string form
+  arrow_ipc.rs       # Arrow IPC: decode_stream + encode_stream; over shm: map_shm, ShmWriter/ShmOutputs
   protocol.rs        # Request/Response/ShmOutput JSON types (serde)
   registry.rs        # Per-fingerprint worker registry: routing, eviction, budget
   workers.rs         # Worker implementations: in-process slots and subprocess workers
@@ -295,6 +298,7 @@ tests/
   metrics.rs         # Integration tests: the opt-in metrics object
   shell/             # Shell tests for the review tooling and the build lanes (make test-scripts)
 scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check-wasm.sh, build-wasm.sh)
+wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")

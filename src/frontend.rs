@@ -13,6 +13,7 @@ use arrow::buffer::Buffer;
 use arrow::record_batch::RecordBatch;
 
 use crate::arrow_ipc::{self, ShmOutputs};
+use crate::batch;
 use crate::protocol::{BatchRequest, Response};
 use crate::tools::ToolOutput;
 
@@ -51,21 +52,10 @@ fn run_on_buffer(
     input: Buffer,
     call: impl FnOnce(Vec<RecordBatch>) -> Result<ToolOutput, String>,
 ) -> Response {
-    let input = match arrow_ipc::decode_stream(input) {
-        Ok(batches) => batches,
-        Err(e) => return Response::error(e),
-    };
-    let output = match call(input) {
-        Ok(output) => output,
-        Err(e) => return Response::error(e),
-    };
-    let mut written = ShmOutputs::default();
-    for (label, batch) in output.outputs {
-        if let Err(e) = written.write(&batch, label) {
-            return Response::error(e);
-        }
+    match batch::run(input, ShmOutputs::default(), call) {
+        Ok((result, outputs)) => Response::ok(result, outputs),
+        Err(e) => Response::error(e),
     }
-    Response::ok(output.result, written.into_vec())
 }
 
 #[cfg(test)]

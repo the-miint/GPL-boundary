@@ -113,6 +113,60 @@ pub fn assert_config_strict(
     }
 }
 
+/// A streaming context whose every batch panics.
+pub struct PanickingContext;
+
+impl crate::tools::StreamingContext for PanickingContext {
+    fn run_batch(&mut self, _input: Vec<RecordBatch>) -> Result<ToolOutput, String> {
+        panic!("the test context panics");
+    }
+}
+
+/// A tool that panics when its batch's config asks it to.
+pub struct PanicsOnRequest;
+
+impl crate::tools::GplTool for PanicsOnRequest {
+    fn name(&self) -> &str {
+        "panicky"
+    }
+
+    fn version(&self) -> String {
+        "0.0.1".to_string()
+    }
+
+    fn schema_version(&self) -> u32 {
+        1
+    }
+
+    fn describe(&self) -> ToolDescription {
+        ToolDescription {
+            name: "panicky",
+            version: self.version(),
+            schema_version: 1,
+            describe_version: 1,
+            description: "Panics on request",
+            config_params: vec![],
+            input_schema: vec![],
+            outputs: vec![],
+            response_metadata: vec![],
+        }
+    }
+
+    fn execute(
+        &self,
+        config: &serde_json::Value,
+        _input: Vec<RecordBatch>,
+    ) -> Result<ToolOutput, String> {
+        if config["panic"] == true {
+            panic!("asked to panic");
+        }
+        Ok(ToolOutput {
+            outputs: vec![],
+            result: serde_json::json!({}),
+        })
+    }
+}
+
 /// A column of an output batch, by name.
 pub fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
     let col = batch
