@@ -282,10 +282,12 @@ impl GplTool for NewTool {
    `c_strings` in `crate::tools` do these and word the errors. Once the
    input is copied out, `drop(input)` before the C library runs.
 3. Initialize C config via FFI: `zeroed()` + `config_init()`, then apply
-   the JSON strictly: `config_knobs_known(config, &params)` refuses a knob
-   `--describe` doesn't list, and `config_bool`/`config_str`/`config_f64`/
-   `config_cint` (all in `crate::tools`) refuse a wrong JSON type or an
-   integer outside C int, naming the knob, and take null as the default
+   the JSON strictly, before reading the input (step 2), so a bad knob is
+   refused whatever the input: `config_knobs_known(config, &params)`
+   refuses a knob `--describe` doesn't list, and `config_bool`/`config_str`/
+   `config_f64`/`config_i64`/`config_cint`/`config_array` (all in
+   `crate::tools`) refuse a wrong JSON type or an integer out of range,
+   naming the knob, and take null as the default
 4. Create context: `newtool_create(&config)`, check for null
 5. Call the computation: `newtool_run(ctx, ...)`
 6. On error: `strerror(rc)` + `last_error(ctx)` → `Err(format!(...))`,

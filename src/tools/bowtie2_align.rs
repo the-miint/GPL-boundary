@@ -11,9 +11,10 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    c_optional_strings, c_strings, config_cint, config_i64, non_null, optional_utf8_column,
-    thread_count, utf8_column, ConfigParam, FieldDescription, GplTool, OutputDescription,
-    StreamingContext, ToolDescription, ToolOutput, ToolRegistration,
+    c_optional_strings, c_strings, config_bool, config_cint, config_i64, config_knobs_known,
+    config_str, non_null, optional_utf8_column, thread_count, utf8_column, ConfigParam,
+    FieldDescription, GplTool, OutputDescription, StreamingContext, ToolDescription, ToolOutput,
+    ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -602,22 +603,18 @@ fn parse_mate_orientation(s: &str) -> Result<c_int, String> {
     }
 }
 
-/// Build a Bt2AlignConfig from JSON config.
+/// Build a Bt2AlignConfig from JSON config, checking every knob.
 /// Returns the config and a Vec<CString> that must be kept alive for the
 /// duration of the config's use (the config holds raw pointers into them).
-fn build_config(
-    config: &serde_json::Value,
-    verbose: bool,
-) -> Result<(Bt2AlignConfig, Vec<CString>), String> {
+fn build_config(config: &serde_json::Value) -> Result<(Bt2AlignConfig, Vec<CString>), String> {
+    config_knobs_known(config, &Bowtie2AlignTool.describe().config_params)?;
     let mut bt2: Bt2AlignConfig = unsafe { std::mem::zeroed() };
     unsafe { bt2_align_config_init(&mut bt2) };
 
     let mut cstrings: Vec<CString> = Vec::new();
 
     // index_path (required)
-    let index_path_str = config
-        .get("index_path")
-        .and_then(|v| v.as_str())
+    let index_path_str = config_str(config, "index_path")?
         .ok_or("index_path is required (string path to bowtie2 index basename)")?;
     let index_path_c =
         CString::new(index_path_str).map_err(|_| "index_path contains interior null byte")?;
@@ -631,12 +628,12 @@ fn build_config(
     if let Some(v) = config_cint(config, "nthreads")? {
         bt2.nthreads = thread_count("nthreads", v, HAS_THREADS)?;
     }
-    if let Some(s) = config.get("preset").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "preset")? {
         let (preset, local) = parse_preset(s)?;
         bt2.preset = preset;
         bt2.local_align = local;
     }
-    if let Some(v) = config.get("local_align").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "local_align")? {
         bt2.local_align = if v { 1 } else { 0 };
     }
 
@@ -644,7 +641,7 @@ fn build_config(
     if let Some(v) = config_cint(config, "k")? {
         bt2.k = v;
     }
-    if let Some(v) = config.get("report_all").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "report_all")? {
         bt2.report_all = if v { 1 } else { 0 };
     }
 
@@ -707,7 +704,7 @@ fn build_config(
     if let Some(v) = config_cint(config, "ref_gap_extend")? {
         bt2.ref_gap_extend = v;
     }
-    if let Some(s) = config.get("score_min").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "score_min")? {
         let c = CString::new(s).map_err(|_| "score_min contains interior null byte")?;
         bt2.score_min = c.as_ptr();
         cstrings.push(c);
@@ -720,30 +717,30 @@ fn build_config(
     if let Some(v) = config_cint(config, "max_insert")? {
         bt2.max_insert = v;
     }
-    if let Some(s) = config.get("mate_orientation").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "mate_orientation")? {
         bt2.mate_orientation = parse_mate_orientation(s)?;
     }
-    if let Some(v) = config.get("no_mixed").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_mixed")? {
         bt2.no_mixed = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_discordant").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_discordant")? {
         bt2.no_discordant = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("dovetail").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "dovetail")? {
         bt2.dovetail = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_contain").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_contain")? {
         bt2.no_contain = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_overlap").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_overlap")? {
         bt2.no_overlap = if v { 1 } else { 0 };
     }
 
     // Strand
-    if let Some(v) = config.get("nofw").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "nofw")? {
         bt2.nofw = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("norc").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "norc")? {
         bt2.norc = if v { 1 } else { 0 };
     }
 
@@ -762,18 +759,18 @@ fn build_config(
     }
 
     // Effort / seeding (bt2 C API v0.4, commit d35e377)
-    if let Some(s) = config.get("lowseeds").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "lowseeds")? {
         let c = CString::new(s).map_err(|_| "lowseeds contains interior null byte")?;
         bt2.lowseeds = c.as_ptr();
         cstrings.push(c);
     }
-    if let Some(v) = config.get("no_exact_upfront").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_exact_upfront")? {
         bt2.no_exact_upfront = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_1mm_upfront").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_1mm_upfront")? {
         bt2.no_1mm_upfront = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("deterministic_seeds").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "deterministic_seeds")? {
         bt2.deterministic_seeds = if v { 1 } else { 0 };
     }
     // bowtie2 couples -d/--deterministic-seeds with -a (report_all) and the two
@@ -811,23 +808,23 @@ fn build_config(
     }
 
     // SAM output
-    if let Some(v) = config.get("no_unal").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_unal")? {
         bt2.no_unal = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("xeq").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "xeq")? {
         bt2.xeq = if v { 1 } else { 0 };
     }
-    if let Some(s) = config.get("rg_id").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "rg_id")? {
         let c = CString::new(s).map_err(|_| "rg_id contains interior null byte")?;
         bt2.rg_id = c.as_ptr();
         cstrings.push(c);
     }
 
     // Other
-    if let Some(v) = config.get("ignore_quals").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "ignore_quals")? {
         bt2.ignore_quals = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("reorder").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "reorder")? {
         bt2.reorder = if v { 1 } else { 0 };
     }
 
@@ -841,7 +838,7 @@ fn build_config(
     // the win — see the Bowtie2StreamingContext note). Not in a WebAssembly
     // build (`MEMORY_MAPPED_DEFAULT`).
     bt2.memory_mapped = c_int::from(MEMORY_MAPPED_DEFAULT);
-    if let Some(v) = config.get("memory_mapped").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "memory_mapped")? {
         if v && !MEMORY_MAPPED_DEFAULT {
             return Err(
                 "memory_mapped must be false in a WebAssembly build, which has no \
@@ -854,7 +851,7 @@ fn build_config(
 
     // Log callback
     bt2.quiet = 1;
-    if verbose {
+    if config_bool(config, "verbose")?.unwrap_or(false) {
         bt2.log_fn = Some(stderr_log_callback);
     }
 
@@ -911,12 +908,13 @@ impl Bowtie2StreamingContext {
     /// The aligner for `config`: its bowtie2 config, and the context made
     /// from it.
     fn open(config: &serde_json::Value) -> Result<Self, String> {
-        let verbose = config
-            .get("verbose")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let (bt2_config, config_cstrings) = build_config(config, verbose)?;
+        Self::create(build_config(config)?)
+    }
 
+    /// The context made from a bowtie2 config `build_config` made.
+    fn create(
+        (bt2_config, config_cstrings): (Bt2AlignConfig, Vec<CString>),
+    ) -> Result<Self, String> {
         unsafe {
             let mut error_code: c_int = 0;
             let ctx = bt2_align_create(&bt2_config, &mut error_code);
@@ -1767,11 +1765,13 @@ impl GplTool for Bowtie2AlignTool {
         config: &serde_json::Value,
         input: Vec<RecordBatch>,
     ) -> Result<ToolOutput, String> {
-        // The input's columns and nulls are checked before the context is
-        // made; a NUL byte is found when `align` converts the reads
+        // The config, then the input's columns and nulls, are checked before
+        // the context is made; a NUL byte is found when `align` converts the
+        // reads
+        let bt2_config = build_config(config)?;
         let reads = Self::reads(&input)?;
         drop(input);
-        Bowtie2StreamingContext::open(config)?.align(&reads)
+        Bowtie2StreamingContext::create(bt2_config)?.align(&reads)
     }
 
     fn create_streaming_context(
@@ -1797,6 +1797,18 @@ mod tests {
         bt2_build_config_init, bt2_build_create, bt2_build_destroy, bt2_build_run, Bt2BuildConfig,
         Bt2BuildStats,
     };
+
+    /// Every knob is parsed strictly, before the input is read or the context opened.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = |c: &serde_json::Value| Bowtie2AlignTool.execute(c, vec![]).map(|_| ());
+        let open = |c: &serde_json::Value| Bowtie2AlignTool.create_streaming_context(c).map(|_| ());
+        crate::test_util::assert_config_strict(
+            &Bowtie2AlignTool.describe(),
+            serde_json::json!({"index_path": "/nonexistent/index"}),
+            &[&execute, &open],
+        );
+    }
 
     // -- Test input helpers --
 
@@ -2085,7 +2097,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_defaults() {
         let config_json = serde_json::json!({"index_path": "/tmp/test"});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.nthreads, 1);
         assert_eq!(bt2.seed, 0);
         assert_eq!(bt2.preset, BT2_PRESET_SENSITIVE);
@@ -2104,7 +2116,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "trim5": 10,
             "seed": 42,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.preset, BT2_PRESET_VERY_SENSITIVE);
         assert_eq!(bt2.local_align, 1);
         assert_eq!(bt2.k, 5);
@@ -2117,7 +2129,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_nthreads() {
         let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 4});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.nthreads, 4);
     }
 
@@ -2127,7 +2139,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_nthreads_above_one_refused_without_threads() {
         let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 2});
-        let Err(err) = build_config(&config_json, false) else {
+        let Err(err) = build_config(&config_json) else {
             panic!("nthreads=2 accepted");
         };
         assert!(
@@ -2142,7 +2154,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     fn test_config_nthreads_out_of_range_refused() {
         for v in [0, -1, (1_i64 << 32) + 1] {
             let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": v});
-            match build_config(&config_json, false) {
+            match build_config(&config_json) {
                 Ok(_) => panic!("nthreads={v} accepted"),
                 Err(err) => assert!(err.contains("nthreads"), "nthreads={v}: {err}"),
             }
@@ -2169,7 +2181,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             for v in refused {
                 let mut config_json = serde_json::json!({"index_path": "/tmp/test"});
                 config_json[knob] = v.clone();
-                match build_config(&config_json, false) {
+                match build_config(&config_json) {
                     Ok(_) => panic!("{knob}={v} accepted"),
                     Err(err) => assert!(err.contains(knob), "{knob}={v}: {err}"),
                 }
@@ -2180,7 +2192,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_missing_index_path() {
         let config_json = serde_json::json!({});
-        let result = build_config(&config_json, false);
+        let result = build_config(&config_json);
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert!(
@@ -2197,7 +2209,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         for v in [0, 1] {
             let config_json =
                 serde_json::json!({"index_path": "target/scratch/idx", "mismatch_penalty": v});
-            let result = build_config(&config_json, false);
+            let result = build_config(&config_json);
             assert!(
                 result.is_err(),
                 "Expected mismatch_penalty={v} (alone) to be rejected"
@@ -2218,7 +2230,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "mismatch_penalty": 1,
             "mismatch_penalty_min": 1,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.mismatch_penalty, 1);
         assert_eq!(bt2.mismatch_penalty_min, 1);
     }
@@ -2232,18 +2244,18 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         // true. Omitted => 1 (preserves the historical always-on behavior);
         // explicit true/false map to 1/0.
         let omitted = serde_json::json!({"index_path": "target/scratch/idx"});
-        let (bt2, _c) = build_config(&omitted, false).unwrap();
+        let (bt2, _c) = build_config(&omitted).unwrap();
         assert_eq!(
             bt2.memory_mapped, 1,
             "memory_mapped must default to 1 (--mm on) when the knob is omitted"
         );
 
         let on = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": true});
-        let (bt2_on, _c) = build_config(&on, false).unwrap();
+        let (bt2_on, _c) = build_config(&on).unwrap();
         assert_eq!(bt2_on.memory_mapped, 1, "memory_mapped:true must map to 1");
 
         let off = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": false});
-        let (bt2_off, _c) = build_config(&off, false).unwrap();
+        let (bt2_off, _c) = build_config(&off).unwrap();
         assert_eq!(
             bt2_off.memory_mapped, 0,
             "memory_mapped:false must map to 0"
@@ -2271,13 +2283,13 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_memory_mapped_off_in_webassembly() {
         let omitted = serde_json::json!({"index_path": "target/scratch/idx"});
-        let (bt2, _c) = build_config(&omitted, false).unwrap();
+        let (bt2, _c) = build_config(&omitted).unwrap();
         assert_eq!(bt2.memory_mapped, 0);
         let off = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": false});
-        let (bt2, _c) = build_config(&off, false).unwrap();
+        let (bt2, _c) = build_config(&off).unwrap();
         assert_eq!(bt2.memory_mapped, 0);
         let on = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": true});
-        let Err(err) = build_config(&on, false) else {
+        let Err(err) = build_config(&on) else {
             panic!("memory_mapped=true accepted");
         };
         assert!(
@@ -2301,7 +2313,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "no_exact_upfront": true,
             "no_1mm_upfront": true,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert!(!bt2.lowseeds.is_null(), "lowseeds should be set");
         assert_eq!(
             unsafe { CStr::from_ptr(bt2.lowseeds) }.to_str().unwrap(),
@@ -2310,11 +2322,8 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         assert_eq!(bt2.no_exact_upfront, 1);
         assert_eq!(bt2.no_1mm_upfront, 1);
         // Defaults when absent.
-        let (bt2d, _c) = build_config(
-            &serde_json::json!({"index_path": "target/scratch/idx"}),
-            false,
-        )
-        .unwrap();
+        let (bt2d, _c) =
+            build_config(&serde_json::json!({"index_path": "target/scratch/idx"})).unwrap();
         assert!(bt2d.lowseeds.is_null());
         assert_eq!(bt2d.no_exact_upfront, 0);
         assert_eq!(bt2d.no_1mm_upfront, 0);
@@ -2331,7 +2340,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "no_exact_upfront": true,
             "no_1mm_upfront": true,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.deterministic_seeds, 1);
         assert_eq!(bt2.report_all, 1);
     }
@@ -2344,7 +2353,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "index_path": "target/scratch/idx",
             "deterministic_seeds": true,
         });
-        let err = build_config(&config_json, false).err().unwrap();
+        let err = build_config(&config_json).err().unwrap();
         assert!(
             err.contains("deterministic_seeds")
                 && err.contains("report_all")
@@ -2365,7 +2374,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "no_1mm_upfront": true,
             "k": 5,
         });
-        let err = build_config(&config_json, false).err().unwrap();
+        let err = build_config(&config_json).err().unwrap();
         assert!(
             err.contains("deterministic_seeds") && err.contains("k"),
             "expected k-incompatibility error, got: {err}"
@@ -2380,7 +2389,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "mismatch_penalty": 3,
             "mismatch_penalty_min": 5,
         });
-        assert!(build_config(&config_json, false).is_err());
+        assert!(build_config(&config_json).is_err());
     }
 
     #[test]
@@ -2388,7 +2397,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         // MAX == default MIN (2) is the floor for a lone `mismatch_penalty`.
         let config_json =
             serde_json::json!({"index_path": "target/scratch/idx", "mismatch_penalty": 2});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.mismatch_penalty, 2);
         // MIN left unset stays at the -1 sentinel (C side defaults it to 2).
         assert_eq!(bt2.mismatch_penalty_min, -1);
@@ -2399,7 +2408,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         // MIN alone (below default MAX 6) is valid: eff MAX 6 >= MIN 5.
         let config_json =
             serde_json::json!({"index_path": "target/scratch/idx", "mismatch_penalty_min": 5});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.mismatch_penalty_min, 5);
         assert_eq!(bt2.mismatch_penalty, -1);
     }

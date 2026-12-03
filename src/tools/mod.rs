@@ -219,6 +219,13 @@ pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Optio
     config_knob(config, name, "a number", serde_json::Value::as_f64)
 }
 
+pub(crate) fn config_array<'a>(
+    config: &'a serde_json::Value,
+    name: &str,
+) -> Result<Option<&'a Vec<serde_json::Value>>, String> {
+    config_knob(config, name, "an array", serde_json::Value::as_array)
+}
+
 /// A JSON integer, signed or unsigned (`i128` holds both ranges).
 fn json_integer(v: &serde_json::Value) -> Option<i128> {
     v.as_number()?.as_i128()

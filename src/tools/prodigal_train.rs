@@ -241,6 +241,17 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
+    /// Every knob is parsed strictly, before the input is read.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = |c: &serde_json::Value| ProdigalTrainTool.execute(c, vec![]).map(|_| ());
+        crate::test_util::assert_config_strict(
+            &ProdigalTrainTool.describe(),
+            serde_json::json!({"training_path": "/nonexistent/model.bin"}),
+            &[&execute],
+        );
+    }
+
     /// macOS training writes different bytes, with the same settings and
     /// genes: seen on ARM64, and Intel macOS is unchecked
     /// (ext/prodigal/docs/testing.md).

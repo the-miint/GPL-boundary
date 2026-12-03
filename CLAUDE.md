@@ -376,6 +376,11 @@ thread.
   1-based, counted across the request's record batches (`input row 3: null
   name`). The input helpers in `src/tools/mod.rs` (`utf8_column`,
   `non_null`, `c_strings`) give the messages.
+- **Config knobs are parsed strictly**, before the input is read: a knob
+  the tool's `--describe` does not list, a value of the wrong JSON type and
+  an integer out of range are errors naming the knob; a missing or null
+  knob takes its default (`config_knobs_known` and the `config_*` readers
+  in `src/tools/mod.rs`).
 - **Tool registration**: tools self-register via `inventory::submit!`. No
   manual dispatch match arms. Duplicate names are caught at startup.
 - **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,
@@ -680,9 +685,7 @@ The `result` JSON carries `n_genes`, `n_sequences` and, in single-genome
 mode, `model` (`translation_table`, `uses_sd`, `gc_content`,
 `start_weight`), as `prodigal-train` reports it.
 
-**Prodigal config knobs** (`describe_version=5`; parsed strictly: an
-unknown knob, a wrong JSON type or an integer outside C int is an error;
-null means the default):
+**Prodigal config knobs** (`describe_version=5`):
 
 | Knob | Type | Default | Notes |
 |---|---|---|---|

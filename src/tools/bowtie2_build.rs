@@ -5,8 +5,9 @@ use std::os::raw::{c_char, c_int, c_void};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    config_cint, config_i64, holds_nul, non_null, thread_count, utf8_column, ConfigParam,
-    FieldDescription, GplTool, ToolDescription, ToolOutput, ToolRegistration,
+    config_bool, config_cint, config_i64, config_knobs_known, config_str, holds_nul, non_null,
+    thread_count, utf8_column, ConfigParam, FieldDescription, GplTool, ToolDescription, ToolOutput,
+    ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -310,19 +311,18 @@ impl GplTool for Bowtie2BuildTool {
         config: &serde_json::Value,
         batches: Vec<RecordBatch>,
     ) -> Result<ToolOutput, String> {
-        let index_path = (config.get("index_path").and_then(|v| v.as_str()))
+        config_knobs_known(config, &self.describe().config_params)?;
+        let index_path = config_str(config, "index_path")?
             .ok_or("index_path is required (output basename for .bt2 files)")?
             .to_string();
 
-        let verbose = config
-            .get("verbose")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let verbose = config_bool(config, "verbose")?.unwrap_or(false);
         let nthreads = (config_cint(config, "nthreads")?)
             .map(|n| thread_count("nthreads", n, HAS_THREADS))
             .transpose()?;
         let seed = config_i64(config, "seed")?;
         let offrate = config_cint(config, "offrate")?;
+        let packed = config_bool(config, "packed")?;
 
         let input = read_input(&batches)?;
         // Copied out: release the batches before the build
@@ -374,7 +374,7 @@ impl GplTool for Bowtie2BuildTool {
             if let Some(v) = offrate {
                 bt2.offrate = v;
             }
-            if let Some(v) = config.get("packed").and_then(|v| v.as_bool()) {
+            if let Some(v) = packed {
                 bt2.packed = if v { 1 } else { 0 };
             }
 
@@ -461,6 +461,17 @@ mod tests {
     use arrow::record_batch::RecordBatch;
     use sha2::Digest;
     use std::sync::Arc;
+
+    /// Every knob is parsed strictly, before the input is read.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = |c: &serde_json::Value| Bowtie2BuildTool.execute(c, vec![]).map(|_| ());
+        crate::test_util::assert_config_strict(
+            &Bowtie2BuildTool.describe(),
+            serde_json::json!({"index_path": "/nonexistent/index"}),
+            &[&execute],
+        );
+    }
 
     #[test]
     fn test_build_config_struct_abi_size() {

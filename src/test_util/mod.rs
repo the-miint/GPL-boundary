@@ -63,6 +63,56 @@ pub fn assert_outputs_described(desc: &ToolDescription, output: &ToolOutput) {
     }
 }
 
+/// A way of running a tool with a config and no input (`execute`, or opening
+/// its streaming context).
+pub type ConfigRoute<'a> = &'a dyn Fn(&serde_json::Value) -> Result<(), String>;
+
+/// Check that a tool parses its config strictly, on each route in `routes`
+/// (each runs the tool with a config and no input): every knob its
+/// description lists refuses a value of another JSON type, naming the knob;
+/// so does an unknown knob, and a config that is not an object. `base` is a
+/// config the rest of each case starts from (a required knob, for one).
+pub fn assert_config_strict(
+    desc: &ToolDescription,
+    base: serde_json::Value,
+    routes: &[ConfigRoute],
+) {
+    use serde_json::json;
+    let mut cases = Vec::new();
+    for param in &desc.config_params {
+        let wrong = match param.param_type {
+            "boolean" => vec![json!("true"), json!(1)],
+            "integer" => vec![json!("1"), json!(1.5), json!(true)],
+            "number" | "float" => vec![json!("1"), json!(true)],
+            "string" => vec![json!(1), json!(true)],
+            "array" => vec![json!("x"), json!(1)],
+            other => panic!("{}: no wrong values for type {other:?}", param.name),
+        };
+        for value in wrong {
+            let mut config = base.clone();
+            config[param.name] = value;
+            cases.push((config, format!("{} must be", param.name)));
+        }
+    }
+    let mut unknown = base.clone();
+    unknown["no_such_knob"] = json!(1);
+    cases.push((unknown, "unknown config knob \"no_such_knob\"".to_string()));
+    cases.push((json!(["seed"]), "config must be a JSON object".to_string()));
+
+    for (route, run) in routes.iter().enumerate() {
+        for (config, wanted) in &cases {
+            match run(config) {
+                Ok(()) => panic!("{} route {route}: {config} accepted", desc.name),
+                Err(err) => assert!(
+                    err.contains(wanted.as_str()),
+                    "{} route {route}: {config}: wanted {wanted:?}, got {err:?}",
+                    desc.name
+                ),
+            }
+        }
+    }
+}
+
 /// A column of an output batch, by name.
 pub fn column<'a, T: 'static>(batch: &'a RecordBatch, name: &str) -> &'a T {
     let col = batch

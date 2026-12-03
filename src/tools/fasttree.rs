@@ -2,8 +2,9 @@
 //! and returns the SOA tree as a record batch.
 
 use crate::tools::{
-    c_strings, checked_cint, non_null, thread_count, utf8_column, ConfigParam, FieldDescription,
-    GplTool, OutputDescription, ToolDescription, ToolOutput,
+    c_strings, checked_cint, config_array, config_bool, config_f64, config_i64, config_knobs_known,
+    config_str, non_null, thread_count, utf8_column, ConfigParam, FieldDescription, GplTool,
+    OutputDescription, ToolDescription, ToolOutput,
 };
 use arrow::array::{
     BooleanArray, Float64Builder, Int32Array, Int64Array, Int64Builder, StringArray,
@@ -254,23 +255,21 @@ fn apply_json_to_config(
     config: &serde_json::Value,
     ft_config: &mut FastTreeConfig,
 ) -> Result<(), String> {
+    config_knobs_known(config, &FastTreeTool.describe().config_params)?;
+
     // seq_type
-    ft_config.seq_type = match config.get("seq_type").and_then(|v| v.as_str()) {
+    ft_config.seq_type = match config_str(config, "seq_type")? {
         Some("nucleotide") => 2,
         Some("protein") => 1,
         Some("auto") | None => 0,
         Some(other) => return Err(format!("invalid seq_type: {other:?}")),
     };
 
-    if let Some(seed) = config.get("seed").and_then(|v| v.as_i64()) {
+    if let Some(seed) = config_i64(config, "seed")? {
         ft_config.seed = seed;
     }
 
-    if config
-        .get("verbose")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if config_bool(config, "verbose")?.unwrap_or(false) {
         ft_config.log_callback = Some(stderr_log_callback);
     }
 
@@ -278,11 +277,8 @@ fn apply_json_to_config(
     // Conflict check runs first so users hitting both errors at once see
     // the more useful message. (`{nosupport: true, bootstrap: -1}` would
     // otherwise mask the conflict behind a range error.)
-    let bootstrap = config.get("bootstrap").and_then(|v| v.as_i64());
-    let nosupport = config
-        .get("nosupport")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let bootstrap = config_i64(config, "bootstrap")?;
+    let nosupport = config_bool(config, "nosupport")?.unwrap_or(false);
     if let Some(b) = bootstrap {
         if nosupport && b != 0 {
             return Err(format!(
@@ -300,8 +296,8 @@ fn apply_json_to_config(
     }
 
     // pseudo + pseudo_weight
-    let pseudo = config.get("pseudo").and_then(|v| v.as_bool());
-    let pseudo_weight = config.get("pseudo_weight").and_then(|v| v.as_f64());
+    let pseudo = config_bool(config, "pseudo")?;
+    let pseudo_weight = config_f64(config, "pseudo_weight")?;
     if let Some(w) = pseudo_weight {
         if pseudo != Some(true) {
             return Err(format!(
@@ -327,7 +323,7 @@ fn apply_json_to_config(
     // The CLI's `-fastest` clamps `nni_rounds = min(nni_rounds, 2)`;
     // see the `fastest` block below for the explicit conflict the JSON
     // adapter rejects in lieu of replicating that clamp.
-    if let Some(v) = config.get("nni").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "nni")? {
         if v < 0 {
             return Err(format!(
                 "nni must be >= 0 (got {v}); omit the field to use the C library's auto default"
@@ -337,7 +333,7 @@ fn apply_json_to_config(
     }
 
     // spr
-    if let Some(v) = config.get("spr").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "spr")? {
         if v < 0 {
             return Err(format!("spr must be >= 0 (got {v})"));
         }
@@ -345,11 +341,8 @@ fn apply_json_to_config(
     }
 
     // mlnni + noml
-    let mlnni = config.get("mlnni").and_then(|v| v.as_i64());
-    let noml = config
-        .get("noml")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let mlnni = config_i64(config, "mlnni")?;
+    let noml = config_bool(config, "noml")?.unwrap_or(false);
     if let Some(v) = mlnni {
         if v < 0 {
             return Err(format!(
@@ -369,7 +362,7 @@ fn apply_json_to_config(
     }
 
     // mlacc
-    if let Some(v) = config.get("mlacc").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "mlacc")? {
         if v < 1 {
             return Err(format!("mlacc must be >= 1 (got {v})"));
         }
@@ -377,7 +370,7 @@ fn apply_json_to_config(
     }
 
     // cat
-    if let Some(v) = config.get("cat").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "cat")? {
         if v < 1 {
             return Err(format!("cat must be >= 1 (got {v})"));
         }
@@ -390,7 +383,7 @@ fn apply_json_to_config(
     // environment. We override to 1 unless the caller explicitly opts
     // in — single-thread is deterministic, multi-thread is not.
     // A WebAssembly build has no OpenMP (build.rs), so it has one thread.
-    let threads = config.get("threads").and_then(|v| v.as_i64()).unwrap_or(1);
+    let threads = config_i64(config, "threads")?.unwrap_or(1);
     let has_threads = !cfg!(target_os = "emscripten");
     ft_config.n_threads = thread_count("threads", checked_cint("threads", threads)?, has_threads)?;
 
@@ -398,7 +391,7 @@ fn apply_json_to_config(
     // Resolve the model string before consulting GTR arrays so a single
     // pass can validate cross-knob constraints. `seq_type` was set above;
     // 1 = protein, 2 = nucleotide, 0 = auto.
-    let model_str = config.get("model").and_then(|v| v.as_str());
+    let model_str = config_str(config, "model")?;
     let model_value: c_int = match model_str {
         None | Some("auto") => 0,
         Some("jtt") => 1,
@@ -431,17 +424,14 @@ fn apply_json_to_config(
     }
     ft_config.model = model_value;
 
-    let gtrrates = config.get("gtrrates");
-    let gtrfreq = config.get("gtrfreq");
+    let gtrrates = config_array(config, "gtrrates")?;
+    let gtrfreq = config_array(config, "gtrfreq")?;
     if (gtrrates.is_some() || gtrfreq.is_some()) && model_value != 5 {
         return Err(
             "config conflict: gtrrates/gtrfreq are only valid with model=\"gtr\"".to_string(),
         );
     }
-    if let Some(rates) = gtrrates {
-        let arr = rates.as_array().ok_or_else(|| {
-            "gtrrates must be a JSON array of 6 numbers [ac, ag, at, cg, ct, gt]".to_string()
-        })?;
+    if let Some(arr) = gtrrates {
         if arr.len() != 6 {
             return Err(format!(
                 "gtrrates must have exactly 6 entries (got {})",
@@ -459,10 +449,7 @@ fn apply_json_to_config(
         }
         ft_config.gtr_from_alignment = 0;
     }
-    if let Some(freq) = gtrfreq {
-        let arr = freq
-            .as_array()
-            .ok_or_else(|| "gtrfreq must be a JSON array of 4 numbers [A, C, G, T]".to_string())?;
+    if let Some(arr) = gtrfreq {
         if arr.len() != 4 {
             return Err(format!(
                 "gtrfreq must have exactly 4 entries (got {})",
@@ -489,7 +476,8 @@ fn apply_json_to_config(
     // by zeroing `use_top_hits`, which the C library uses to derive
     // `tophitsMult`. Knob 4 (top/notop/topm) will reject the explicit
     // `slow + top` conflict at that layer.
-    if let Some(b) = config.get("slow").and_then(|v| v.as_bool()) {
+    let slow = config_bool(config, "slow")?;
+    if let Some(b) = slow {
         ft_config.slow = i32::from(b);
         if b {
             ft_config.use_top_hits = 0;
@@ -497,8 +485,8 @@ fn apply_json_to_config(
     }
 
     // bionj + nj
-    let bionj = config.get("bionj").and_then(|v| v.as_bool());
-    let nj = config.get("nj").and_then(|v| v.as_bool());
+    let bionj = config_bool(config, "bionj")?;
+    let nj = config_bool(config, "nj")?;
     if bionj == Some(true) && nj == Some(true) {
         return Err(
             "config conflict: bionj=true and nj=true are mutually exclusive \
@@ -521,16 +509,10 @@ fn apply_json_to_config(
     // here we surface the explicit user-level conflicts so callers
     // get a clear error instead of either an assertion failure (the
     // raw C library on `slow + top_hits_mult > 0`) or silent override.
-    let top = config.get("top").and_then(|v| v.as_bool());
-    let notop = config
-        .get("notop")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let topm = config.get("topm").and_then(|v| v.as_f64());
-    let slow_set = config
-        .get("slow")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let top = config_bool(config, "top")?;
+    let notop = config_bool(config, "notop")?.unwrap_or(false);
+    let topm = config_f64(config, "topm")?;
+    let slow_set = slow.unwrap_or(false);
 
     if top == Some(true) && notop {
         return Err("config conflict: top=true and notop=true are mutually exclusive".to_string());
@@ -561,12 +543,12 @@ fn apply_json_to_config(
     }
 
     // quote
-    if let Some(b) = config.get("quote").and_then(|v| v.as_bool()) {
+    if let Some(b) = config_bool(config, "quote")? {
         ft_config.quote_names = i32::from(b);
     }
 
     // gamma
-    if let Some(b) = config.get("gamma").and_then(|v| v.as_bool()) {
+    if let Some(b) = config_bool(config, "gamma")? {
         // FastTree fits the gamma model after ML NNI, over its rate
         // categories; with ML NNI off or one category it reports -1, as
         // when gamma is off.
@@ -598,7 +580,7 @@ fn apply_json_to_config(
     // `FastTree -fastest`, which is not what callers expect. Reject
     // explicitly until the upstream API catches up; `fastest=false`
     // is accepted as a no-op (matches the C default).
-    if let Some(true) = config.get("fastest").and_then(|v| v.as_bool()) {
+    if let Some(true) = config_bool(config, "fastest")? {
         return Err(
             "fastest=true is not yet supported: the ext/fasttree library API exposes \
              only a subset of the CLI's -fastest flag (missing tophitsRefresh and \
@@ -992,6 +974,12 @@ impl GplTool for FastTreeTool {
         config: &serde_json::Value,
         input: Vec<RecordBatch>,
     ) -> Result<ToolOutput, String> {
+        // The config first, so a bad knob is refused whatever the input.
+        // SAFETY: `fasttree_config_init` fills a plain struct of values.
+        let mut ft_config: FastTreeConfig = unsafe { std::mem::zeroed() };
+        unsafe { fasttree_config_init(&mut ft_config) };
+        apply_json_to_config(config, &mut ft_config)?;
+
         let (names, sequences) = Self::read_input(&input)?;
         // Copied out: release the input before the build
         drop(input);
@@ -1013,10 +1001,6 @@ impl GplTool for FastTreeTool {
         let c_seq_ptrs: Vec<*const c_char> = c_seqs.iter().map(|s| s.as_ptr()).collect();
 
         unsafe {
-            let mut ft_config: FastTreeConfig = std::mem::zeroed();
-            fasttree_config_init(&mut ft_config);
-            apply_json_to_config(config, &mut ft_config)?;
-
             let ctx = fasttree_create(&ft_config);
             if ctx.is_null() {
                 return Err("Failed to create fasttree context (out of memory)".to_string());
@@ -1180,6 +1164,17 @@ mod tests {
     };
     use arrow::array::{Array, Float64Array};
     use std::ffi::CString;
+
+    /// Every knob is parsed strictly, before the input is read.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = |c: &serde_json::Value| FastTreeTool.execute(c, vec![]).map(|_| ());
+        crate::test_util::assert_config_strict(
+            &FastTreeTool.describe(),
+            serde_json::json!({}),
+            &[&execute],
+        );
+    }
 
     // Test-only FFI binding for `fasttree_tree_soa_to_newick`.
     // Used by parity tests to serialize a library-built SOA tree into the
