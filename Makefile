@@ -22,20 +22,21 @@ clippy:
 	cargo clippy --all-targets -- -D warnings
 
 # Each tool family built alone (its cargo feature): every target compiles and
-# lints clean, and the family's tool tests pass. The front end's tests use
-# tools from every family, so they run in the default build only.
+# lints clean, and the family's tool tests and the WebAssembly module's tests
+# pass. The front end's tests use tools from every family, so they run in the
+# default build only.
 FAMILIES := prodigal fasttree bowtie2
 
 check-features:
 	@for f in $(FAMILIES); do \
 		echo "== $$f"; \
 		cargo clippy --all-targets --no-default-features --features $$f -- -D warnings || exit 1; \
-		cargo test --bin gpl-boundary --no-default-features --features $$f tools:: || exit 1; \
+		cargo test --bin gpl-boundary --no-default-features --features $$f -- tools:: module:: || exit 1; \
 	done
 
-# Each tool family's unit tests built for wasm32-unknown-emscripten and run
-# under node. Needs emsdk's emcc on PATH and the pinned Rust toolchain (see
-# scripts/check-wasm.sh).
+# Each variant's unit tests built for wasm32-unknown-emscripten and run under
+# node, then its module built and called from node. Needs emsdk's emcc on
+# PATH, node and the pinned Rust toolchain (see scripts/wasm-env.sh).
 WASM_VARIANTS := prodigal fasttree bowtie2 bowtie2-threads
 
 check-wasm:

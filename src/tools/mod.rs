@@ -436,6 +436,15 @@ impl Runner {
     }
 }
 
+/// A panic's message, when it has one.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(no message)")
+}
+
 /// The runner for the tool named `tool` under `config`, and the tool's
 /// schema_version. The error response names an unknown tool, or a
 /// streaming context that cannot be made (e.g. a bowtie2 index not found),

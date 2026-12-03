@@ -81,7 +81,7 @@ jobs:
       matrix:
         variant: [prodigal, fasttree, bowtie2, bowtie2-threads]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -100,7 +100,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.variant }}
-          workspaces: ". -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}"
+          workspaces: |
+            . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}
+            . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-module-threads' || 'target/wasm-module' }}
       - run: scripts/check-wasm.sh ${{ matrix.variant }}
 
   fmt:

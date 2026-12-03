@@ -18,7 +18,7 @@ The reference integration is FastTree (`ext/fasttree/`, `build.rs`,
 | `build.rs` | Add `build_<tool>()` function, call it from `main()` when the feature is on (`feature_enabled`); call `emscripten_flags` on its `cc::Build`, and branch for emscripten where the library needs it |
 | `src/tools/<tool>.rs` | **New file**: FFI bindings, Arrow schemas, `GplTool` impl, tests |
 | `src/tools/mod.rs` | Add `#[cfg(feature = "<family>")] pub mod <tool>;` and the tool's `describe_version` landmark |
-| `Makefile`, `scripts/check-wasm.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
+| `Makefile`, `scripts/wasm-env.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
 
 You do **not** need to modify `main.rs`, `daemon.rs`, `protocol.rs`, `frontend.rs`,
 `arrow_ipc.rs` or `shm.rs`, nor `Cargo.toml`'s dependencies unless the tool

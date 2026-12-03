@@ -39,7 +39,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::frontend;
 use crate::protocol::{BatchRequest, Response};
 use crate::shm;
-use crate::tools::{self, Runner};
+use crate::tools::{self, panic_message, Runner};
 
 /// Channel the coordinator listens on for completed batch responses. Every
 /// `Worker` impl is constructed with a clone of this sender. The coordinator
@@ -247,15 +247,6 @@ fn worker_thread_main(
     // Drop the runner here so a streaming context's C `destroy` runs on
     // this worker thread, not on whoever happens to drop the slot.
     drop(runner);
-}
-
-/// A panic's message, when it has one.
-fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
-    payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-        .unwrap_or("(no message)")
 }
 
 impl Worker for InProcessSlot {

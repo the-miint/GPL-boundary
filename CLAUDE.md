@@ -21,8 +21,9 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   macOS (not `/dev/shm` file paths, which are Linux-only)
 - **WebAssembly**: the tools build for `wasm32-unknown-emscripten`, without
   the daemon (it needs POSIX shared memory and worker processes), and their
-  unit tests run under node (see "WebAssembly" under "Build"). The binary
-  there is a stub; this repository builds no module for a WebAssembly host.
+  unit tests run under node (see "WebAssembly" under "Build"). There the
+  binary is a module, which a JavaScript host loads and calls through its
+  exports (`src/module/`).
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -199,7 +200,7 @@ cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
 make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
-make check-wasm      # each family's unit tests for wasm32-unknown-emscripten, run under node
+make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module, under node
 make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
 
@@ -215,26 +216,36 @@ in `default`): a build with one compiles and registers only that family.
 
 ### WebAssembly
 
-`scripts/check-wasm.sh <variant>` builds a family's unit tests for
-`wasm32-unknown-emscripten` and runs them under node; `make check-wasm` runs
-every variant, and CI's `wasm` job runs each. There is a variant per tool
-family, and `bowtie2-threads` (bowtie2 with WebAssembly threads: the
-`atomics` and `bulk-memory` target features). The toolchain is miint's: the
-script pins emsdk (`source <emsdk>/emsdk_env.sh` first), Rust (with
-`rust-src` and the target; std is rebuilt with `-Zbuild-std` under
-`RUSTC_BOOTSTRAP=1`, with WebAssembly exceptions) and node, and checks each.
-`tests/shell/check_build_lanes.sh` holds `make check-features`, `make
-check-wasm` and CI's matrix and pins to the families and the script.
+`scripts/check-wasm.sh <variant>` builds a variant's unit tests for
+`wasm32-unknown-emscripten` and runs them under node, then builds its module
+(`scripts/build-wasm.sh <variant>`, into `target/wasm-dist/<variant>/`) and
+runs the JavaScript tests in `wasm/test/` on it, under node; `make
+check-wasm` runs every variant, and CI's `wasm` job runs each. There is a
+variant per tool family, and `bowtie2-threads` (bowtie2 with WebAssembly
+threads: the `atomics` and `bulk-memory` target features). The toolchain is
+miint's: `scripts/wasm-env.sh`, which both scripts source, pins emsdk
+(`source <emsdk>/emsdk_env.sh` first), Rust (with `rust-src` and the target;
+std is rebuilt with `-Zbuild-std` under `RUSTC_BOOTSTRAP=1`, with
+WebAssembly exceptions) and node, and checks each; it refuses a `RUSTFLAGS`
+or `CARGO_ENCODED_RUSTFLAGS` in the environment, which would replace the
+target's flags. `tests/shell/check_build_lanes.sh` holds `make
+check-features`, `make check-wasm` and CI's matrix and pins to the families
+and `wasm-env.sh`, and the exports `build-wasm.sh` links and
+`wasm/test/module.mjs` checks to those `src/module/exports.rs` defines.
 
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
-  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack,
-  a growable heap, `-pthread` with `atomics`). Test-only flags (NODERAWFS,
-  EXIT_RUNTIME, the `timeout` runner) stay in the script.
+  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack
+  below static data, where an overflow traps, a growable heap, `-pthread`
+  with `atomics`). The module's own link flags (a factory, its exports, no
+  `main`, `wasmMemory` and `FS` for the host) are in `build-wasm.sh`;
+  test-only flags (NODERAWFS, EXIT_RUNTIME, the `timeout` runner) in
+  `check-wasm.sh`.
 - The native front end (`daemon.rs`, `frontend.rs`, `registry.rs`,
   `rusage.rs`, `shm.rs`, `workers.rs`, `arrow_ipc`'s shared-memory half,
-  `test_util::shm`) is `#[cfg(not(target_os = "emscripten"))]`; `main` is a
-  stub there.
+  `test_util::shm`) is `#[cfg(not(target_os = "emscripten"))]`. There the
+  module (`src/module/`, built natively too, for its tests) answers the
+  host's calls, and `main` is not run.
 - A knob the build cannot honour is refused, naming it: FastTree `threads`
   above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics`, bowtie2
   `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false there and
@@ -249,7 +260,9 @@ check-wasm` and CI's matrix and pins to the families and the script.
 
 ```
 src/
-  main.rs            # Entry point: the module list; runs the daemon (a stub on WebAssembly)
+  main.rs            # Entry point: the module list; runs the daemon (not run on WebAssembly)
+  module/            # WebAssembly module (emscripten and tests only): mod.rs answers requests,
+                     # exports.rs is the C ABI a JavaScript host calls
   daemon.rs          # Native daemon: CLI flags, stdin JSON dispatch, --worker mode, shm deregister
   frontend.rs        # Native front end: input segment → tool → output segments (respond)
   arrow_ipc.rs       # Arrow IPC over shm: map_shm + decode_stream (read), ShmWriter/ShmOutputs (write)
@@ -281,7 +294,8 @@ tests/
   subprocess.rs      # Integration tests: subprocess-worker dispatch (bowtie2-align)
   metrics.rs         # Integration tests: the opt-in metrics object
   shell/             # Shell tests for the review tooling and the build lanes (make test-scripts)
-scripts/             # Developer and CI scripts
+scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check-wasm.sh, build-wasm.sh)
+wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
   agents/gpl-boundary-reviewer.md  # The reviewer's rules

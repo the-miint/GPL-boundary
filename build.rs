@@ -48,10 +48,13 @@ fn emscripten_flags(build: &mut cc::Build) {
 
 /// Link flags every emscripten link of this crate needs: an 8 MB stack
 /// (emscripten's default of 64 KB is too small for these libraries; Prodigal's
-/// training.c has a 558 KB frame), a heap that grows on demand and, in a
-/// build with threads, `-pthread`.
+/// training.c has a 558 KB frame), placed below static data, where an
+/// overflow traps (emscripten places it there only in a build without
+/// optimizations; above static data an overflow overwrites it); a heap
+/// that grows on demand; and, in a build with threads, `-pthread`.
 fn link_emscripten() {
     println!("cargo:rustc-link-arg=-sSTACK_SIZE=8MB");
+    println!("cargo:rustc-link-arg=-Wl,--stack-first");
     println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
     if has_atomics() {
         println!("cargo:rustc-link-arg=-pthread");

@@ -1,0 +1,88 @@
+# The WebAssembly build's toolchain and variants, sourced by
+# scripts/check-wasm.sh (the tests) and scripts/build-wasm.sh (the module):
+#
+#   . scripts/wasm-env.sh <variant>
+#
+# It checks the toolchain against the pins below, refuses an unknown variant,
+# and sets, for the variant:
+#   features      the cargo feature (the tool family) the variant builds
+#   threads       "yes" for a variant with WebAssembly threads, else empty
+#   suffix        "-threads" for such a variant, else empty: a variant with
+#                 threads builds std with other target features, so it has
+#                 target directories of its own
+#   wasm_rustflags
+#                 the rustc flags every build of the variant needs, for
+#                 CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS
+# and exports RUSTC_BOOTSTRAP=1: std is rebuilt with WebAssembly exceptions
+# (-Zbuild-std), which a stable toolchain allows only with it.
+#
+# Needs on PATH, at the versions pinned below: emcc from emsdk (source
+# <emsdk>/emsdk_env.sh first), node, and rustup with the Rust toolchain, its
+# rust-src component and the wasm32-unknown-emscripten target. These are the
+# pins of miint's own WebAssembly build; when miint moves one, it moves here
+# (and in CI's wasm job: tests/shell/check_build_lanes.sh).
+
+EMSDK_VERSION=6.0.9
+RUST_TOOLCHAIN=1.96.0
+NODE_MIN_MAJOR=22
+NODE_MIN_MINOR=12
+TARGET=wasm32-unknown-emscripten
+VARIANTS="prodigal fasttree bowtie2 bowtie2-threads"
+
+die() {
+    echo "${0##*/}: $*" >&2
+    exit 1
+}
+
+variant=${1:-}
+case " $VARIANTS " in
+    *" $variant "*) ;;
+    *) die "usage: $0 <$(echo "$VARIANTS" | tr ' ' '|')>" ;;
+esac
+features=$variant
+threads=
+suffix=
+if [ "$variant" = bowtie2-threads ]; then
+    features=bowtie2
+    threads=yes
+    suffix=-threads
+fi
+
+# Either of these, even empty, replaces the target's flags below.
+if [ -n "${RUSTFLAGS+set}" ] || [ -n "${CARGO_ENCODED_RUSTFLAGS+set}" ]; then
+    die "unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: cargo would use them instead of the target's flags"
+fi
+
+# The toolchain, as pinned
+command -v emcc >/dev/null || die "emcc not on PATH: source <emsdk>/emsdk_env.sh (emsdk $EMSDK_VERSION)"
+emcc_version=$(emcc --version | head -n 1)
+case "$emcc_version" in
+    *" $EMSDK_VERSION "*) ;;
+    *) die "emcc is not emsdk $EMSDK_VERSION: $emcc_version" ;;
+esac
+command -v rustup >/dev/null || die "rustup not on PATH"
+rustup run "$RUST_TOOLCHAIN" rustc --version >/dev/null 2>&1 ||
+    die "Rust $RUST_TOOLCHAIN not installed: rustup toolchain install $RUST_TOOLCHAIN"
+# Captured first: `grep -q` stops reading at its match, and rustup writing on
+# into the closed pipe would then fail the pipeline (pipefail).
+components=$(rustup +"$RUST_TOOLCHAIN" component list --installed)
+printf '%s\n' "$components" | grep -qx 'rust-src' ||
+    die "rust-src missing: rustup +$RUST_TOOLCHAIN component add rust-src"
+targets=$(rustup +"$RUST_TOOLCHAIN" target list --installed)
+printf '%s\n' "$targets" | grep -qx "$TARGET" ||
+    die "$TARGET missing: rustup +$RUST_TOOLCHAIN target add $TARGET"
+command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
+node_version=$(node -p 'process.versions.node')
+node_major=${node_version%%.*}
+node_minor=${node_version#*.}
+node_minor=${node_minor%%.*}
+if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
+    { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
+    die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
+fi
+
+export RUSTC_BOOTSTRAP=1
+wasm_rustflags="-Zemscripten-wasm-eh -Dwarnings"
+if [ -n "$threads" ]; then
+    wasm_rustflags="$wasm_rustflags -Ctarget-feature=+atomics,+bulk-memory"
+fi
