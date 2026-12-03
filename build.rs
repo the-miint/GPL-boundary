@@ -280,6 +280,13 @@ fn build_prodigal() {
 fn build_bowtie2() {
     let dir = PathBuf::from("ext/bowtie2");
 
+    // The library has no version function; the submodule keeps its version in
+    // a file. The C++ build and the adapters both take it from there.
+    let version =
+        std::fs::read_to_string(dir.join("BOWTIE2_VERSION")).expect("read BOWTIE2_VERSION");
+    let version = version.trim();
+    println!("cargo:rustc-env=BOWTIE2_VERSION={version}");
+
     // SEARCH_CPPS from CMakeLists.txt (32 files)
     let search_files: Vec<PathBuf> = [
         "qual.cpp",
@@ -381,8 +388,8 @@ fn build_bowtie2() {
         .define("NDEBUG", None)
         .define("NO_SPINLOCK", None)
         .define("WITH_QUEUELOCK", Some("1"))
-        // Stub version/build strings (only used in guarded showVersion paths)
-        .define("BOWTIE2_VERSION", Some("\"2.5.5\""))
+        // Version and stub build strings (only used in guarded showVersion paths)
+        .define("BOWTIE2_VERSION", Some(format!("\"{version}\"").as_str()))
         .define("BUILD_HOST", Some("\"embedded\""))
         .define("BUILD_TIME", Some("\"embedded\""))
         .define("COMPILER_VERSION", Some("\"embedded\""))
