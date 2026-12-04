@@ -2,7 +2,7 @@
 //! (object keys sorted, recursively), so two configs that differ only in
 //! key order have the same one. Natively the daemon routes each fingerprint
 //! to a worker of its own (`registry`); a WebAssembly module instance serves
-//! one (`module`), and reports it in its string form (`Fingerprint::abi`).
+//! one (`module`), and reports it in its string form (`Fingerprint::json`).
 
 use serde_json::Value;
 

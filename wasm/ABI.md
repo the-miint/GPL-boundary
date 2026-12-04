@@ -62,9 +62,12 @@ decoding them as text.
 
 `gb_call`'s request is `request_len` bytes of JSON at `request`, in a block
 from `gb_alloc`; the host still owns it, and frees it after the call. The
-payload is a block from `gb_alloc`, or null and 0 for none. It is the
-module's from the call on, whatever the reply: the module frees it, and the
-host must not read, write or free it again. Refused, before the request is
+payload is a block from `gb_alloc`, passed with the `len` it was made with
+(the stream fills it), or null and 0 for none: the module reads that many
+bytes as the stream and frees the block with that length, as `gb_dealloc`
+does, so another length is undefined behaviour. It is the module's from
+the call on, whatever the reply: the module frees it, and the host must not
+read, write or free it again. Refused, before the request is
 read: a null pointer with a length, for the request or the payload, and a
 payload pointer with a length of 0 (`gb_alloc` makes no such block; the
 host still owns the block).
@@ -176,10 +179,11 @@ instance that aligns against it. Temporary files go to `/tmp`.
   the tool call, writing its outputs) is that batch's error. If the runner
   was a streaming context, which the panic may have left mid-update, it is
   dropped: the instance is then dead, and that reply and every later batch
-  reply carry `"dead":true`, the batches failing at once, while the other
-  kinds still answer. The panic may also have left the tool's C library
-  state inconsistent: the host discards a dead instance, rather than
-  closing it and using it again. A per-batch runner runs on. A panic
+  reply carry `"dead":true`, every later batch refused at once, whatever
+  its fingerprint and after a `close` too, while the other kinds still
+  answer. The panic may also have left the tool's C library state
+  inconsistent, so the host discards a dead instance. A per-batch runner
+  runs on. A panic
   anywhere else in a call is answered with an error reply
   (`gpl-boundary panicked: …`).
 - **A trap or an exception** ends a call by throwing from the `gb_*` call:

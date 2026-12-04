@@ -28,8 +28,9 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 
-/// A step a host takes. Paths are under the case's root, a directory of
-/// the instance's file system; in a config, `{root}` stands for it.
+/// A step a host takes. A file is named by its path in the case's root, a
+/// directory of the instance's file system, with no directories of its own
+/// (`file`); in a config, `{root}` stands for the root.
 enum Step {
     /// A fresh instance, holding a copy of the files the last one holds
     /// under the root (the first step starts on a fresh instance).
@@ -75,8 +76,20 @@ fn batch(tool: &'static str, config: Value, input: RecordBatch) -> Step {
     }
 }
 
+/// A file's path in the root: a file name, which the root holds directly.
+fn file(path: impl Into<String>) -> String {
+    let path = path.into();
+    assert!(!path.contains('/'), "{path}: a file directly in the root");
+    path
+}
+
+fn write(path: &str, bytes: Vec<u8>) -> Step {
+    let path = file(path);
+    Step::Write { path, bytes }
+}
+
 fn read(path: impl Into<String>) -> Step {
-    Step::Read { path: path.into() }
+    Step::Read { path: file(path) }
 }
 
 impl Case {
@@ -353,10 +366,7 @@ mod prodigal {
         Case {
             name: "prodigal-from-a-model",
             steps: vec![
-                Step::Write {
-                    path: "ref_train.bin".into(),
-                    bytes,
-                },
+                write("ref_train.bin", bytes),
                 batch("prodigal", config.clone(), anthus.clone()),
                 batch("prodigal", config.clone(), anthus.slice(0, 11)),
                 batch("prodigal", config, anthus.slice(11, 11)),

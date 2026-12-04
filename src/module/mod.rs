@@ -88,6 +88,11 @@ struct Bound {
 /// One module instance's state.
 pub struct Module {
     bound: Option<Bound>,
+    /// Set when a panic has left the bound runner without its streaming
+    /// context: the refusal every later batch gets. `close` does not clear
+    /// it, since the panic may have left the tool's C library state
+    /// inconsistent: the host discards the instance.
+    dead: Option<String>,
     /// How a batch's runner is made: `None` for the registered tools'
     /// (`tools::open`); a test gives its own.
     open: Option<Box<Open>>,
@@ -100,6 +105,7 @@ impl Module {
     pub const fn new() -> Self {
         Self {
             bound: None,
+            dead: None,
             open: None,
             output_cap: usize::MAX,
         }
@@ -149,8 +155,9 @@ impl Module {
 
     /// Run one batch: bind the instance to its fingerprint (opening the
     /// runner) or check that it is bound to it, and run the runner on the
-    /// payload. The reply carries the `batch_id`, and `dead` while a panic
-    /// has left the instance's runner without its streaming context.
+    /// payload. The reply carries the `batch_id`, and `dead` once a panic
+    /// has left the instance's runner without its streaming context, after
+    /// which every batch is refused.
     fn batch(&mut self, args: BatchArgs, payload: Option<Block>) -> Reply {
         let BatchArgs {
             tool,
@@ -160,7 +167,11 @@ impl Module {
         let input = payload.map_or_else(|| Buffer::from_vec(Vec::<u8>::new()), Block::into_buffer);
         let cap = self.output_cap;
         let fingerprint = Fingerprint::new(&tool, &config);
-        let (mut reply, outputs) = match self.bind(fingerprint, &tool, &config) {
+        let bound = match &self.dead {
+            Some(error) => Err(error.clone()),
+            None => self.bind(fingerprint, &tool, &config),
+        };
+        let (mut reply, outputs) = match bound {
             Err(error) => (refusal(&error), None),
             Ok(bound) => {
                 let handled = bound.runner.handle(|runner| {
@@ -184,11 +195,13 @@ impl Module {
         if let Some(batch_id) = batch_id {
             reply["batch_id"] = batch_id.into();
         }
-        if self
-            .bound
-            .as_ref()
-            .is_some_and(|bound| bound.runner.is_dead())
-        {
+        if let Some(bound) = self.bound.as_ref().filter(|b| b.runner.is_dead()) {
+            let tool = &bound.fingerprint.tool;
+            self.dead.get_or_insert_with(|| {
+                format!("this instance is dead (a batch of tool '{tool}' panicked): discard it")
+            });
+        }
+        if self.dead.is_some() {
             reply["dead"] = true.into();
         }
         match outputs {
@@ -482,9 +495,8 @@ mod tests {
             Ok((runner, 7))
         };
         Module {
-            bound: None,
             open: Some(Box::new(open)),
-            output_cap: usize::MAX,
+            ..Module::new()
         }
     }
 
@@ -799,8 +811,8 @@ mod tests {
     }
 
     /// A panic in a streaming context's batch drops the context: that
-    /// reply and every later batch reply say `dead`, the batches failing
-    /// fast, while the other kinds answer; `close` clears it.
+    /// reply and every later batch reply say `dead`, the batches refused at
+    /// once, after a `close` too, while the other kinds answer.
     #[test]
     fn test_a_panic_drops_the_streaming_context() {
         let mut module = module();
@@ -815,17 +827,17 @@ mod tests {
             (&first["dead"], &first["batch_id"]),
             (&json!(true), &json!(7))
         );
-        let second = json_of(&module.call(&panics, None));
-        let error = "Tool 'panics' has no streaming context: an earlier batch panicked";
-        assert_eq!(
-            second,
-            json!({"success": false, "error": error, "batch_id": 7, "dead": true})
-        );
-        let other = json_of(&module.call(&batch_request("echo", json!({})), None));
-        assert_eq!(
-            (&other["success"], &other["dead"]),
-            (&json!(false), &json!(true))
-        );
+        // Every later batch is refused, of any fingerprint, after a close
+        // too: the instance is discarded, not reused.
+        let dead = json!({
+            "success": false,
+            "error": "this instance is dead (a batch of tool 'panics' panicked): discard it",
+            "batch_id": 7,
+            "dead": true,
+        });
+        assert_eq!(json_of(&module.call(&panics, None)), dead);
+        let echo = batch_request("echo", json!({}));
+        assert_eq!(json_of(&module.call(&echo, None)), dead);
         assert_eq!(ask(&mut module, json!({"init": {}}))["success"], true);
         let tool = &list_tools()[0];
         assert_eq!(
@@ -840,9 +852,10 @@ mod tests {
             ask(&mut module, json!({"close": {}})),
             json!({"success": true})
         );
-        let after = json_of(&module.call(&batch_request("echo", json!({})), None));
-        assert_eq!(after["success"], true, "{after}");
-        assert!(after.get("dead").is_none());
+        assert_eq!(json_of(&module.call(&echo, None)), dead);
+        let payload = block(&stream(&numbers(3)));
+        assert_eq!(json_of(&module.call(&echo, Some(payload))), dead);
+        assert_eq!(live::blocks(), 0);
     }
 
     /// A per-batch runner holds no state: after a batch panics, the next
