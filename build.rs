@@ -46,7 +46,7 @@ fn emscripten_flags(build: &mut cc::Build) {
     }
 }
 
-/// Link flags every emscripten link of this crate needs: an 8 MB stack
+/// Link flags every emscripten link of this crate needs: an 8 MiB stack
 /// (emscripten's default of 64 KB is too small for these libraries; Prodigal's
 /// training.c has a 558 KB frame), placed below static data, where an
 /// overflow traps (emscripten places it there only in a build without

@@ -89,8 +89,8 @@ struct Bound {
 pub struct Module {
     bound: Option<Bound>,
     /// Set when a panic has left the bound runner without its streaming
-    /// context, or reached the export's backstop (`die`): the refusal every
-    /// later batch gets. `close` does not clear it, since the panic may have
+    /// context, or reached `gb_call`'s catch, outside a batch's guard
+    /// (`die`): the refusal every later batch gets. `close` does not clear it, since the panic may have
     /// left the tool's C library state inconsistent: the host discards the
     /// instance.
     dead: Option<String>,
@@ -157,8 +157,8 @@ impl Module {
     /// Run one batch: bind the instance to its fingerprint (opening the
     /// runner) or check that it is bound to it, and run the runner on the
     /// payload. The reply carries the `batch_id`, and `dead` once a panic
-    /// has left the instance's runner without its streaming context, after
-    /// which every batch is refused.
+    /// has left the instance dead (`die`), after which every batch is
+    /// refused.
     fn batch(&mut self, args: BatchArgs, payload: Option<Block>) -> Reply {
         let BatchArgs {
             tool,
@@ -316,6 +316,14 @@ impl Reply {
         Self::new(refusal(message))
     }
 
+    /// The reply to a request that a panic failed and left the instance
+    /// dead (`Module::die`).
+    pub fn dead(message: &str) -> Self {
+        let mut reply = refusal(message);
+        reply["dead"] = true.into();
+        Self::new(reply)
+    }
+
     /// The reply's JSON, UTF-8.
     pub fn json(&self) -> &[u8] {
         &self.json
@@ -326,9 +334,8 @@ impl Reply {
 mod tests {
     use super::*;
     use crate::arrow_ipc::{decode_stream, encode_stream};
-    use crate::test_util::{PanickingContext, PanicsOnRequest};
+    use crate::test_util::{numbers, PanickingContext, PanicsOnRequest};
     use crate::tools::{list_tools, StreamingContext, ToolOutput};
-    use arrow::array::{ArrayRef, Int64Array};
     use arrow::record_batch::RecordBatch;
     use memory::live;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -349,12 +356,6 @@ mod tests {
         let mut block = Block::alloc(bytes.len()).unwrap();
         block.as_mut_slice().copy_from_slice(bytes);
         block
-    }
-
-    /// A batch of one column, `n`: the integers `0..rows`.
-    pub(super) fn numbers(rows: i64) -> RecordBatch {
-        let column = Arc::new(Int64Array::from_iter_values(0..rows)) as ArrayRef;
-        RecordBatch::try_from_iter([("n", column)]).unwrap()
     }
 
     /// FastTree's input: a simulated alignment of 8 sequences.
@@ -468,14 +469,11 @@ mod tests {
         Runner::Streaming(Box::new(Context { run, dropped }))
     }
 
-    /// A module whose runners are the tests': `echo` for the tool `echo`,
-    /// a context that panics for `panics`, one that refuses every batch for
-    /// `refuses`, a per-batch tool that panics on request for `panicky`; a
-    /// panic for `opening-panics`, and an error for any other. Each
-    /// runner's schema_version is 7. `opens` counts the opens tried, those
-    /// that fail too.
-    /// A streaming context whose batch panics, and whose drop panics too.
-    struct PanicsTwice;
+    /// A streaming context whose batch panics, and whose drop sets
+    /// `dropped`, then panics too.
+    struct PanicsTwice {
+        dropped: Arc<AtomicBool>,
+    }
 
     impl StreamingContext for PanicsTwice {
         fn run_batch(&mut self, _input: Vec<RecordBatch>) -> Result<ToolOutput, String> {
@@ -485,17 +483,28 @@ mod tests {
 
     impl Drop for PanicsTwice {
         fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
             panic!("the test context's drop panics")
         }
     }
 
+    /// A module whose runners are the tests': `echo` for the tool `echo`,
+    /// a context that panics for `panics`, and one whose drop panics as
+    /// well for `panics-twice` (both `echo` and it set `dropped` when
+    /// dropped); one that refuses every batch for `refuses`, a per-batch
+    /// tool that panics on request for `panicky`; a panic for
+    /// `opening-panics`, and an error for any other. Each runner's
+    /// schema_version is 7. `opens` counts the opens tried, those that fail
+    /// too.
     fn test_module(opens: Arc<AtomicUsize>, dropped: Arc<AtomicBool>) -> Module {
         let open = move |tool: &str, _config: &Value| {
             opens.fetch_add(1, Ordering::SeqCst);
             let runner = match tool {
                 "echo" => echo(Arc::default(), Arc::clone(&dropped)),
                 "panics" => Runner::Streaming(Box::new(PanickingContext)),
-                "panics-twice" => Runner::Streaming(Box::new(PanicsTwice)),
+                "panics-twice" => Runner::Streaming(Box::new(PanicsTwice {
+                    dropped: Arc::clone(&dropped),
+                })),
                 "panicky" => Runner::PerBatch(Box::new(PanicsOnRequest)),
                 "refuses" => {
                     let run = |_| Err("the test tool refuses this batch".to_string());
@@ -878,11 +887,16 @@ mod tests {
     /// guarded as the batch is.
     #[test]
     fn test_a_context_whose_drop_panics_leaves_the_instance_dead() {
-        let mut module = module();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut module = test_module(Arc::default(), Arc::clone(&dropped));
         let first = json_of(&module.call(&batch_request("panics-twice", json!({})), None));
         let error = first["error"].as_str().unwrap();
         assert!(error.contains("panicked handling this batch"), "{error}");
         assert_eq!(first["dead"], true, "{first}");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the context was not dropped"
+        );
         assert_eq!(
             ask(&mut module, json!({"close": {}})),
             json!({"success": true})

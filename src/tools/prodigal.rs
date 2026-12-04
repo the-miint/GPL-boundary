@@ -1283,7 +1283,7 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read or the context opened.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| ProdigalTool.execute(c, vec![]).map(|_| ());
+        let execute = crate::test_util::execute_on_refused_input(&ProdigalTool);
         let open = |c: &serde_json::Value| ProdigalTool.create_streaming_context(c).map(|_| ());
         crate::test_util::assert_config_strict(
             &ProdigalTool.describe(),

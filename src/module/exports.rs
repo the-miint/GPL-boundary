@@ -126,7 +126,7 @@ pub unsafe extern "C" fn gb_call(
             // The panic may have left the module, or a tool's state,
             // inconsistent.
             hold.module().die(&why);
-            Reply::error(&why)
+            Reply::dead(&why)
         });
         // Only here: a trap or an exception that ends the call leaves the
         // module held.
@@ -318,7 +318,11 @@ mod tests {
         let reply = call(br#"{"close":{}}"#, ptr::null_mut(), 0);
         assert_eq!(
             reply,
-            serde_json::json!({"success": false, "error": "gpl-boundary panicked: the context's drop panics"})
+            serde_json::json!({
+                "success": false,
+                "error": "gpl-boundary panicked: the context's drop panics",
+                "dead": true,
+            })
         );
         assert_eq!(
             call(br#"{"close":{}}"#, ptr::null_mut(), 0)["success"],

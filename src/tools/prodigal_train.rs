@@ -245,7 +245,7 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| ProdigalTrainTool.execute(c, vec![]).map(|_| ());
+        let execute = crate::test_util::execute_on_refused_input(&ProdigalTrainTool);
         crate::test_util::assert_config_strict(
             &ProdigalTrainTool.describe(),
             serde_json::json!({"training_path": "/nonexistent/model.bin"}),

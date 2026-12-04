@@ -1884,10 +1884,7 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read or the context opened.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| {
-            let input = vec![crate::test_util::unread_input()];
-            Bowtie2AlignTool.execute(c, input).map(|_| ())
-        };
+        let execute = crate::test_util::execute_on_refused_input(&Bowtie2AlignTool);
         let open = |c: &serde_json::Value| Bowtie2AlignTool.create_streaming_context(c).map(|_| ());
         crate::test_util::assert_config_strict(
             &Bowtie2AlignTool.describe(),

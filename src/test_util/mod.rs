@@ -15,7 +15,7 @@
     allow(dead_code)
 )]
 
-use crate::tools::{ToolDescription, ToolOutput};
+use crate::tools::{GplTool, ToolDescription, ToolOutput};
 use arrow::array::Array;
 use arrow::record_batch::RecordBatch;
 
@@ -64,21 +64,28 @@ pub fn assert_outputs_described(desc: &ToolDescription, output: &ToolOutput) {
     }
 }
 
-/// A way of running a tool with a config and no input (`execute`, or opening
-/// its streaming context).
+/// A way of running a tool with a config: `execute`
+/// (`execute_on_refused_input`), or opening its streaming context.
 pub type ConfigRoute<'a> = &'a dyn Fn(&serde_json::Value) -> Result<(), String>;
 
-/// A batch no tool reads (one Int64 column, `n`): a route of
-/// `assert_config_strict` that reads the input passes it, so that a tool
-/// that read its input before its config would refuse the input instead.
-pub fn unread_input() -> RecordBatch {
-    let column = std::sync::Arc::new(arrow::array::Int64Array::from(vec![1]));
+/// A batch of one column, `n`: the integers `0..rows`.
+pub fn numbers(rows: i64) -> RecordBatch {
+    let column = std::sync::Arc::new(arrow::array::Int64Array::from_iter_values(0..rows));
     RecordBatch::try_from_iter([("n", column as arrow::array::ArrayRef)]).unwrap()
 }
 
+/// `tool`'s `execute` as a route of `assert_config_strict`, on a batch
+/// every tool refuses to read (`numbers(1)`), so that a tool that read its
+/// input before its config would refuse the input, not the config.
+pub fn execute_on_refused_input(
+    tool: &dyn GplTool,
+) -> impl Fn(&serde_json::Value) -> Result<(), String> + '_ {
+    move |config| tool.execute(config, vec![numbers(1)]).map(|_| ())
+}
+
 /// Check that a tool parses its config strictly, and before its input, on
-/// each route in `routes` (each runs the tool with a config, and an input
-/// the tool refuses, `unread_input`, or none): every knob its description
+/// each route in `routes` (`execute_on_refused_input`, or opening a
+/// streaming context, which reads no input): every knob its description
 /// lists refuses a value of another JSON type, naming the knob; so does an
 /// unknown knob, and a config that is not an object. `base` is a config the
 /// rest of each case starts from (a required knob, for one).

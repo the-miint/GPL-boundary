@@ -240,7 +240,7 @@ and `wasm-env.sh`, and the exports `build-wasm.sh` links and
 
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
-  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack
+  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MiB stack
   below static data, where an overflow traps, a heap that grows to 2 GiB,
   `-pthread` with `atomics`). The module's own link flags (a factory, its exports, no
   `main`, `wasmMemory` and `FS` for the host) are in `build-wasm.sh`;
@@ -844,7 +844,7 @@ directory of `index_path` exists. Config knobs: `nthreads`, `seed`, `offrate`,
 
 ## Arrow IPC write strategy
 
-**Output (`write_batch_to_output_shm`)**: no copy of the whole stream, via `arrow_ipc::ShmWriter`,
+**Output (`write_batch_to_output_shm`)**: written in place through `arrow_ipc::ShmWriter`,
 which `shm_open`s a fresh segment, sparsely reserves `GPL_BOUNDARY_MAX_SHM_BYTES`
 virtual bytes (default 1 GiB) via a single `ftruncate`, and `mmap`s once. The
 Arrow `StreamWriter` writes directly into the mapping. On `finish()` the

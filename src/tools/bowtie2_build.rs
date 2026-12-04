@@ -467,10 +467,7 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| {
-            let input = vec![crate::test_util::unread_input()];
-            Bowtie2BuildTool.execute(c, input).map(|_| ())
-        };
+        let execute = crate::test_util::execute_on_refused_input(&Bowtie2BuildTool);
         crate::test_util::assert_config_strict(
             &Bowtie2BuildTool.describe(),
             serde_json::json!({"index_path": "/nonexistent/index"}),

@@ -69,6 +69,7 @@ GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$r
 # Each replay, checked as the unit tests check each case in-process. A
 # filter that matches no test passes, so the run must report the check.
 checker=module::parity::tests::test_replayed_outputs_pass_their_checks
-GB_ABI_REPLAY=$replay "${unit_tests[@]}" -- --ignored --exact "$checker" | tee "$dist/checker.log"
+GB_ABI_REPLAY=$replay "${unit_tests[@]}" -- --ignored --exact --color never "$checker" |
+    tee "$dist/checker.log"
 grep -qx "test $checker \.\.\. ok" "$dist/checker.log" ||
     die "the replay check $checker did not run"

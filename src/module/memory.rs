@@ -207,7 +207,8 @@ impl Write for Fallible {
 mod tests {
     use super::*;
     use crate::arrow_ipc::decode_stream;
-    use crate::module::tests::{block, numbers, stream};
+    use crate::module::tests::{block, stream};
+    use crate::test_util::numbers;
 
     #[test]
     fn test_blocks_are_aligned_and_none_when_memory_cannot_hold_them() {
@@ -258,8 +259,8 @@ mod tests {
     }
 
     /// An output whose copy memory cannot hold is an error, not a trap. On
-    /// wasm32 memory's maximum is 2 GiB: 1.2 GB written, its copy cannot be
-    /// reserved.
+    /// wasm32 memory's maximum is 2 GiB: with 1_200_000_000 bytes written,
+    /// their copy cannot be reserved.
     #[cfg(target_os = "emscripten")]
     #[test]
     fn test_an_output_memory_cannot_hold_is_an_error() {

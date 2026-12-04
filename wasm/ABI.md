@@ -186,8 +186,8 @@ instance that aligns against it. Temporary files go to `/tmp`.
   answer. The panic may also have left the tool's C library state
   inconsistent, so the host discards a dead instance. A per-batch runner
   runs on. A panic anywhere else in a call (a context's drop on `close`,
-  for one) is answered with an error reply (`gpl-boundary panicked: …`),
-  and leaves the instance dead in the same way.
+  for one) is answered with an error reply (`gpl-boundary panicked: …`)
+  that carries `"dead":true`, and leaves the instance dead in the same way.
 - **A trap or an exception** ends a call by throwing from the `gb_*` call:
   a trap (a stack overflow, an allocation the module cannot recover from)
   or a JavaScript exception (emscripten's `abort` and `exit`, called in C or

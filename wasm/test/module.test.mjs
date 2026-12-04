@@ -68,7 +68,7 @@ test('gb_alloc gives aligned blocks, and null for none or for more than memory h
     gb.module._gb_dealloc(block, length);
   }
   assert.equal(gb.module._gb_alloc(0), 0);
-  // Memory's maximum is 2 GB, part of it in use already.
+  // Memory's maximum is 2 GiB, part of it in use already.
   assert.equal(gb.module._gb_alloc(0x7fffffc0), 0);
   // A failed allocation leaves the instance working.
   assert.equal(gb.call({ init: {} }).success, true);

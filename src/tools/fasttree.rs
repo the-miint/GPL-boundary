@@ -1169,10 +1169,7 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| {
-            let input = vec![crate::test_util::unread_input()];
-            FastTreeTool.execute(c, input).map(|_| ())
-        };
+        let execute = crate::test_util::execute_on_refused_input(&FastTreeTool);
         crate::test_util::assert_config_strict(
             &FastTreeTool.describe(),
             serde_json::json!({}),
