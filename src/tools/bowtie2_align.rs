@@ -11,9 +11,10 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
-    c_optional_strings, c_strings, config_cint, config_i64, non_null, optional_utf8_column,
-    thread_count, utf8_column, ConfigParam, FieldDescription, GplTool, OutputDescription,
-    StreamingContext, ToolDescription, ToolOutput, ToolRegistration,
+    c_optional_strings, c_strings, config_bool, config_cint, config_i64, config_knobs_known,
+    config_str, holds_nul, non_null, optional_utf8_column, thread_count, utf8_column, ConfigParam,
+    FieldDescription, GplTool, OutputDescription, StreamingContext, ToolDescription, ToolOutput,
+    ToolRegistration,
 };
 
 // ---------------------------------------------------------------------------
@@ -478,6 +479,67 @@ fn validate_qual_uniformity(
     Ok(())
 }
 
+/// Check a read as bowtie2's in-memory parser would take it, reading a `.`
+/// in its sequence as `N`, as bowtie2's FASTA and FASTQ parsers do. That
+/// parser drops a sequence character that is not a letter, skips an empty
+/// read (no output row), and fails the batch, without a reason, on a quality
+/// outside the range it reads (Phred+33's `!` to `~`, and DEL) or a quality
+/// count unlike the read's length; each is refused here instead, naming the
+/// input row and column.
+fn check_read(
+    row: usize,
+    seq_column: &str,
+    seq: &mut String,
+    qual_column: &str,
+    qual: Option<&str>,
+) -> Result<(), String> {
+    if seq.is_empty() {
+        return Err(format!(
+            "input row {row}: {seq_column} is empty (bowtie2 would skip the read, with no \
+             output row)"
+        ));
+    }
+    let not_a_base = |c: &char| !c.is_ascii_alphabetic() && *c != '.';
+    if let Some((i, c)) = seq.chars().enumerate().find(|(_, c)| not_a_base(c)) {
+        if c == '\0' {
+            return Err(holds_nul(row, seq_column));
+        }
+        return Err(format!(
+            "input row {row}: {seq_column} holds {c:?} at position {} (bowtie2 reads letters, \
+             and '.' as N, and would drop it)",
+            i + 1
+        ));
+    }
+    if seq.contains('.') {
+        *seq = seq.replace('.', "N");
+    }
+    if let Some(qual) = qual {
+        let readable = '!'..='\u{7f}';
+        if let Some((i, c)) = qual
+            .chars()
+            .enumerate()
+            .find(|(_, c)| !readable.contains(c))
+        {
+            if c == '\0' {
+                return Err(holds_nul(row, qual_column));
+            }
+            return Err(format!(
+                "input row {row}: {qual_column} holds {c:?} at position {}, outside the \
+                 qualities bowtie2 reads ('!' to DEL)",
+                i + 1
+            ));
+        }
+        if qual.len() != seq.len() {
+            return Err(format!(
+                "input row {row}: {qual_column} has {} qualities for a read of {} bases",
+                qual.len(),
+                seq.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Bowtie2AlignTool {
     /// The reads of the input batches, copied out; at least one.
     fn reads(batches: &[RecordBatch]) -> Result<Bt2InputData, String> {
@@ -565,6 +627,27 @@ impl Bowtie2AlignTool {
         let quals2 = any_qual2_column.then_some(paired_quals2);
         validate_qual_uniformity(&quals1, &seqs2, &quals2)?;
 
+        for (i, read_id) in read_ids.iter().enumerate() {
+            let row = i + 1;
+            if read_id.contains('\t') {
+                return Err(format!(
+                    "input row {row}: read_id holds a tab (bowtie2 would read it as a field \
+                     separator)"
+                ));
+            }
+            check_read(
+                row,
+                "sequence1",
+                &mut seqs1[i],
+                "qual1",
+                quals1[i].as_deref(),
+            )?;
+            if let Some(seqs2) = seqs2.as_mut() {
+                let qual2 = quals2.as_ref().and_then(|q| q[i].as_deref());
+                check_read(row, "sequence2", &mut seqs2[i], "qual2", qual2)?;
+            }
+        }
+
         Ok(Bt2InputData {
             read_ids,
             seqs1,
@@ -602,22 +685,18 @@ fn parse_mate_orientation(s: &str) -> Result<c_int, String> {
     }
 }
 
-/// Build a Bt2AlignConfig from JSON config.
+/// Build a Bt2AlignConfig from JSON config, checking every knob.
 /// Returns the config and a Vec<CString> that must be kept alive for the
 /// duration of the config's use (the config holds raw pointers into them).
-fn build_config(
-    config: &serde_json::Value,
-    verbose: bool,
-) -> Result<(Bt2AlignConfig, Vec<CString>), String> {
+fn build_config(config: &serde_json::Value) -> Result<(Bt2AlignConfig, Vec<CString>), String> {
+    config_knobs_known(config, &Bowtie2AlignTool.describe().config_params)?;
     let mut bt2: Bt2AlignConfig = unsafe { std::mem::zeroed() };
     unsafe { bt2_align_config_init(&mut bt2) };
 
     let mut cstrings: Vec<CString> = Vec::new();
 
     // index_path (required)
-    let index_path_str = config
-        .get("index_path")
-        .and_then(|v| v.as_str())
+    let index_path_str = config_str(config, "index_path")?
         .ok_or("index_path is required (string path to bowtie2 index basename)")?;
     let index_path_c =
         CString::new(index_path_str).map_err(|_| "index_path contains interior null byte")?;
@@ -631,12 +710,12 @@ fn build_config(
     if let Some(v) = config_cint(config, "nthreads")? {
         bt2.nthreads = thread_count("nthreads", v, HAS_THREADS)?;
     }
-    if let Some(s) = config.get("preset").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "preset")? {
         let (preset, local) = parse_preset(s)?;
         bt2.preset = preset;
         bt2.local_align = local;
     }
-    if let Some(v) = config.get("local_align").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "local_align")? {
         bt2.local_align = if v { 1 } else { 0 };
     }
 
@@ -644,7 +723,7 @@ fn build_config(
     if let Some(v) = config_cint(config, "k")? {
         bt2.k = v;
     }
-    if let Some(v) = config.get("report_all").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "report_all")? {
         bt2.report_all = if v { 1 } else { 0 };
     }
 
@@ -707,7 +786,7 @@ fn build_config(
     if let Some(v) = config_cint(config, "ref_gap_extend")? {
         bt2.ref_gap_extend = v;
     }
-    if let Some(s) = config.get("score_min").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "score_min")? {
         let c = CString::new(s).map_err(|_| "score_min contains interior null byte")?;
         bt2.score_min = c.as_ptr();
         cstrings.push(c);
@@ -720,30 +799,30 @@ fn build_config(
     if let Some(v) = config_cint(config, "max_insert")? {
         bt2.max_insert = v;
     }
-    if let Some(s) = config.get("mate_orientation").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "mate_orientation")? {
         bt2.mate_orientation = parse_mate_orientation(s)?;
     }
-    if let Some(v) = config.get("no_mixed").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_mixed")? {
         bt2.no_mixed = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_discordant").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_discordant")? {
         bt2.no_discordant = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("dovetail").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "dovetail")? {
         bt2.dovetail = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_contain").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_contain")? {
         bt2.no_contain = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_overlap").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_overlap")? {
         bt2.no_overlap = if v { 1 } else { 0 };
     }
 
     // Strand
-    if let Some(v) = config.get("nofw").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "nofw")? {
         bt2.nofw = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("norc").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "norc")? {
         bt2.norc = if v { 1 } else { 0 };
     }
 
@@ -762,18 +841,18 @@ fn build_config(
     }
 
     // Effort / seeding (bt2 C API v0.4, commit d35e377)
-    if let Some(s) = config.get("lowseeds").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "lowseeds")? {
         let c = CString::new(s).map_err(|_| "lowseeds contains interior null byte")?;
         bt2.lowseeds = c.as_ptr();
         cstrings.push(c);
     }
-    if let Some(v) = config.get("no_exact_upfront").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_exact_upfront")? {
         bt2.no_exact_upfront = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("no_1mm_upfront").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_1mm_upfront")? {
         bt2.no_1mm_upfront = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("deterministic_seeds").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "deterministic_seeds")? {
         bt2.deterministic_seeds = if v { 1 } else { 0 };
     }
     // bowtie2 couples -d/--deterministic-seeds with -a (report_all) and the two
@@ -811,23 +890,23 @@ fn build_config(
     }
 
     // SAM output
-    if let Some(v) = config.get("no_unal").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "no_unal")? {
         bt2.no_unal = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("xeq").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "xeq")? {
         bt2.xeq = if v { 1 } else { 0 };
     }
-    if let Some(s) = config.get("rg_id").and_then(|v| v.as_str()) {
+    if let Some(s) = config_str(config, "rg_id")? {
         let c = CString::new(s).map_err(|_| "rg_id contains interior null byte")?;
         bt2.rg_id = c.as_ptr();
         cstrings.push(c);
     }
 
     // Other
-    if let Some(v) = config.get("ignore_quals").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "ignore_quals")? {
         bt2.ignore_quals = if v { 1 } else { 0 };
     }
-    if let Some(v) = config.get("reorder").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "reorder")? {
         bt2.reorder = if v { 1 } else { 0 };
     }
 
@@ -841,7 +920,7 @@ fn build_config(
     // the win — see the Bowtie2StreamingContext note). Not in a WebAssembly
     // build (`MEMORY_MAPPED_DEFAULT`).
     bt2.memory_mapped = c_int::from(MEMORY_MAPPED_DEFAULT);
-    if let Some(v) = config.get("memory_mapped").and_then(|v| v.as_bool()) {
+    if let Some(v) = config_bool(config, "memory_mapped")? {
         if v && !MEMORY_MAPPED_DEFAULT {
             return Err(
                 "memory_mapped must be false in a WebAssembly build, which has no \
@@ -854,7 +933,7 @@ fn build_config(
 
     // Log callback
     bt2.quiet = 1;
-    if verbose {
+    if config_bool(config, "verbose")?.unwrap_or(false) {
         bt2.log_fn = Some(stderr_log_callback);
     }
 
@@ -911,12 +990,13 @@ impl Bowtie2StreamingContext {
     /// The aligner for `config`: its bowtie2 config, and the context made
     /// from it.
     fn open(config: &serde_json::Value) -> Result<Self, String> {
-        let verbose = config
-            .get("verbose")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let (bt2_config, config_cstrings) = build_config(config, verbose)?;
+        Self::create(build_config(config)?)
+    }
 
+    /// The context made from a bowtie2 config `build_config` made.
+    fn create(
+        (bt2_config, config_cstrings): (Bt2AlignConfig, Vec<CString>),
+    ) -> Result<Self, String> {
         unsafe {
             let mut error_code: c_int = 0;
             let ctx = bt2_align_create(&bt2_config, &mut error_code);
@@ -1767,11 +1847,13 @@ impl GplTool for Bowtie2AlignTool {
         config: &serde_json::Value,
         input: Vec<RecordBatch>,
     ) -> Result<ToolOutput, String> {
-        // The input's columns and nulls are checked before the context is
-        // made; a NUL byte is found when `align` converts the reads
+        // The config, then the input's columns and nulls, are checked before
+        // the context is made; a NUL byte is found when `align` converts the
+        // reads
+        let bt2_config = build_config(config)?;
         let reads = Self::reads(&input)?;
         drop(input);
-        Bowtie2StreamingContext::open(config)?.align(&reads)
+        Bowtie2StreamingContext::create(bt2_config)?.align(&reads)
     }
 
     fn create_streaming_context(
@@ -1790,63 +1872,28 @@ impl GplTool for Bowtie2AlignTool {
 mod tests {
     use super::*;
     use crate::test_util::{
-        assert_outputs_described, build_index, outputs_of, rows_tsv, scratch_dir, simulated_reads,
-        simulated_reference,
+        assert_outputs_described, assert_rows, build_index, make_paired_end_input,
+        make_single_end_input, outputs_of, rows_tsv, scratch_dir, simulated_reads,
+        simulated_reads_batches, simulated_reference, SIMULATED_ROWS,
     };
     use crate::tools::bowtie2_build::{
         bt2_build_config_init, bt2_build_create, bt2_build_destroy, bt2_build_run, Bt2BuildConfig,
         Bt2BuildStats,
     };
 
+    /// Every knob is parsed strictly, before the input is read or the context opened.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = crate::test_util::execute_on_refused_input(&Bowtie2AlignTool);
+        let open = |c: &serde_json::Value| Bowtie2AlignTool.create_streaming_context(c).map(|_| ());
+        crate::test_util::assert_config_strict(
+            &Bowtie2AlignTool.describe(),
+            serde_json::json!({"index_path": "/nonexistent/index"}),
+            &[&execute, &open],
+        );
+    }
+
     // -- Test input helpers --
-
-    fn make_single_end_input(
-        read_ids: &[&str],
-        sequences: &[&str],
-        quals: &[Option<&str>],
-    ) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("read_id", DataType::Utf8, false),
-            Field::new("sequence1", DataType::Utf8, false),
-            Field::new("qual1", DataType::Utf8, true),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(read_ids.to_vec())),
-                Arc::new(StringArray::from(sequences.to_vec())),
-                Arc::new(StringArray::from(quals.to_vec())),
-            ],
-        )
-        .unwrap()
-    }
-
-    fn make_paired_end_input(
-        read_ids: &[&str],
-        sequences1: &[&str],
-        sequences2: &[&str],
-        quals1: &[Option<&str>],
-        quals2: &[Option<&str>],
-    ) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("read_id", DataType::Utf8, false),
-            Field::new("sequence1", DataType::Utf8, false),
-            Field::new("sequence2", DataType::Utf8, true),
-            Field::new("qual1", DataType::Utf8, true),
-            Field::new("qual2", DataType::Utf8, true),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(read_ids.to_vec())),
-                Arc::new(StringArray::from(sequences1.to_vec())),
-                Arc::new(StringArray::from(sequences2.to_vec())),
-                Arc::new(StringArray::from(quals1.to_vec())),
-                Arc::new(StringArray::from(quals2.to_vec())),
-            ],
-        )
-        .unwrap()
-    }
 
     /// The result and the alignments of a successful run.
     fn alignments_of(output: ToolOutput) -> (serde_json::Value, RecordBatch) {
@@ -2085,7 +2132,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_defaults() {
         let config_json = serde_json::json!({"index_path": "/tmp/test"});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.nthreads, 1);
         assert_eq!(bt2.seed, 0);
         assert_eq!(bt2.preset, BT2_PRESET_SENSITIVE);
@@ -2104,7 +2151,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "trim5": 10,
             "seed": 42,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.preset, BT2_PRESET_VERY_SENSITIVE);
         assert_eq!(bt2.local_align, 1);
         assert_eq!(bt2.k, 5);
@@ -2117,7 +2164,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_nthreads() {
         let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 4});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.nthreads, 4);
     }
 
@@ -2127,7 +2174,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_nthreads_above_one_refused_without_threads() {
         let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": 2});
-        let Err(err) = build_config(&config_json, false) else {
+        let Err(err) = build_config(&config_json) else {
             panic!("nthreads=2 accepted");
         };
         assert!(
@@ -2142,7 +2189,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     fn test_config_nthreads_out_of_range_refused() {
         for v in [0, -1, (1_i64 << 32) + 1] {
             let config_json = serde_json::json!({"index_path": "/tmp/test", "nthreads": v});
-            match build_config(&config_json, false) {
+            match build_config(&config_json) {
                 Ok(_) => panic!("nthreads={v} accepted"),
                 Err(err) => assert!(err.contains("nthreads"), "nthreads={v}: {err}"),
             }
@@ -2169,7 +2216,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             for v in refused {
                 let mut config_json = serde_json::json!({"index_path": "/tmp/test"});
                 config_json[knob] = v.clone();
-                match build_config(&config_json, false) {
+                match build_config(&config_json) {
                     Ok(_) => panic!("{knob}={v} accepted"),
                     Err(err) => assert!(err.contains(knob), "{knob}={v}: {err}"),
                 }
@@ -2180,7 +2227,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_config_missing_index_path() {
         let config_json = serde_json::json!({});
-        let result = build_config(&config_json, false);
+        let result = build_config(&config_json);
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert!(
@@ -2197,7 +2244,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         for v in [0, 1] {
             let config_json =
                 serde_json::json!({"index_path": "target/scratch/idx", "mismatch_penalty": v});
-            let result = build_config(&config_json, false);
+            let result = build_config(&config_json);
             assert!(
                 result.is_err(),
                 "Expected mismatch_penalty={v} (alone) to be rejected"
@@ -2218,7 +2265,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "mismatch_penalty": 1,
             "mismatch_penalty_min": 1,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.mismatch_penalty, 1);
         assert_eq!(bt2.mismatch_penalty_min, 1);
     }
@@ -2232,18 +2279,18 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         // true. Omitted => 1 (preserves the historical always-on behavior);
         // explicit true/false map to 1/0.
         let omitted = serde_json::json!({"index_path": "target/scratch/idx"});
-        let (bt2, _c) = build_config(&omitted, false).unwrap();
+        let (bt2, _c) = build_config(&omitted).unwrap();
         assert_eq!(
             bt2.memory_mapped, 1,
             "memory_mapped must default to 1 (--mm on) when the knob is omitted"
         );
 
         let on = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": true});
-        let (bt2_on, _c) = build_config(&on, false).unwrap();
+        let (bt2_on, _c) = build_config(&on).unwrap();
         assert_eq!(bt2_on.memory_mapped, 1, "memory_mapped:true must map to 1");
 
         let off = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": false});
-        let (bt2_off, _c) = build_config(&off, false).unwrap();
+        let (bt2_off, _c) = build_config(&off).unwrap();
         assert_eq!(
             bt2_off.memory_mapped, 0,
             "memory_mapped:false must map to 0"
@@ -2271,13 +2318,13 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
     #[test]
     fn test_memory_mapped_off_in_webassembly() {
         let omitted = serde_json::json!({"index_path": "target/scratch/idx"});
-        let (bt2, _c) = build_config(&omitted, false).unwrap();
+        let (bt2, _c) = build_config(&omitted).unwrap();
         assert_eq!(bt2.memory_mapped, 0);
         let off = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": false});
-        let (bt2, _c) = build_config(&off, false).unwrap();
+        let (bt2, _c) = build_config(&off).unwrap();
         assert_eq!(bt2.memory_mapped, 0);
         let on = serde_json::json!({"index_path": "target/scratch/idx", "memory_mapped": true});
-        let Err(err) = build_config(&on, false) else {
+        let Err(err) = build_config(&on) else {
             panic!("memory_mapped=true accepted");
         };
         assert!(
@@ -2301,7 +2348,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "no_exact_upfront": true,
             "no_1mm_upfront": true,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert!(!bt2.lowseeds.is_null(), "lowseeds should be set");
         assert_eq!(
             unsafe { CStr::from_ptr(bt2.lowseeds) }.to_str().unwrap(),
@@ -2310,11 +2357,8 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         assert_eq!(bt2.no_exact_upfront, 1);
         assert_eq!(bt2.no_1mm_upfront, 1);
         // Defaults when absent.
-        let (bt2d, _c) = build_config(
-            &serde_json::json!({"index_path": "target/scratch/idx"}),
-            false,
-        )
-        .unwrap();
+        let (bt2d, _c) =
+            build_config(&serde_json::json!({"index_path": "target/scratch/idx"})).unwrap();
         assert!(bt2d.lowseeds.is_null());
         assert_eq!(bt2d.no_exact_upfront, 0);
         assert_eq!(bt2d.no_1mm_upfront, 0);
@@ -2331,7 +2375,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "no_exact_upfront": true,
             "no_1mm_upfront": true,
         });
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.deterministic_seeds, 1);
         assert_eq!(bt2.report_all, 1);
     }
@@ -2344,7 +2388,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "index_path": "target/scratch/idx",
             "deterministic_seeds": true,
         });
-        let err = build_config(&config_json, false).err().unwrap();
+        let err = build_config(&config_json).err().unwrap();
         assert!(
             err.contains("deterministic_seeds")
                 && err.contains("report_all")
@@ -2365,7 +2409,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "no_1mm_upfront": true,
             "k": 5,
         });
-        let err = build_config(&config_json, false).err().unwrap();
+        let err = build_config(&config_json).err().unwrap();
         assert!(
             err.contains("deterministic_seeds") && err.contains("k"),
             "expected k-incompatibility error, got: {err}"
@@ -2380,7 +2424,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             "mismatch_penalty": 3,
             "mismatch_penalty_min": 5,
         });
-        assert!(build_config(&config_json, false).is_err());
+        assert!(build_config(&config_json).is_err());
     }
 
     #[test]
@@ -2388,7 +2432,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         // MAX == default MIN (2) is the floor for a lone `mismatch_penalty`.
         let config_json =
             serde_json::json!({"index_path": "target/scratch/idx", "mismatch_penalty": 2});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.mismatch_penalty, 2);
         // MIN left unset stays at the -1 sentinel (C side defaults it to 2).
         assert_eq!(bt2.mismatch_penalty_min, -1);
@@ -2399,7 +2443,7 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
         // MIN alone (below default MAX 6) is valid: eff MAX 6 >= MIN 5.
         let config_json =
             serde_json::json!({"index_path": "target/scratch/idx", "mismatch_penalty_min": 5});
-        let (bt2, _cstrings) = build_config(&config_json, false).unwrap();
+        let (bt2, _cstrings) = build_config(&config_json).unwrap();
         assert_eq!(bt2.mismatch_penalty_min, 5);
         assert_eq!(bt2.mismatch_penalty, -1);
     }
@@ -3262,12 +3306,6 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         assert_eq!(output.result["n_aligned"], 1);
     }
 
-    /// The rows of `testdata/bowtie2-align-simulated.tsv`: native Linux's,
-    /// at one thread (`align_simulated_reads(1)`). After a bowtie2 bump that
-    /// changes them, run the test on x86-64 Linux and take the file it
-    /// writes (`assert_rows`) once the differences are understood.
-    const SIMULATED_ROWS: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
-
     /// The rows the simulated reads (`simulated_reads`) give against the
     /// index of the simulated reference, at `nthreads` and otherwise the
     /// defaults, through one context: the single-end batch, then the paired.
@@ -3275,67 +3313,15 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         let reference = simulated_reference();
         let dir = scratch_dir();
         let index = build_index(&reference, dir.path());
-        let reads = simulated_reads(&reference);
         let config = serde_json::json!({"index_path": index, "nthreads": nthreads});
         let mut ctx = Bowtie2AlignTool
             .create_streaming_context(&config)
             .expect("context creation failed")
             .expect("tool should support streaming");
-
-        let ids: Vec<&str> = reads.single.iter().map(|(id, _)| id.as_str()).collect();
-        let seqs: Vec<&str> = reads.single.iter().map(|(_, r)| r.seq.as_str()).collect();
-        let quals: Vec<Option<&str>> = (reads.single.iter())
-            .map(|(_, r)| Some(r.qual.as_str()))
-            .collect();
-        let single = make_single_end_input(&ids, &seqs, &quals);
+        let [single, paired] = simulated_reads_batches(&simulated_reads(&reference));
         let (_, single) = alignments_of(ctx.run_batch(vec![single]).expect("single-end"));
-
-        let ids: Vec<&str> = reads.paired.iter().map(|(id, _, _)| id.as_str()).collect();
-        let seqs1: Vec<&str> = (reads.paired.iter())
-            .map(|(_, r, _)| r.seq.as_str())
-            .collect();
-        let seqs2: Vec<&str> = (reads.paired.iter())
-            .map(|(_, _, r)| r.seq.as_str())
-            .collect();
-        let quals1: Vec<Option<&str>> = (reads.paired.iter())
-            .map(|(_, r, _)| Some(r.qual.as_str()))
-            .collect();
-        let quals2: Vec<Option<&str>> = (reads.paired.iter())
-            .map(|(_, _, r)| Some(r.qual.as_str()))
-            .collect();
-        let paired = make_paired_end_input(&ids, &seqs1, &seqs2, &quals1, &quals2);
         let (_, paired) = alignments_of(ctx.run_batch(vec![paired]).expect("paired"));
-
         rows_tsv(&[single, paired])
-    }
-
-    /// Rows as `rows_tsv` writes them, the header first and the rows sorted.
-    fn sorted_rows(tsv: &str) -> String {
-        let mut lines = tsv.lines();
-        let header = lines.next().unwrap_or_default();
-        let mut rows: Vec<&str> = lines.collect();
-        rows.sort_unstable();
-        std::iter::once(header)
-            .chain(rows)
-            .map(|line| format!("{line}\n"))
-            .collect()
-    }
-
-    /// Panic at the first line where `actual` differs from `expected`,
-    /// after writing `actual` to `target/test-scratch/<name>`.
-    fn assert_rows(actual: &str, expected: &str, name: &str) {
-        if actual == expected {
-            return;
-        }
-        let path = format!("{}/target/test-scratch/{name}", env!("CARGO_MANIFEST_DIR"));
-        std::fs::write(&path, actual).unwrap();
-        let (line, (got, want)) = (actual.lines().zip(expected.lines()).enumerate())
-            .find(|(_, (got, want))| got != want)
-            .unwrap_or((0, ("(a line count differs)", "")));
-        panic!(
-            "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
-            line + 1
-        );
     }
 
     /// The simulated reads at the defaults (one thread) give native Linux's
@@ -3351,6 +3337,7 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
     #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
     #[test]
     fn test_simulated_reads_align_as_natively_on_two_threads() {
+        use crate::test_util::sorted_rows;
         assert_rows(
             &sorted_rows(&align_simulated_reads(2)),
             &sorted_rows(SIMULATED_ROWS),
@@ -3358,9 +3345,8 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         );
     }
 
-    /// A batch bowtie2 refuses (a quality string shorter or longer than its
-    /// read) is answered with an error, and the context aligns the next
-    /// batch.
+    /// A refused batch (a quality string shorter or longer than its read) is
+    /// answered with an error, and the context aligns the next batch.
     #[test]
     fn test_bowtie2_refused_batch_leaves_the_context_usable() {
         let (_dir, prefix) = build_test_index();
@@ -3381,7 +3367,12 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
                     read.len()
                 );
             };
-            assert!(err.contains("bowtie2 driver threw an exception"), "{err}");
+            let wanted = format!(
+                "input row 1: qual1 has {} qualities for a read of {} bases",
+                qual.len(),
+                read.len()
+            );
+            assert!(err.contains(&wanted), "{err}");
         }
 
         let batch = make_single_end_input(&["read"], &[read], &[Some(&"I".repeat(read.len()))]);
@@ -3389,5 +3380,168 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
             .run_batch(vec![batch])
             .expect("the batch after the refused one");
         assert_eq!(output.result["n_aligned"], 1);
+    }
+
+    /// A read bowtie2's in-memory parser would drop or refuse is refused
+    /// before bowtie2 sees it (and before the index is loaded), naming its
+    /// input row and column. A letter of any case and `.` pass.
+    #[test]
+    fn test_reads_bowtie2_would_drop_or_refuse_are_refused() {
+        let config = serde_json::json!({"index_path": "/nonexistent/index"});
+        let good = "ACGTACGTAC";
+        let good_qual = "IIIIIIIIII";
+        let run = |batch: RecordBatch| Bowtie2AlignTool.execute(&config, vec![batch]);
+        // Row 2 of a single-end input: its sequence, and its quality (row 1
+        // gets a good quality when row 2 has one)
+        let single = |seq: &str, qual: Option<&str>| {
+            make_single_end_input(
+                &["ok", "bad"],
+                &[good, seq],
+                &[qual.map(|_| good_qual), qual],
+            )
+        };
+        let cases = [
+            (
+                single("ACG-TACGTA", None),
+                "input row 2: sequence1 holds '-' at position 4",
+            ),
+            (
+                single("ACGT*CGTAC", None),
+                "input row 2: sequence1 holds '*' at position 5",
+            ),
+            (
+                single("ACGT1CGTAC", None),
+                "input row 2: sequence1 holds '1' at position 5",
+            ),
+            (
+                single("ACGT CGTAC", None),
+                "input row 2: sequence1 holds ' ' at position 5",
+            ),
+            (
+                single("ACGTéCGTA", None),
+                "input row 2: sequence1 holds 'é' at position 5",
+            ),
+            (single("", None), "input row 2: sequence1 is empty"),
+            (
+                single("ACGT\0CGTAC", None),
+                "input row 2: sequence1 holds a NUL byte",
+            ),
+            (
+                single(good, Some("IIII")),
+                "input row 2: qual1 has 4 qualities for a read of 10 bases",
+            ),
+            (
+                single(good, Some("IIIIIIIIIIII")),
+                "input row 2: qual1 has 12 qualities for a read of 10 bases",
+            ),
+            (
+                single(good, Some("IIII IIIII")),
+                "input row 2: qual1 holds ' ' at position 5",
+            ),
+            (
+                single(good, Some("IIII\u{1f}IIIII")),
+                "input row 2: qual1 holds '\\u{1f}' at position 5",
+            ),
+            (
+                single(good, Some("IIIIéIIII")),
+                "input row 2: qual1 holds 'é' at position 5",
+            ),
+            (
+                single(good, Some("IIII\0IIIII")),
+                "input row 2: qual1 holds a NUL byte",
+            ),
+            (
+                make_single_end_input(&["ok", "a\tb"], &[good, good], &[None, None]),
+                "input row 2: read_id holds a tab",
+            ),
+            (
+                make_paired_end_input(
+                    &["ok", "bad"],
+                    &[good, good],
+                    &[good, "ACG-TACGTA"],
+                    &[None, None],
+                    &[None, None],
+                ),
+                "input row 2: sequence2 holds '-' at position 4",
+            ),
+            (
+                make_paired_end_input(
+                    &["ok", "bad"],
+                    &[good, good],
+                    &[good, ""],
+                    &[None, None],
+                    &[None, None],
+                ),
+                "input row 2: sequence2 is empty",
+            ),
+            (
+                make_paired_end_input(
+                    &["ok", "bad"],
+                    &[good, good],
+                    &[good, good],
+                    &[Some(good_qual), Some(good_qual)],
+                    &[Some(good_qual), Some("III")],
+                ),
+                "input row 2: qual2 has 3 qualities for a read of 10 bases",
+            ),
+        ];
+        for (batch, wanted) in cases {
+            let Err(err) = run(batch) else {
+                panic!("accepted: {wanted}")
+            };
+            assert!(err.contains(wanted), "wanted {wanted:?}, got {err:?}");
+        }
+        // Letters of either case (bowtie2 reads a non-ACGT letter as N),
+        // `.`, and qualities from `!` to DEL reach the index, which does not
+        // exist here
+        let readable = [
+            ("acgtacgtac", None),
+            ("ACGTRYKMAC", None),
+            ("ACGT.CGTAC", None),
+            ("ACGTACGTAC", Some("!~\u{7f}IIIIIII")),
+        ];
+        for (seq, qual) in readable {
+            let Err(err) = run(single(seq, qual)) else {
+                panic!("{seq}: aligned without an index")
+            };
+            assert!(!err.contains("input row"), "{seq} {qual:?}: {err}");
+        }
+    }
+
+    /// A `.` in a read is read as `N`, as bowtie2's FASTA and FASTQ parsers
+    /// read it: the read aligns as it would with `N` there.
+    #[test]
+    fn test_a_dot_in_a_read_aligns_as_n() {
+        let (_dir, prefix) = build_test_index();
+        let config = serde_json::json!({"index_path": prefix});
+        let with = |range: std::ops::Range<usize>, c: &str| {
+            let mut read = TEST_REF[range].to_string();
+            read.replace_range(20..21, c);
+            read
+        };
+        let rows = |batch: RecordBatch| {
+            let output = Bowtie2AlignTool.execute(&config, vec![batch]).unwrap();
+            let (_, alignments) = alignments_of(output);
+            rows_tsv(&[alignments])
+        };
+        let qual = "I".repeat(50);
+        for quals in [None, Some(qual.as_str())] {
+            let single = |c| {
+                let read = with(10..60, c);
+                rows(make_single_end_input(&["r"], &[&read], &[quals]))
+            };
+            assert_eq!(single("."), single("N"), "single-end, quality {quals:?}");
+            let paired = |c| {
+                let (mate1, mate2) = (with(0..50, c), with(120..170, c));
+                rows(make_paired_end_input(
+                    &["r"],
+                    &[&mate1],
+                    &[&mate2],
+                    &[quals],
+                    &[quals],
+                ))
+            };
+            assert_eq!(paired("."), paired("N"), "paired, quality {quals:?}");
+        }
     }
 }

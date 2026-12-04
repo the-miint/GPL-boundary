@@ -18,7 +18,6 @@ pub mod prodigal;
 #[cfg(feature = "prodigal")]
 pub mod prodigal_train;
 
-use crate::protocol::Response;
 use arrow::array::{Array, AsArray, StringArray};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
@@ -217,6 +216,13 @@ pub(crate) fn config_str<'a>(
 
 pub(crate) fn config_f64(config: &serde_json::Value, name: &str) -> Result<Option<f64>, String> {
     config_knob(config, name, "a number", serde_json::Value::as_f64)
+}
+
+pub(crate) fn config_array<'a>(
+    config: &'a serde_json::Value,
+    name: &str,
+) -> Result<Option<&'a Vec<serde_json::Value>>, String> {
+    config_knob(config, name, "an array", serde_json::Value::as_array)
 }
 
 /// A JSON integer, signed or unsigned (`i128` holds both ranges).
@@ -430,18 +436,22 @@ impl Runner {
 }
 
 /// The runner for the tool named `tool` under `config`, and the tool's
-/// schema_version. The error response names an unknown tool, or a
-/// streaming context that cannot be made (e.g. a bowtie2 index not found),
-/// prefixed with the tool's name; the caller surfaces it as it is.
-#[allow(clippy::result_large_err)] // see registry::build_worker
-pub fn open(tool: &str, config: &serde_json::Value) -> Result<(Runner, u32), Response> {
-    let found = find_tool(tool).ok_or_else(|| Response::error(format!("Unknown tool: {tool}")))?;
+/// schema_version. The error names an unknown tool, or a streaming context
+/// that cannot be made (e.g. a bowtie2 index not found), prefixed with the
+/// tool's name; the caller surfaces it as it is.
+pub fn open(tool: &str, config: &serde_json::Value) -> Result<(Runner, u32), String> {
+    let found = find_tool(tool).ok_or_else(|| unknown_tool(tool))?;
     let schema_version = found.schema_version();
     match found.create_streaming_context(config) {
         Ok(Some(ctx)) => Ok((Runner::Streaming(ctx), schema_version)),
         Ok(None) => Ok((Runner::PerBatch(found), schema_version)),
-        Err(e) => Err(Response::error(format!("{tool}: {e}"))),
+        Err(e) => Err(format!("{tool}: {e}")),
     }
+}
+
+/// The error for a tool that is not registered.
+pub fn unknown_tool(tool: &str) -> String {
+    format!("Unknown tool: {tool}")
 }
 
 /// List available tool names.
@@ -600,7 +610,7 @@ mod tests {
     #[test]
     fn test_open_unknown_tool() {
         match open("nonexistent", &serde_json::json!({})) {
-            Err(resp) => assert!(resp.error.unwrap().contains("Unknown tool: nonexistent")),
+            Err(e) => assert!(e.contains("Unknown tool: nonexistent")),
             Ok(_) => panic!("Expected Err for unknown tool"),
         }
     }
@@ -618,20 +628,20 @@ mod tests {
                     assert_eq!(sv, schema_version("fasttree"));
                 }
                 Ok((Runner::Streaming(_), _)) => panic!("fasttree has no streaming context"),
-                Err(resp) => panic!("fasttree: {:?}", resp.error),
+                Err(e) => panic!("fasttree: {e}"),
             }
         }
         if cfg!(feature = "prodigal") {
             match open("prodigal", &serde_json::json!({})) {
                 Ok((Runner::Streaming(_), sv)) => assert_eq!(sv, schema_version("prodigal")),
                 Ok((Runner::PerBatch(_), _)) => panic!("prodigal streams"),
-                Err(resp) => panic!("prodigal: {:?}", resp.error),
+                Err(e) => panic!("prodigal: {e}"),
             }
         }
         if cfg!(feature = "bowtie2") {
             let config = serde_json::json!({"index_path": "/nonexistent/idx"});
             match open("bowtie2-align", &config) {
-                Err(resp) => assert!(resp.error.unwrap().starts_with("bowtie2-align: ")),
+                Err(e) => assert!(e.starts_with("bowtie2-align: ")),
                 Ok(_) => panic!("bowtie2-align opened without an index"),
             }
         }

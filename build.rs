@@ -46,12 +46,17 @@ fn emscripten_flags(build: &mut cc::Build) {
     }
 }
 
-/// Link flags every emscripten link of this crate needs: an 8 MB stack
+/// Link flags every emscripten link of this crate needs: an 8 MiB stack
 /// (emscripten's default of 64 KB is too small for these libraries; Prodigal's
-/// training.c has a 558 KB frame), a heap that grows on demand and, in a
-/// build with threads, `-pthread`.
+/// training.c has a 558 KB frame), placed below static data, where an
+/// overflow traps (emscripten places it there only in a build without
+/// optimizations; above static data an overflow overwrites it); a heap
+/// that grows on demand, up to emscripten's default maximum, 2 GiB
+/// (`wasm/ABI.md` names it; setting it would change how emscripten sizes
+/// the initial memory); and, in a build with threads, `-pthread`.
 fn link_emscripten() {
     println!("cargo:rustc-link-arg=-sSTACK_SIZE=8MB");
+    println!("cargo:rustc-link-arg=-Wl,--stack-first");
     println!("cargo:rustc-link-arg=-sALLOW_MEMORY_GROWTH=1");
     if has_atomics() {
         println!("cargo:rustc-link-arg=-pthread");
@@ -280,6 +285,13 @@ fn build_prodigal() {
 fn build_bowtie2() {
     let dir = PathBuf::from("ext/bowtie2");
 
+    // The library has no version function; the submodule keeps its version in
+    // a file. The C++ build and the adapters both take it from there.
+    let version =
+        std::fs::read_to_string(dir.join("BOWTIE2_VERSION")).expect("read BOWTIE2_VERSION");
+    let version = version.trim();
+    println!("cargo:rustc-env=BOWTIE2_VERSION={version}");
+
     // SEARCH_CPPS from CMakeLists.txt (32 files)
     let search_files: Vec<PathBuf> = [
         "qual.cpp",
@@ -381,8 +393,8 @@ fn build_bowtie2() {
         .define("NDEBUG", None)
         .define("NO_SPINLOCK", None)
         .define("WITH_QUEUELOCK", Some("1"))
-        // Stub version/build strings (only used in guarded showVersion paths)
-        .define("BOWTIE2_VERSION", Some("\"2.5.5\""))
+        // Version and stub build strings (only used in guarded showVersion paths)
+        .define("BOWTIE2_VERSION", Some(format!("\"{version}\"").as_str()))
         .define("BUILD_HOST", Some("\"embedded\""))
         .define("BUILD_TIME", Some("\"embedded\""))
         .define("COMPILER_VERSION", Some("\"embedded\""))

@@ -21,8 +21,9 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   macOS (not `/dev/shm` file paths, which are Linux-only)
 - **WebAssembly**: the tools build for `wasm32-unknown-emscripten`, without
   the daemon (it needs POSIX shared memory and worker processes), and their
-  unit tests run under node (see "WebAssembly" under "Build"). The binary
-  there is a stub; this repository builds no module for a WebAssembly host.
+  unit tests run under node (see "WebAssembly" under "Build"). There the
+  binary is a module, which a JavaScript host loads and calls through its
+  exports (`src/module/`).
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -70,9 +71,9 @@ child whose context does not open (a bad `index_path`) is not a crash:
 it answers every batch with the error, under that batch's `batch_id`;
 those answers do count as use, so a caller that keeps sending gets the
 same answer until it pauses past `worker_idle_ms` and the next batch's
-new child tries again. Nor is a batch bowtie2 refuses (a quality string
-longer or shorter than its read): the child answers it with an error and
-aligns the next batch. A child's response line the parent cannot parse
+new child tries again. Nor is a refused batch (a quality string longer or
+shorter than its read): the child answers it with an error and aligns the
+next batch. A child's response line the parent cannot parse
 is still answered under the in-flight batch's `batch_id`, and a batch
 still queued when a worker is closed is answered with an error.
 In an in-process worker, a batch whose handling panics (decode, tool call
@@ -187,7 +188,7 @@ returns each output as a record batch that owns its memory (copy out of C
 memory before the C library frees it), under the label of its
 `OutputDescription`, and does not keep its input batches past the call. The
 front end writes the outputs through `arrow_ipc::ShmOutputs`, which unlinks
-what it wrote unless the response takes the segments (`into_vec`), so a
+what it wrote unless the response takes the segments (`finish`), so a
 failed batch leaves none behind.
 
 We do not exhaustively test submodules; that is their own CI's job.
@@ -198,8 +199,8 @@ We do not exhaustively test submodules; that is their own CI's job.
 cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
-make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
-make check-wasm      # each family's unit tests for wasm32-unknown-emscripten, run under node
+make check-features  # each tool family built alone (its cargo feature): clippy + its tool and module tests
+make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module and the parity replay, under node
 make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
 
@@ -215,26 +216,41 @@ in `default`): a build with one compiles and registers only that family.
 
 ### WebAssembly
 
-`scripts/check-wasm.sh <variant>` builds a family's unit tests for
-`wasm32-unknown-emscripten` and runs them under node; `make check-wasm` runs
-every variant, and CI's `wasm` job runs each. There is a variant per tool
-family, and `bowtie2-threads` (bowtie2 with WebAssembly threads: the
-`atomics` and `bulk-memory` target features). The toolchain is miint's: the
-script pins emsdk (`source <emsdk>/emsdk_env.sh` first), Rust (with
-`rust-src` and the target; std is rebuilt with `-Zbuild-std` under
-`RUSTC_BOOTSTRAP=1`, with WebAssembly exceptions) and node, and checks each.
-`tests/shell/check_build_lanes.sh` holds `make check-features`, `make
-check-wasm` and CI's matrix and pins to the families and the script.
+`scripts/check-wasm.sh <variant>` builds a variant's unit tests for
+`wasm32-unknown-emscripten` and runs them under node, then builds its module
+(`scripts/build-wasm.sh <variant>`, into `target/wasm-dist/<variant>/`) and
+runs the JavaScript tests in `wasm/test/` on it, under node; `make
+check-wasm` runs every variant, and CI's `wasm` job runs each. `wasm/ABI.md`
+specifies the module's ABI. The parity cases (`src/module/parity.rs`) are
+each tool through the module, checked against the oracles its own tests use
+(the CLI's output, native Linux's): the unit tests run them in-process and
+write them out, `wasm/test/replay.test.mjs` replays each twice through the
+module, and the script then runs the unit test that checks the replays. There is a
+variant per tool family, and `bowtie2-threads` (bowtie2 with WebAssembly
+threads: the `atomics` and `bulk-memory` target features). The toolchain is
+miint's: `scripts/wasm-env.sh`, which both scripts source, pins emsdk
+(`source <emsdk>/emsdk_env.sh` first), Rust (with `rust-src` and the target;
+std is rebuilt with `-Zbuild-std` under `RUSTC_BOOTSTRAP=1`, with
+WebAssembly exceptions) and node, and checks each; it refuses a `RUSTFLAGS`
+or `CARGO_ENCODED_RUSTFLAGS` in the environment, which would replace the
+target's flags. `tests/shell/check_build_lanes.sh` holds `make
+check-features`, `make check-wasm` and CI's matrix and pins to the families
+and `wasm-env.sh`, and the exports `build-wasm.sh` links and
+`wasm/test/module.mjs` checks to those `src/module/exports.rs` defines.
 
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
-  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack,
-  a growable heap, `-pthread` with `atomics`). Test-only flags (NODERAWFS,
-  EXIT_RUNTIME, the `timeout` runner) stay in the script.
+  `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MiB stack
+  below static data, where an overflow traps, a heap that grows to 2 GiB,
+  `-pthread` with `atomics`). The module's own link flags (a factory, its exports, no
+  `main`, `wasmMemory` and `FS` for the host) are in `build-wasm.sh`;
+  test-only flags (NODERAWFS, EXIT_RUNTIME, the `timeout` runner) in
+  `check-wasm.sh`.
 - The native front end (`daemon.rs`, `frontend.rs`, `registry.rs`,
   `rusage.rs`, `shm.rs`, `workers.rs`, `arrow_ipc`'s shared-memory half,
-  `test_util::shm`) is `#[cfg(not(target_os = "emscripten"))]`; `main` is a
-  stub there.
+  `test_util::shm`) is `#[cfg(not(target_os = "emscripten"))]`. There the
+  module (`src/module/`, built natively too, for its tests) answers the
+  host's calls, and `main` is not run.
 - A knob the build cannot honour is refused, naming it: FastTree `threads`
   above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics`, bowtie2
   `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false there and
@@ -249,10 +265,16 @@ check-wasm` and CI's matrix and pins to the families and the script.
 
 ```
 src/
-  main.rs            # Entry point: the module list; runs the daemon (a stub on WebAssembly)
+  main.rs            # Entry point: the module list; runs the daemon (not run on WebAssembly)
+  module/            # WebAssembly module (emscripten and tests only): mod.rs answers requests,
+                     # memory.rs holds blocks and outputs, exports.rs is the C ABI a host calls;
+                     # parity.rs the parity cases (tests)
   daemon.rs          # Native daemon: CLI flags, stdin JSON dispatch, --worker mode, shm deregister
   frontend.rs        # Native front end: input segment → tool → output segments (respond)
-  arrow_ipc.rs       # Arrow IPC over shm: map_shm + decode_stream (read), ShmWriter/ShmOutputs (write)
+  batch.rs           # One batch's run (decode, call, write outputs all or none) and the panic guard,
+                     # shared by the native front end and the WebAssembly module
+  fingerprint.rs     # A batch's (tool, canonical config) fingerprint, and its string form
+  arrow_ipc.rs       # Arrow IPC: decode_stream + encode_stream; over shm: map_shm, ShmWriter/ShmOutputs
   protocol.rs        # Request/Response/ShmOutput JSON types (serde)
   registry.rs        # Per-fingerprint worker registry: routing, eviction, budget
   workers.rs         # Worker implementations: in-process slots and subprocess workers
@@ -260,7 +282,7 @@ src/
   shm.rs             # POSIX shared memory, cleanup registry, signal handlers
   test_util/         # Shared test helpers (cfg(test) only): output checks, rows as TSV, a
                      # generator for simulated data; bowtie2.rs, prodigal.rs and fasttree.rs
-                     # fixtures (per family); shm.rs for shm tests (native only)
+                     # fixtures and oracles (per family); shm.rs for shm tests (native only)
   tools/
     mod.rs           # GplTool/StreamingContext traits, ToolOutput, Runner + open, inventory registry
     fasttree.rs      # FastTree FFI bindings + GplTool impl + tests
@@ -281,7 +303,9 @@ tests/
   subprocess.rs      # Integration tests: subprocess-worker dispatch (bowtie2-align)
   metrics.rs         # Integration tests: the opt-in metrics object
   shell/             # Shell tests for the review tooling and the build lanes (make test-scripts)
-scripts/             # Developer and CI scripts
+scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check-wasm.sh, build-wasm.sh)
+wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
+wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
   agents/gpl-boundary-reviewer.md  # The reviewer's rules
@@ -376,6 +400,11 @@ thread.
   1-based, counted across the request's record batches (`input row 3: null
   name`). The input helpers in `src/tools/mod.rs` (`utf8_column`,
   `non_null`, `c_strings`) give the messages.
+- **Config knobs are parsed strictly**, before the input is read: a knob
+  the tool's `--describe` does not list, a value of the wrong JSON type and
+  an integer out of range are errors naming the knob; a missing or null
+  knob takes its default (`config_knobs_known` and the `config_*` readers
+  in `src/tools/mod.rs`).
 - **Tool registration**: tools self-register via `inventory::submit!`. No
   manual dispatch match arms. Duplicate names are caught at startup.
 - **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,
@@ -680,9 +709,7 @@ The `result` JSON carries `n_genes`, `n_sequences` and, in single-genome
 mode, `model` (`translation_table`, `uses_sd`, `gc_content`,
 `start_weight`), as `prodigal-train` reports it.
 
-**Prodigal config knobs** (`describe_version=5`; parsed strictly: an
-unknown knob, a wrong JSON type or an integer outside C int is an error;
-null means the default):
+**Prodigal config knobs** (`describe_version=5`):
 
 | Knob | Type | Default | Notes |
 |---|---|---|---|
@@ -727,6 +754,13 @@ to `prodigal`), `model` (as Prodigal's result), `closed_ends` and
 A null `read_id` or `sequence1`, or a NUL byte in any of the strings, is
 refused, naming the input row. A batch without `qual2` counts as null
 `qual2`; each quality column must be all null or all set across the input.
+A `.` in a sequence is read as `N`, as bowtie2's FASTA and FASTQ parsers
+read it. Refused, naming the input row, are the reads bowtie2's in-memory
+parser would shorten, skip or fail the batch on without a reason: an empty
+sequence, a sequence character other than a letter or `.`, a quality string
+whose length differs from its read's, a quality character outside the
+range bowtie2 reads (Phred+33's `!` to `~`, and DEL), and a tab in
+`read_id`.
 
 **Bowtie2-align output** (written by gpl-boundary to shm_outputs, label "alignments"; schema_version=2):
 - `read_id: Utf8` -- read name (QNAME)
@@ -810,12 +844,13 @@ directory of `index_path` exists. Config knobs: `nthreads`, `seed`, `offrate`,
 
 ## Arrow IPC write strategy
 
-**Output (`write_batch_to_output_shm`)**: zero-copy via `arrow_ipc::ShmWriter`,
+**Output (`write_batch_to_output_shm`)**: written in place through `arrow_ipc::ShmWriter`,
 which `shm_open`s a fresh segment, sparsely reserves `GPL_BOUNDARY_MAX_SHM_BYTES`
 virtual bytes (default 1 GiB) via a single `ftruncate`, and `mmap`s once. The
 Arrow `StreamWriter` writes directly into the mapping. On `finish()` the
-writer `munmap`s and closes. There is no intermediate `Vec<u8>` and no remap
-during writing. POSIX shm objects are sparse on Linux and macOS, so the 1 GiB
+writer `munmap`s and closes. There is no copy of the whole stream (Arrow's
+encoder builds each message in a buffer of its own, then writes it into the
+mapping) and no remap during writing. POSIX shm objects are sparse on Linux and macOS, so the 1 GiB
 reservation is virtually free for normal-sized outputs. If a tool produces an
 output larger than the cap, `Write::write` returns `WriteZero` and the
 writer's `Drop` unlinks the partial segment.

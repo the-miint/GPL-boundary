@@ -1,10 +1,12 @@
 #!/bin/bash
 # The tool families and the lanes that build them are listed in several
 # places that must agree: Cargo.toml's default features (the families), the
-# Makefile's FAMILIES (make check-features), scripts/check-wasm.sh (its
-# variants and toolchain pins), the Makefile's WASM_VARIANTS (make check-wasm)
-# and CI's wasm job. These checks catch a family or variant one of them
-# lacks, or CI building with a toolchain other than the script's pins.
+# Makefile's FAMILIES (make check-features), scripts/wasm-env.sh (the
+# WebAssembly variants and toolchain pins), the Makefile's WASM_VARIANTS
+# (make check-wasm) and CI's wasm job. These checks catch a family or variant
+# one of them lacks, or CI building with a toolchain other than the pins. So
+# are the module's exports: src/module/exports.rs defines them,
+# scripts/build-wasm.sh exports them, and wasm/test/module.mjs checks them.
 #
 # Usage: bash tests/shell/check_build_lanes.sh
 
@@ -12,7 +14,8 @@ set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-SCRIPT="$ROOT/scripts/check-wasm.sh"
+WASM_ENV="$ROOT/scripts/wasm-env.sh"
+BUILD="$ROOT/scripts/build-wasm.sh"
 MAKEFILE="$ROOT/Makefile"
 CARGO="$ROOT/Cargo.toml"
 CI="$ROOT/.github/workflows/ci.yml"
@@ -34,8 +37,11 @@ report() {
 # Words on stdin, one per line, sorted, then joined by spaces.
 word_set() { tr -s ' ,' '\n\n' | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ $//'; }
 
-# A shell variable's value as the script assigns it (NAME=value or NAME="value").
-script_value() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$SCRIPT" | head -n 1; }
+# A shell variable's value as a script assigns it (NAME=value or NAME="value"),
+# from scripts/wasm-env.sh or the file given second.
+script_value() {
+    sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "${2:-$WASM_ENV}" | head -n 1
+}
 
 # CI's wasm job: the lines from "  wasm:" to the next job.
 WASM_JOB="$(awk '
@@ -64,7 +70,7 @@ ok=0
 [ -n "$families" ] && [ -z "$missing" ] && ok=1
 report "every family has a WebAssembly variant" \
     "a family without one is never built for WebAssembly" "$ok" \
-    "no variant in scripts/check-wasm.sh for:${missing:- (no families found)}"
+    "no variant in scripts/wasm-env.sh for:${missing:- (no families found)}"
 make_variants="$(sed -n 's/^WASM_VARIANTS :*= *//p' "$MAKEFILE" | word_set)"
 ci_variants="$(printf '%s\n' "$WASM_JOB" |
     sed -n 's/^[[:space:]]*variant:[[:space:]]*\[\(.*\)\][[:space:]]*$/\1/p' | word_set)"
@@ -72,9 +78,9 @@ ci_variants="$(printf '%s\n' "$WASM_JOB" |
 ok=0
 [ -n "$script_variants" ] && [ "$make_variants" = "$script_variants" ] &&
     [ "$ci_variants" = "$script_variants" ] && ok=1
-report "the script, make check-wasm and CI's wasm job have the same variants" \
+report "wasm-env.sh, make check-wasm and CI's wasm job have the same variants" \
     "a variant missing from CI or make is never built or tested" "$ok" \
-    "script: [$script_variants]  Makefile: [$make_variants]  ci.yml wasm matrix: [$ci_variants]"
+    "wasm-env.sh: [$script_variants]  Makefile: [$make_variants]  ci.yml wasm matrix: [$ci_variants]"
 
 ok=0
 printf '%s\n' "$WASM_JOB" | grep -q 'scripts/check-wasm\.sh \${{ matrix\.variant }}' && ok=1
@@ -91,9 +97,19 @@ ci_node="$(printf '%s\n' "$WASM_JOB" | sed -n 's/^[[:space:]]*node-version:[[:sp
 ok=0
 [ -n "$emsdk" ] && [ "$ci_emsdk" = "$emsdk" ] && [ -n "$rust" ] && [ "$ci_rust" = "$rust" ] &&
     [ -n "$node" ] && [ "$ci_node" = "$node" ] && ok=1
-report "CI's wasm job uses the script's toolchain pins" \
+report "CI's wasm job uses wasm-env.sh's toolchain pins" \
     "the pins are miint's; CI on other versions would pass on a build miint does not make" "$ok" \
-    "emsdk: script $emsdk, CI ${ci_emsdk:-none}; Rust: script $rust, CI ${ci_rust:-none}; node: script $node, CI ${ci_node:-none}"
+    "emsdk: wasm-env.sh $emsdk, CI ${ci_emsdk:-none}; Rust: wasm-env.sh $rust, CI ${ci_rust:-none}; node: wasm-env.sh $node, CI ${ci_node:-none}"
+
+defined="$(sed -n 's/^pub \(unsafe \)\{0,1\}extern "C" fn \(gb_[a-z_]*\).*/_\2/p' \
+    "$ROOT/src/module/exports.rs" 2> /dev/null | word_set)"
+exported="$(script_value EXPORTS "$BUILD" | word_set)"
+checked="$(sed -n "s/^  '\(_gb_[a-z_]*\)',\$/\1/p" "$ROOT/wasm/test/module.mjs" 2> /dev/null | word_set)"
+ok=0
+[ -n "$defined" ] && [ "$exported" = "$defined" ] && [ "$checked" = "$defined" ] && ok=1
+report "the module exports every function exports.rs defines, and the tests check each" \
+    "a function the link does not export is missing from the module, and the tests do not see it" \
+    "$ok" "exports.rs: [$defined]  build-wasm.sh: [$exported]  module.mjs: [$checked]"
 
 echo ""
 if [ $FAILED -eq 0 ]; then

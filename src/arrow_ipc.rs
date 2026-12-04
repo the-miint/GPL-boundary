@@ -1,7 +1,7 @@
 //! Shared Arrow IPC helpers for reading and writing RecordBatches via POSIX
 //! shared memory.
 //!
-//! ## Output: sparse-mmap zero-copy writer
+//! ## Output: a sparse-mmap writer, with no copy of the whole stream
 //!
 //! `ShmWriter` reserves a large virtual region (default 1 GiB, override via
 //! `GPL_BOUNDARY_MAX_SHM_BYTES`) backed by a sparse `shm_open` segment. POSIX
@@ -9,7 +9,8 @@
 //! allocated on first touch — so the reservation is virtually free. The
 //! Arrow `StreamWriter` writes directly into the mapping; on `finish()` we
 //! `munmap` and `close`. There is exactly one `mmap`, no remaps during
-//! writing, and no `Vec<u8>` intermediate buffer.
+//! writing, and no copy of the whole stream: Arrow's encoder builds each
+//! message in a buffer of its own, which it writes into the mapping.
 //!
 //! The segment's reported file size stays at the over-allocated reservation,
 //! not the actual byte count written. **The reader must use the explicit
@@ -41,21 +42,24 @@
 //! marker. The mmap stays alive until the last batch (and any column it
 //! carries) is dropped, even after `shm_unlink`.
 //!
-//! Only `decode_stream` is built for WebAssembly, which has no POSIX shared
-//! memory; the rest is the native front end's.
+//! `decode_stream` and `encode_stream` work on any buffer and writer, and
+//! are built for WebAssembly too, which has no POSIX shared memory; the
+//! rest is the native front end's.
 
 use arrow::buffer::Buffer;
 use arrow::ipc::reader::StreamDecoder;
+use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
+use std::io::Write;
 
 #[cfg(not(target_os = "emscripten"))]
 use {
+    crate::batch::OutputSink,
     crate::protocol::ShmOutput,
     crate::shm::{ReadOnlyShm, SharedMemory},
     arrow::alloc::Allocation,
-    arrow::ipc::writer::StreamWriter,
     std::ffi::CString,
-    std::io::{self, Write},
+    std::io,
     std::os::raw::{c_int, c_void},
     std::ptr::NonNull,
     std::sync::Arc,
@@ -84,7 +88,7 @@ fn default_max_shm_bytes() -> usize {
 // ---------------------------------------------------------------------------
 
 /// A `std::io::Write` adapter that streams bytes directly into a POSIX shm
-/// region without an intermediate `Vec<u8>`. Used by
+/// region, with no copy of the whole stream. Used by
 /// `write_batch_to_output_shm` to drive Arrow's `StreamWriter` straight at
 /// shared memory.
 ///
@@ -284,7 +288,7 @@ impl Drop for ShmWriter {
 // ---------------------------------------------------------------------------
 
 /// Serialize a RecordBatch to Arrow IPC stream format directly into a new
-/// POSIX shm region — no intermediate `Vec<u8>`. The returned `ShmOutput`
+/// POSIX shm region (`encode_stream` into a `ShmWriter`). The returned `ShmOutput`
 /// names the segment, its label, and the exact byte count written.
 ///
 /// The segment is registered for signal-handler cleanup when it is
@@ -294,21 +298,28 @@ impl Drop for ShmWriter {
 pub fn write_batch_to_output_shm(batch: &RecordBatch, label: &str) -> Result<ShmOutput, String> {
     let mut writer =
         ShmWriter::new(label).map_err(|e| format!("Failed to create output shm: {e}"))?;
-    {
-        let mut sw = StreamWriter::try_new(&mut writer, &batch.schema())
-            .map_err(|e| format!("Failed to create Arrow IPC writer: {e}"))?;
-        sw.write(batch)
-            .map_err(|e| format!("Failed to write Arrow batch: {e}"))?;
-        sw.finish()
-            .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))?;
-        // sw drops here, releasing its borrow of `writer`.
-    }
+    encode_stream(&mut writer, batch)?;
     writer
         .finish()
         .map_err(|e| format!("Failed to finalize output shm: {e}"))
 }
 
-/// A response's output segments, all or none: dropped before `into_vec`,
+/// Write `batch` to `writer` as an Arrow IPC stream (the schema, the
+/// batch, the end-of-stream marker), and return the writer. A writer's
+/// error fails the encoding: the stream it holds is then incomplete.
+pub fn encode_stream<W: Write>(writer: W, batch: &RecordBatch) -> Result<W, String> {
+    let mut stream = StreamWriter::try_new(writer, &batch.schema())
+        .map_err(|e| format!("Failed to create Arrow IPC writer: {e}"))?;
+    stream
+        .write(batch)
+        .map_err(|e| format!("Failed to write Arrow batch: {e}"))?;
+    // Writes the end-of-stream marker first.
+    stream
+        .into_inner()
+        .map_err(|e| format!("Failed to finish Arrow IPC stream: {e}"))
+}
+
+/// A response's output segments, all or none: dropped before `finish`,
 /// it unlinks those written so far, so a batch whose second write fails
 /// leaves no first segment behind.
 #[cfg(not(target_os = "emscripten"))]
@@ -316,15 +327,17 @@ pub fn write_batch_to_output_shm(batch: &RecordBatch, label: &str) -> Result<Shm
 pub struct ShmOutputs(Vec<ShmOutput>);
 
 #[cfg(not(target_os = "emscripten"))]
-impl ShmOutputs {
+impl OutputSink for ShmOutputs {
+    /// The segments, for the response, which hands them to the caller.
+    type Written = Vec<ShmOutput>;
+
     /// Write a batch to a new output segment (`write_batch_to_output_shm`).
-    pub fn write(&mut self, batch: &RecordBatch, label: &str) -> Result<(), String> {
+    fn write(&mut self, batch: &RecordBatch, label: &str) -> Result<(), String> {
         self.0.push(write_batch_to_output_shm(batch, label)?);
         Ok(())
     }
 
-    /// The segments, for the response, which hands them to the caller.
-    pub fn into_vec(mut self) -> Vec<ShmOutput> {
+    fn finish(mut self) -> Vec<ShmOutput> {
         std::mem::take(&mut self.0)
     }
 }
@@ -395,8 +408,6 @@ pub fn map_shm(shm_name: &str, size: usize) -> Result<Buffer, String> {
 /// doesn't meet the type's natural alignment. Forcing strict alignment
 /// turns any misalignment into a decode error so a regression to the slow
 /// path is loud, not silent.
-// In a WebAssembly build only the tests call it so far.
-#[cfg_attr(target_os = "emscripten", allow(dead_code))]
 pub fn decode_stream(mut stream: Buffer) -> Result<Vec<RecordBatch>, String> {
     if stream.is_empty() {
         return Ok(Vec::new());
@@ -605,7 +616,7 @@ mod tests {
         // Handed over, they stay
         let mut outputs = ShmOutputs::default();
         outputs.write(&batch, "kept").unwrap();
-        let kept = outputs.into_vec();
+        let kept = outputs.finish();
         assert!(SharedMemory::open_readonly(&kept[0].name).is_ok());
         let _ = SharedMemory::unlink(&kept[0].name);
     }

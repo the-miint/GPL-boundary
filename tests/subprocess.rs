@@ -936,8 +936,8 @@ fn test_a_worker_answers_every_batch_with_its_context_error() {
     assert_context_errors(&parse_lines(&out.stdout), &[9, 10]);
 }
 
-/// A batch bowtie2 refuses (a quality string shorter or longer than its
-/// read) is answered with an error by its worker, which then aligns the
+/// A refused batch (a quality string shorter or longer than its read) is
+/// answered with an error by its worker, which then aligns the
 /// fingerprint's next batch: a refusal is not a crash.
 #[test]
 fn test_subprocess_refused_batch_leaves_the_worker_running() {
@@ -982,10 +982,7 @@ fn test_subprocess_refused_batch_leaves_the_worker_running() {
         let error = refused["error"].as_str().unwrap();
         // The tool's own refusal, as `run_batch` gives it in-process: not
         // a crash, a dead worker or an unreadable answer.
-        assert!(
-            error.contains("bowtie2 driver threw an exception"),
-            "{error}"
-        );
+        assert!(error.contains("input row 1: qual1 has"), "{error}");
     }
     let aligned = answer(3);
     assert_eq!(aligned["success"].as_bool(), Some(true), "{aligned}");

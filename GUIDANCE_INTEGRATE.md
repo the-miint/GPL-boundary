@@ -18,7 +18,9 @@ The reference integration is FastTree (`ext/fasttree/`, `build.rs`,
 | `build.rs` | Add `build_<tool>()` function, call it from `main()` when the feature is on (`feature_enabled`); call `emscripten_flags` on its `cc::Build`, and branch for emscripten where the library needs it |
 | `src/tools/<tool>.rs` | **New file**: FFI bindings, Arrow schemas, `GplTool` impl, tests |
 | `src/tools/mod.rs` | Add `#[cfg(feature = "<family>")] pub mod <tool>;` and the tool's `describe_version` landmark |
-| `Makefile`, `scripts/check-wasm.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
+| `Makefile`, `scripts/wasm-env.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
+| `wasm/test/tools.test.mjs` | Add the tool to `TOOLS`, under each variant that builds it: the tests check that the WebAssembly module registers exactly those |
+| `src/module/parity.rs`, `src/test_util/<family>.rs` | Add the tool's parity cases to `cases()`, under its feature: the steps a host takes (files, batches) and a check against the oracle the tool's own tests use (the CLI's output, native Linux's), kept in `test_util` so both use the same one; `make check-wasm` replays each case through the WebAssembly module and checks it |
 
 You do **not** need to modify `main.rs`, `daemon.rs`, `protocol.rs`, `frontend.rs`,
 `arrow_ipc.rs` or `shm.rs`, nor `Cargo.toml`'s dependencies unless the tool
@@ -272,20 +274,21 @@ impl GplTool for NewTool {
 
 **`execute()` follows this pattern:**
 
-1. Read the input batches: every batch of the request's stream, in order;
+1. Initialize C config via FFI: `zeroed()` + `config_init()`, then apply
+   the JSON strictly, before the input is read, so a bad knob is refused
+   whatever the input: `config_knobs_known(config, &params)` refuses a
+   knob `--describe` doesn't list, and the `config_*` readers in
+   `crate::tools` refuse a wrong JSON type or an integer out of range,
+   naming the knob, and take null as the default.
+2. Read the input batches: every batch of the request's stream, in order;
    there may be none. Natively they are read-only views of the caller's
    input segment: don't keep them, or anything sliced from them, past the
    call.
-2. Extract columns, validate (a null where the tool needs a value is an
+3. Extract columns, validate (a null where the tool needs a value is an
    error naming the input row), convert to C types (`Vec<CString>` etc.;
    a NUL byte is an error, not an `unwrap`). `utf8_column`, `non_null` and
    `c_strings` in `crate::tools` do these and word the errors. Once the
    input is copied out, `drop(input)` before the C library runs.
-3. Initialize C config via FFI: `zeroed()` + `config_init()`, then apply
-   the JSON strictly: `config_knobs_known(config, &params)` refuses a knob
-   `--describe` doesn't list, and `config_bool`/`config_str`/`config_f64`/
-   `config_cint` (all in `crate::tools`) refuse a wrong JSON type or an
-   integer outside C int, naming the knob, and take null as the default
 4. Create context: `newtool_create(&config)`, check for null
 5. Call the computation: `newtool_run(ctx, ...)`
 6. On error: `strerror(rc)` + `last_error(ctx)` → `Err(format!(...))`,

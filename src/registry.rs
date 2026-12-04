@@ -12,7 +12,7 @@
 //!   live in distinct child processes).
 //! - everything else → `InProcessSlot`.
 //!
-//! ## Eviction (step 4)
+//! ## Eviction
 //!
 //! Two eviction triggers:
 //! 1. **Idle deadline** — any worker whose `last_used + worker_idle_ms <
@@ -36,9 +36,8 @@
 //!
 //! ## Fingerprint
 //!
-//! A fingerprint is the tool name plus the canonical (recursively
-//! key-sorted) JSON serialization of the config. Two configs that differ
-//! only in JSON key ordering produce identical fingerprints.
+//! Workers are keyed by `crate::fingerprint::Fingerprint`: the tool and its
+//! config in canonical JSON.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +45,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::fingerprint::Fingerprint;
 use crate::protocol::{BatchRequest, Response};
 use crate::workers::{InProcessSlot, ResponseTx, SubprocessWorker, Worker, WorkerKind};
 
@@ -100,43 +100,6 @@ impl Default for EvictionConfig {
     }
 }
 
-/// `(tool_name, canonical_config_string)`. Two configs that differ only
-/// in JSON key ordering produce identical fingerprints.
-#[derive(Debug, PartialEq, Eq, Hash, Clone)]
-pub struct Fingerprint {
-    pub tool: String,
-    pub canonical_config: String,
-}
-
-impl Fingerprint {
-    pub fn from_batch(batch: &BatchRequest) -> Self {
-        Self {
-            tool: batch.tool.clone(),
-            canonical_config: canonical_json(&batch.config),
-        }
-    }
-}
-
-fn canonical_json(value: &serde_json::Value) -> String {
-    fn canonicalize(value: &serde_json::Value) -> serde_json::Value {
-        use serde_json::Value;
-        match value {
-            Value::Object(map) => {
-                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-                entries.sort_by(|a, b| a.0.cmp(b.0));
-                let canonical: serde_json::Map<String, Value> = entries
-                    .into_iter()
-                    .map(|(k, v)| (k.clone(), canonicalize(v)))
-                    .collect();
-                Value::Object(canonical)
-            }
-            Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
-            other => other.clone(),
-        }
-    }
-    serde_json::to_string(&canonicalize(value)).unwrap_or_default()
-}
-
 /// Coordinator-owned worker map. Wrapped in `Arc` so the sweeper thread
 /// and the response forwarder can hold references.
 pub struct Registry {
@@ -180,7 +143,7 @@ impl Registry {
     /// over-budget path queues the batch for later dispatch when a slot
     /// frees up.
     pub fn submit(&self, batch: BatchRequest) {
-        let fp = Fingerprint::from_batch(&batch);
+        let fp = Fingerprint::new(&batch.tool, &batch.config);
 
         // Fast path: existing worker.
         if let Some(existing) = self.lookup(&fp) {
@@ -386,7 +349,7 @@ impl Registry {
                 Some(b) => b,
                 None => return,
             };
-            let fp = Fingerprint::from_batch(&batch);
+            let fp = Fingerprint::new(&batch.tool, &batch.config);
 
             // Existing worker for this fingerprint? Dispatch immediately.
             if let Some(existing) = self.lookup(&fp) {
@@ -551,51 +514,6 @@ mod tests {
             worker_idle_ms: idle_ms,
             sweeper_tick_ms: 25,
         }
-    }
-
-    #[test]
-    fn test_canonical_json_orders_keys() {
-        let a = serde_json::json!({"a": 1, "b": 2});
-        let b = serde_json::json!({"b": 2, "a": 1});
-        assert_eq!(canonical_json(&a), canonical_json(&b));
-        assert_eq!(canonical_json(&a), r#"{"a":1,"b":2}"#);
-    }
-
-    #[test]
-    fn test_canonical_json_recurses_into_nested_objects() {
-        let a = serde_json::json!({"outer": {"a": 1, "b": 2}, "x": 3});
-        let b = serde_json::json!({"x": 3, "outer": {"b": 2, "a": 1}});
-        assert_eq!(canonical_json(&a), canonical_json(&b));
-    }
-
-    #[test]
-    fn test_canonical_json_preserves_array_order() {
-        let a = serde_json::json!({"v": [3, 1, 2]});
-        let b = serde_json::json!({"v": [1, 2, 3]});
-        assert_ne!(canonical_json(&a), canonical_json(&b));
-    }
-
-    #[test]
-    fn test_fingerprint_equal_for_reordered_keys() {
-        let b1 = BatchRequest {
-            tool: "prodigal".to_string(),
-            config: serde_json::json!({"meta_mode": true, "trans_table": 11}),
-            shm_input: "/x".to_string(),
-            shm_input_size: 0,
-            batch_id: None,
-            metrics: false,
-            received_at: None,
-        };
-        let b2 = BatchRequest {
-            tool: "prodigal".to_string(),
-            config: serde_json::json!({"trans_table": 11, "meta_mode": true}),
-            shm_input: "/x".to_string(),
-            shm_input_size: 0,
-            batch_id: None,
-            metrics: false,
-            received_at: None,
-        };
-        assert_eq!(Fingerprint::from_batch(&b1), Fingerprint::from_batch(&b2));
     }
 
     #[test]

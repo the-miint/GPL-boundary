@@ -1270,14 +1270,27 @@ impl GplTool for ProdigalTool {
 mod tests {
     use super::*;
     use crate::test_util::{
-        anthus, anthus_batch, assert_anthus_model, assert_outputs_described, column, contigs_batch,
-        fasta_records, gene_coordinates, gff_coordinates, gff_genes, gff_sequences, prediction_of,
-        prodigal_batch, prodigal_truth, scratch_dir, Prediction, PRODIGAL_REF_TRAIN as REF_TRAIN,
+        anthus, anthus_batch, assert_anthus_model, assert_contigs_are_the_clis,
+        assert_genes_are_the_clis, assert_outputs_described, column, contigs_batch,
+        gene_coordinates, gff_coordinates, prediction_of, prodigal_batch, prodigal_truth,
+        scratch_dir, Prediction, PRODIGAL_REF_TRAIN as REF_TRAIN,
         PRODIGAL_REF_TRAIN_SHA256 as REF_TRAIN_SHA256,
     };
-    use arrow::array::{BooleanArray, Float64Array, Int32Array};
+    use arrow::array::Int32Array;
     use arrow::compute::{filter_record_batch, kernels::cmp::eq};
     use arrow::datatypes::{DataType, Field, Schema};
+
+    /// Every knob is parsed strictly, before the input is read or the context opened.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = crate::test_util::execute_on_refused_input(&ProdigalTool);
+        let open = |c: &serde_json::Value| ProdigalTool.create_streaming_context(c).map(|_| ());
+        crate::test_util::assert_config_strict(
+            &ProdigalTool.describe(),
+            serde_json::json!({}),
+            &[&execute, &open],
+        );
+    }
 
     // Test sequences from Prodigal's anthus_aco.fas (960 bp each)
     const TEST_SEQ_1: &str = "ACAGGTTAGAAACTACTCTGTTTTCTGGCTCCTTGTTTAATGCCCTGTCCTATTTTATTGCGAAAATTGTCTGTTTTTCACAGAAAACTGAGAGTAGTCAAGGGATTCCTTGTCCTTTGCTTTGGTCTGCACAGCTGTCTTGTTTTAAGGCCAAGTGGAATGAGACAGCTGACTCTTCAGGTGTGAAAACTTGGATGTAGGTGTAGATTGGCTCTCAGTTGACCTCCAGCTGGTGCAGATTCTTCAGTTTGTTTGATGGAGCTTTGAGAAGTCCTTTCAGACTGAAGGATACTCTGAATTTTAGCTATGGAGATAATGTGGATGTTGTGTGTTTAAGTCCTGTTTGCAGTTTTTTTCTGTTCAGTCAGTTATTTTACTGTGTGAGTCAGGACCCTTAGAAGCCCTCAGTGGCAACCACAGAGCGCACAGTTAATTTTCTGTGCAAGAAAATTAAGATCATACTCTGTGTCCAGGAAAGTCAAGAATATTCCTGGTTTTCTCTACTGTAAAATTTTATCTTGTAACTTGTGTTTGGGTCTGCATGATTATTCAAAAATCTTAGTAGATTTGGAAGGATGTTGCATATTATGGAAACAAAGTTGGAAAAAGTTTGTATCAGTTGCAGTATTTCTTCACATCATTTNTTAACNNCNTNNNNNNNNNGCTTCTGCCACTTGAAAAGACAAATTAAAAACNAATTTATAATGCTTATATGCTTTAGTTACATTNGGGTCTTTCAGTAACTTTAGTGCTTTTGATAGCCATACCTGTGAGNTTGACAGTGTCTAAAATTAGAAGTGTTCCTTTTCTTCTGCTCTTCCCATTCTCGTGTGTCTTCAATAGTTTCTGCAAATAATGATGTGCAGACTTAGCATTGATTCAACAGCAGAGGTAAGCATACCTGTGGCTTACTTGGCTTCAGCTTATCCAGCAGTGCCAACCACTCTCTGTTTGTCTTAC";
@@ -1364,69 +1377,13 @@ mod tests {
         assert_eq!(outputs.contigs.num_rows(), 2);
     }
 
-    /// The genes are the CLI's, in both modes, column by column: each GFF
-    /// CDS line (ID = <seqnum>_<gene_index>, the place, partial,
-    /// start_type, the RBS motif and spacer, NULL where the CLI prints
-    /// "None", gc_cont, and the scores, score= being cscore + sscore), and
-    /// its protein (the -a record).
+    /// The genes are the CLI's, in both modes, column by column
+    /// (`assert_genes_are_the_clis`).
     #[test]
     fn test_genes_are_the_clis() {
-        const START_TYPES: [&str; 4] = ["ATG", "GTG", "TTG", "Edge"];
-        // (column, GFF attribute, the CLI's printed precision)
-        const VALUES: [(&str, &str, f64); 8] = [
-            ("score", "score", 0.005),
-            ("cscore", "cscore", 0.005),
-            ("sscore", "sscore", 0.005),
-            ("rscore", "rscore", 0.005),
-            ("uscore", "uscore", 0.005),
-            ("tscore", "tscore", 0.005),
-            ("confidence", "conf", 0.005),
-            ("gc_cont", "gc_cont", 0.0005),
-        ];
         for (config, gff, proteins) in cli_runs() {
             let Prediction { result, genes, .. } = predict_batch(config, &anthus_batch()).unwrap();
-            let expected = gff_genes(&prodigal_truth(gff));
-            assert_eq!(result["n_genes"], expected.len(), "{gff}");
-            let proteins = fasta_records(&prodigal_truth(proteins));
-            assert_eq!(genes.num_rows(), expected.len(), "{gff}");
-            assert_eq!(proteins.len(), expected.len(), "{gff}");
-
-            let int = |name| column::<Int32Array>(&genes, name).values();
-            let flag = |name, i| column::<BooleanArray>(&genes, name).value(i);
-            let float = |name| column::<Float64Array>(&genes, name).values();
-            let text = |name| column::<StringArray>(&genes, name);
-            let mut nulls = 0;
-            for (i, (gene, (_, letters))) in expected.iter().zip(&proteins).enumerate() {
-                let at = format!("{gff} gene {i}");
-                let attr = |name: &str| gene.attributes[name].as_str();
-                let id = format!("{}_{}", int("seq_index")[i], int("gene_index")[i]);
-                assert_eq!(id, attr("ID"), "{at}");
-                assert_eq!(text("seq_name").value(i), gene.seq_name, "{at}");
-                let place = (int("begin")[i], int("end")[i], int("strand")[i]);
-                assert_eq!(place, (gene.begin, gene.end, gene.strand), "{at}");
-                let partial = ["partial_left", "partial_right"].map(|p| u8::from(flag(p, i)));
-                assert_eq!(
-                    format!("{}{}", partial[0], partial[1]),
-                    attr("partial"),
-                    "{at}"
-                );
-                let start_type = START_TYPES[int("start_type")[i] as usize];
-                assert_eq!(start_type, attr("start_type"), "{at}");
-                for (name, attribute, precision) in VALUES {
-                    let cli: f64 = attr(attribute).parse().unwrap();
-                    let diff = (float(name)[i] - cli).abs();
-                    assert!(diff <= precision + 1e-9, "{at} {name}: {diff}");
-                }
-                for name in ["rbs_motif", "rbs_spacer"] {
-                    let col = text(name);
-                    let ours = (!col.is_null(i)).then(|| col.value(i));
-                    let cli = Some(attr(name)).filter(|&v| v != "None");
-                    assert_eq!(ours, cli, "{at} {name}");
-                    nulls += usize::from(col.is_null(i));
-                }
-                assert_eq!(text("protein").value(i), letters, "{at}");
-            }
-            assert!(nulls > 0, "{gff}: no \"None\" to check");
+            assert_genes_are_the_clis(gff, proteins, &result, &genes);
         }
     }
 
@@ -1475,68 +1432,14 @@ mod tests {
     }
 
     /// One contigs row per input contig, in order, with the CLI's
-    /// sequence and model data (its GFF header lines), and the genes the
-    /// contig has.
+    /// sequence and model data (`assert_contigs_are_the_clis`).
     #[test]
     fn test_contigs_are_the_clis() {
-        let input = anthus();
         for (config, gff, _) in cli_runs() {
             let Prediction {
                 result, contigs, ..
             } = predict_batch(config, &anthus_batch()).unwrap();
-            let truth = prodigal_truth(gff);
-            let (expected, genes) = (gff_sequences(&truth), gff_genes(&truth));
-            assert_eq!(contigs.num_rows(), expected.len(), "{gff}");
-
-            let int = |name| column::<Int32Array>(&contigs, name);
-            let names = column::<StringArray>(&contigs, "seq_name");
-            let gc = column::<Float64Array>(&contigs, "gc_content");
-            let model_gc = column::<Float64Array>(&contigs, "model_gc_content");
-            let uses_sd = column::<BooleanArray>(&contigs, "uses_sd");
-            let (bin, desc) = (
-                int("meta_bin"),
-                column::<StringArray>(&contigs, "model_desc"),
-            );
-            let mut rounded_otherwise = 0;
-            for (i, cli) in expected.iter().enumerate() {
-                let at = format!("{gff} contig {i}");
-                let model_percent = model_gc.value(i) * 100.0;
-                assert_eq!(int("seq_index").value(i).to_string(), cli["seqnum"], "{at}");
-                // anthus_aco.fas has CRLF lines; the CLI keeps the CR
-                assert_eq!(names.value(i), cli["seqhdr"].trim_end(), "{at}");
-                assert_eq!(int("length").value(i).to_string(), cli["seqlen"], "{at}");
-                let table = int("translation_table").value(i).to_string();
-                assert_eq!(table, cli["transl_table"], "{at}");
-                assert_eq!(uses_sd.value(i), cli["uses_sd"] == "1", "{at}");
-                let n_genes = genes
-                    .iter()
-                    .filter(|g| g.seq_name == names.value(i))
-                    .count();
-                assert_eq!(int("n_genes").value(i) as usize, n_genes, "{at}");
-                if cli["run_type"] == "Metagenomic" {
-                    assert_eq!(desc.value(i), cli["model"], "{at}");
-                    let number = cli["model"].split('|').next().unwrap();
-                    assert_eq!(bin.value(i).to_string(), number, "{at}");
-                    let desc_gc = cli["model"].split('|').nth(3).unwrap();
-                    rounded_otherwise += usize::from(desc_gc != format!("{model_percent:.1}"));
-                } else {
-                    assert!(bin.is_null(i) && desc.is_null(i), "{at}");
-                    let model = result["model"]["gc_content"].as_f64();
-                    assert_eq!(Some(model_gc.value(i)), model, "{at}");
-                }
-                // The model's GC, as the CLI prints it
-                assert_eq!(format!("{model_percent:.2}"), cli["gc_cont"], "{at}");
-                // The sequence's GC, which the GFF doesn't have
-                let seq = input[i].1.as_bytes();
-                let n_gc = seq.iter().filter(|b| b"GCgc".contains(b)).count();
-                let want = n_gc as f64 / seq.len() as f64;
-                assert!((gc.value(i) - want).abs() < 1e-12, "{at}");
-            }
-            // model_desc's GC is rounded otherwise in bins 17, 38, 47 and 49:
-            // anthus has bin 49, so model_gc_content isn't read from it
-            if expected[0]["run_type"] == "Metagenomic" {
-                assert!(rounded_otherwise > 0, "{gff}: no bin to tell them apart");
-            }
+            assert_contigs_are_the_clis(gff, &result, &contigs);
         }
     }
 

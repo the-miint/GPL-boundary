@@ -1,97 +1,40 @@
 #!/usr/bin/env bash
-# Build one tool family's unit tests for wasm32-unknown-emscripten and run
-# them under node.
+# Check a variant's WebAssembly build: its unit tests, built for
+# wasm32-unknown-emscripten and run under node; then its module
+# (scripts/build-wasm.sh), loaded and called by the JavaScript tests in
+# wasm/test/ under node, which replay the parity cases the unit tests write
+# (src/module/parity.rs); then the unit tests' check of the replays.
 #
 # Usage: scripts/check-wasm.sh <variant>
-#   variant: one of VARIANTS below: a tool family (the cargo feature of
-#            that name), or bowtie2-threads (bowtie2 built with threads: the
-#            atomics and bulk-memory target features)
-#
-# Needs on PATH, at the versions pinned below: emcc from emsdk (source
-# <emsdk>/emsdk_env.sh first), node, and rustup with the Rust toolchain, its
-# rust-src component and the wasm32-unknown-emscripten target. These are the
-# pins of miint's own WebAssembly build; when miint moves one, it moves here
-# (and in CI's wasm job: tests/shell/check_build_lanes.sh).
+#   variant: one of the VARIANTS in scripts/wasm-env.sh: a tool family (the
+#            cargo feature of that name), or bowtie2-threads (bowtie2 built
+#            with threads: the atomics and bulk-memory target features).
+#            scripts/wasm-env.sh also checks the toolchain against its pins.
 #
 # The flags that every link of this crate for emscripten needs are in
-# build.rs. The ones here are for the test binaries only: NODERAWFS gives
-# them the host's file system, so they read fixtures from the checkout, and
-# EXIT_RUNTIME makes the test harness's exit status node's. The threads
-# variant's test binaries each run under `timeout`, so a hang fails the run.
-# They have no thread pool: under node emscripten starts a worker for each
-# new thread and ignores the pool settings (PTHREAD_POOL_SIZE_STRICT), so a
-# pool's limits are not testable here.
+# build.rs, and the module's own in scripts/build-wasm.sh. The ones here are
+# for the test binaries only: NODERAWFS gives them the host's file system, so
+# they read fixtures from the checkout, and EXIT_RUNTIME makes the test
+# harness's exit status node's. In the threads variant, each test binary and
+# the JavaScript tests run under `timeout`, so a hang fails the run. The test
+# binaries have no thread pool: under node emscripten starts a worker for
+# each new thread and ignores the pool settings (PTHREAD_POOL_SIZE_STRICT),
+# so a pool's limits are not testable here.
 set -euo pipefail
 
-EMSDK_VERSION=6.0.9
-RUST_TOOLCHAIN=1.96.0
-NODE_MIN_MAJOR=22
-NODE_MIN_MINOR=12
-TARGET=wasm32-unknown-emscripten
-VARIANTS="prodigal fasttree bowtie2 bowtie2-threads"
 TIMEOUT_SECONDS=600
 
-die() {
-    echo "check-wasm: $*" >&2
-    exit 1
-}
-
-variant=${1:-}
-case " $VARIANTS " in
-    *" $variant "*) ;;
-    *) die "usage: $0 <$(echo "$VARIANTS" | tr ' ' '|')>" ;;
-esac
-features=$variant
-target_dir=target/wasm
-threads=
-if [ "$variant" = bowtie2-threads ]; then
-    features=bowtie2
-    target_dir=target/wasm-threads
-    threads=yes
-fi
-
 root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/scripts/wasm-env.sh" "${1:-}"
 
-# The toolchain, as pinned
-command -v emcc >/dev/null || die "emcc not on PATH: source <emsdk>/emsdk_env.sh (emsdk $EMSDK_VERSION)"
-emcc_version=$(emcc --version | head -n 1)
-case "$emcc_version" in
-    *" $EMSDK_VERSION "*) ;;
-    *) die "emcc is not emsdk $EMSDK_VERSION: $emcc_version" ;;
-esac
-command -v rustup >/dev/null || die "rustup not on PATH"
-rustup run "$RUST_TOOLCHAIN" rustc --version >/dev/null 2>&1 ||
-    die "Rust $RUST_TOOLCHAIN not installed: rustup toolchain install $RUST_TOOLCHAIN"
-# Captured first: `grep -q` stops reading at its match, and rustup writing on
-# into the closed pipe would then fail the pipeline (pipefail).
-components=$(rustup +"$RUST_TOOLCHAIN" component list --installed)
-printf '%s\n' "$components" | grep -qx 'rust-src' ||
-    die "rust-src missing: rustup +$RUST_TOOLCHAIN component add rust-src"
-targets=$(rustup +"$RUST_TOOLCHAIN" target list --installed)
-printf '%s\n' "$targets" | grep -qx "$TARGET" ||
-    die "$TARGET missing: rustup +$RUST_TOOLCHAIN target add $TARGET"
-command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
-node_version=$(node -p 'process.versions.node')
-node_major=${node_version%%.*}
-node_minor=${node_version#*.}
-node_minor=${node_minor%%.*}
-if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
-    { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
-    die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
-fi
-
-# std is rebuilt with WebAssembly exceptions (-Zbuild-std), which a stable
-# toolchain allows only with RUSTC_BOOTSTRAP. The test binaries run under node.
-export RUSTC_BOOTSTRAP=1
-export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER=node
-rustflags="-Zemscripten-wasm-eh -Dwarnings"
-rustflags="$rustflags -Clink-arg=-sNODERAWFS=1 -Clink-arg=-sEXIT_RUNTIME=1"
+target_dir=target/wasm$suffix
+runner=node
 if [ -n "$threads" ]; then
     command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
-    export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER="timeout $TIMEOUT_SECONDS node"
-    rustflags="$rustflags -Ctarget-feature=+atomics,+bulk-memory"
+    runner="timeout $TIMEOUT_SECONDS node"
 fi
-export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="$rustflags"
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER="$runner"
+export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS="$wasm_rustflags -Clink-arg=-sNODERAWFS=1 -Clink-arg=-sEXIT_RUNTIME=1"
 
 cd "$root"
 
@@ -106,9 +49,27 @@ if [ "$variant" = fasttree ]; then
     fi
 fi
 
-# The binary itself (a stub there) builds without warnings, then the tests run.
-for command in build test; do
-    cargo +"$RUST_TOOLCHAIN" "$command" -Zbuild-std=std,panic_unwind \
-        --target "$TARGET" --target-dir "$target_dir" \
-        --bin gpl-boundary --no-default-features --features "$features"
-done
+unit_tests=(cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind
+    --target "$TARGET" --target-dir "$target_dir"
+    --bin gpl-boundary --no-default-features --features "$features")
+
+# The tests also write the JavaScript tests' payloads and the parity cases
+# (NODERAWFS shows them the host's environment).
+dist=$root/target/wasm-dist/$variant
+payloads=$dist/payloads cases=$dist/cases replay=$dist/replay
+rm -rf -- "$payloads" "$cases" "$replay"
+GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
+
+# The module (built, as the tests are, with warnings as errors), through its
+# exports; the JavaScript tests replay the parity cases into $replay.
+module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
+GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$replay \
+    GB_VARIANT=$variant $runner --test wasm/test/*.test.mjs
+
+# Each replay, checked as the unit tests check each case in-process. A
+# filter that matches no test passes, so the run must report the check.
+checker=module::parity::tests::test_replayed_outputs_pass_their_checks
+GB_ABI_REPLAY=$replay "${unit_tests[@]}" -- --ignored --exact --color never "$checker" |
+    tee "$dist/checker.log"
+grep -qx "test $checker \.\.\. ok" "$dist/checker.log" ||
+    die "the replay check $checker did not run"

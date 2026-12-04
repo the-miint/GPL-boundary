@@ -72,16 +72,18 @@ jobs:
       # Each tool family built alone, linted and its tool tests run.
       - run: make check-features
 
-  # Each tool family's unit tests built for wasm32-unknown-emscripten and run
-  # under node, with the toolchain scripts/check-wasm.sh pins (miint's);
-  # tests/shell/check_build_lanes.sh holds the matrix and the pins to it.
+  # Each variant's unit tests built for wasm32-unknown-emscripten and run
+  # under node, then its module, through the JavaScript tests and the parity
+  # replay (scripts/check-wasm.sh), with the toolchain scripts/wasm-env.sh
+  # pins (miint's); tests/shell/check_build_lanes.sh holds the matrix and the
+  # pins to it.
   wasm:
     strategy:
       fail-fast: false
       matrix:
         variant: [prodigal, fasttree, bowtie2, bowtie2-threads]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -100,7 +102,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.variant }}
-          workspaces: ". -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}"
+          workspaces: |
+            . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}
+            . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-module-threads' || 'target/wasm-module' }}
       - run: scripts/check-wasm.sh ${{ matrix.variant }}
 
   fmt:

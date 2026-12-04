@@ -2,8 +2,9 @@
 //! and returns the SOA tree as a record batch.
 
 use crate::tools::{
-    c_strings, checked_cint, non_null, thread_count, utf8_column, ConfigParam, FieldDescription,
-    GplTool, OutputDescription, ToolDescription, ToolOutput,
+    c_strings, checked_cint, config_array, config_bool, config_f64, config_i64, config_knobs_known,
+    config_str, non_null, thread_count, utf8_column, ConfigParam, FieldDescription, GplTool,
+    OutputDescription, ToolDescription, ToolOutput,
 };
 use arrow::array::{
     BooleanArray, Float64Builder, Int32Array, Int64Array, Int64Builder, StringArray,
@@ -254,23 +255,21 @@ fn apply_json_to_config(
     config: &serde_json::Value,
     ft_config: &mut FastTreeConfig,
 ) -> Result<(), String> {
+    config_knobs_known(config, &FastTreeTool.describe().config_params)?;
+
     // seq_type
-    ft_config.seq_type = match config.get("seq_type").and_then(|v| v.as_str()) {
+    ft_config.seq_type = match config_str(config, "seq_type")? {
         Some("nucleotide") => 2,
         Some("protein") => 1,
         Some("auto") | None => 0,
         Some(other) => return Err(format!("invalid seq_type: {other:?}")),
     };
 
-    if let Some(seed) = config.get("seed").and_then(|v| v.as_i64()) {
+    if let Some(seed) = config_i64(config, "seed")? {
         ft_config.seed = seed;
     }
 
-    if config
-        .get("verbose")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
+    if config_bool(config, "verbose")?.unwrap_or(false) {
         ft_config.log_callback = Some(stderr_log_callback);
     }
 
@@ -278,11 +277,8 @@ fn apply_json_to_config(
     // Conflict check runs first so users hitting both errors at once see
     // the more useful message. (`{nosupport: true, bootstrap: -1}` would
     // otherwise mask the conflict behind a range error.)
-    let bootstrap = config.get("bootstrap").and_then(|v| v.as_i64());
-    let nosupport = config
-        .get("nosupport")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let bootstrap = config_i64(config, "bootstrap")?;
+    let nosupport = config_bool(config, "nosupport")?.unwrap_or(false);
     if let Some(b) = bootstrap {
         if nosupport && b != 0 {
             return Err(format!(
@@ -300,8 +296,8 @@ fn apply_json_to_config(
     }
 
     // pseudo + pseudo_weight
-    let pseudo = config.get("pseudo").and_then(|v| v.as_bool());
-    let pseudo_weight = config.get("pseudo_weight").and_then(|v| v.as_f64());
+    let pseudo = config_bool(config, "pseudo")?;
+    let pseudo_weight = config_f64(config, "pseudo_weight")?;
     if let Some(w) = pseudo_weight {
         if pseudo != Some(true) {
             return Err(format!(
@@ -327,7 +323,7 @@ fn apply_json_to_config(
     // The CLI's `-fastest` clamps `nni_rounds = min(nni_rounds, 2)`;
     // see the `fastest` block below for the explicit conflict the JSON
     // adapter rejects in lieu of replicating that clamp.
-    if let Some(v) = config.get("nni").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "nni")? {
         if v < 0 {
             return Err(format!(
                 "nni must be >= 0 (got {v}); omit the field to use the C library's auto default"
@@ -337,7 +333,7 @@ fn apply_json_to_config(
     }
 
     // spr
-    if let Some(v) = config.get("spr").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "spr")? {
         if v < 0 {
             return Err(format!("spr must be >= 0 (got {v})"));
         }
@@ -345,11 +341,8 @@ fn apply_json_to_config(
     }
 
     // mlnni + noml
-    let mlnni = config.get("mlnni").and_then(|v| v.as_i64());
-    let noml = config
-        .get("noml")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let mlnni = config_i64(config, "mlnni")?;
+    let noml = config_bool(config, "noml")?.unwrap_or(false);
     if let Some(v) = mlnni {
         if v < 0 {
             return Err(format!(
@@ -369,7 +362,7 @@ fn apply_json_to_config(
     }
 
     // mlacc
-    if let Some(v) = config.get("mlacc").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "mlacc")? {
         if v < 1 {
             return Err(format!("mlacc must be >= 1 (got {v})"));
         }
@@ -377,7 +370,7 @@ fn apply_json_to_config(
     }
 
     // cat
-    if let Some(v) = config.get("cat").and_then(|v| v.as_i64()) {
+    if let Some(v) = config_i64(config, "cat")? {
         if v < 1 {
             return Err(format!("cat must be >= 1 (got {v})"));
         }
@@ -390,7 +383,7 @@ fn apply_json_to_config(
     // environment. We override to 1 unless the caller explicitly opts
     // in — single-thread is deterministic, multi-thread is not.
     // A WebAssembly build has no OpenMP (build.rs), so it has one thread.
-    let threads = config.get("threads").and_then(|v| v.as_i64()).unwrap_or(1);
+    let threads = config_i64(config, "threads")?.unwrap_or(1);
     let has_threads = !cfg!(target_os = "emscripten");
     ft_config.n_threads = thread_count("threads", checked_cint("threads", threads)?, has_threads)?;
 
@@ -398,7 +391,7 @@ fn apply_json_to_config(
     // Resolve the model string before consulting GTR arrays so a single
     // pass can validate cross-knob constraints. `seq_type` was set above;
     // 1 = protein, 2 = nucleotide, 0 = auto.
-    let model_str = config.get("model").and_then(|v| v.as_str());
+    let model_str = config_str(config, "model")?;
     let model_value: c_int = match model_str {
         None | Some("auto") => 0,
         Some("jtt") => 1,
@@ -431,17 +424,14 @@ fn apply_json_to_config(
     }
     ft_config.model = model_value;
 
-    let gtrrates = config.get("gtrrates");
-    let gtrfreq = config.get("gtrfreq");
+    let gtrrates = config_array(config, "gtrrates")?;
+    let gtrfreq = config_array(config, "gtrfreq")?;
     if (gtrrates.is_some() || gtrfreq.is_some()) && model_value != 5 {
         return Err(
             "config conflict: gtrrates/gtrfreq are only valid with model=\"gtr\"".to_string(),
         );
     }
-    if let Some(rates) = gtrrates {
-        let arr = rates.as_array().ok_or_else(|| {
-            "gtrrates must be a JSON array of 6 numbers [ac, ag, at, cg, ct, gt]".to_string()
-        })?;
+    if let Some(arr) = gtrrates {
         if arr.len() != 6 {
             return Err(format!(
                 "gtrrates must have exactly 6 entries (got {})",
@@ -459,10 +449,7 @@ fn apply_json_to_config(
         }
         ft_config.gtr_from_alignment = 0;
     }
-    if let Some(freq) = gtrfreq {
-        let arr = freq
-            .as_array()
-            .ok_or_else(|| "gtrfreq must be a JSON array of 4 numbers [A, C, G, T]".to_string())?;
+    if let Some(arr) = gtrfreq {
         if arr.len() != 4 {
             return Err(format!(
                 "gtrfreq must have exactly 4 entries (got {})",
@@ -489,7 +476,8 @@ fn apply_json_to_config(
     // by zeroing `use_top_hits`, which the C library uses to derive
     // `tophitsMult`. Knob 4 (top/notop/topm) will reject the explicit
     // `slow + top` conflict at that layer.
-    if let Some(b) = config.get("slow").and_then(|v| v.as_bool()) {
+    let slow = config_bool(config, "slow")?;
+    if let Some(b) = slow {
         ft_config.slow = i32::from(b);
         if b {
             ft_config.use_top_hits = 0;
@@ -497,8 +485,8 @@ fn apply_json_to_config(
     }
 
     // bionj + nj
-    let bionj = config.get("bionj").and_then(|v| v.as_bool());
-    let nj = config.get("nj").and_then(|v| v.as_bool());
+    let bionj = config_bool(config, "bionj")?;
+    let nj = config_bool(config, "nj")?;
     if bionj == Some(true) && nj == Some(true) {
         return Err(
             "config conflict: bionj=true and nj=true are mutually exclusive \
@@ -521,16 +509,10 @@ fn apply_json_to_config(
     // here we surface the explicit user-level conflicts so callers
     // get a clear error instead of either an assertion failure (the
     // raw C library on `slow + top_hits_mult > 0`) or silent override.
-    let top = config.get("top").and_then(|v| v.as_bool());
-    let notop = config
-        .get("notop")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let topm = config.get("topm").and_then(|v| v.as_f64());
-    let slow_set = config
-        .get("slow")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let top = config_bool(config, "top")?;
+    let notop = config_bool(config, "notop")?.unwrap_or(false);
+    let topm = config_f64(config, "topm")?;
+    let slow_set = slow.unwrap_or(false);
 
     if top == Some(true) && notop {
         return Err("config conflict: top=true and notop=true are mutually exclusive".to_string());
@@ -561,12 +543,12 @@ fn apply_json_to_config(
     }
 
     // quote
-    if let Some(b) = config.get("quote").and_then(|v| v.as_bool()) {
+    if let Some(b) = config_bool(config, "quote")? {
         ft_config.quote_names = i32::from(b);
     }
 
     // gamma
-    if let Some(b) = config.get("gamma").and_then(|v| v.as_bool()) {
+    if let Some(b) = config_bool(config, "gamma")? {
         // FastTree fits the gamma model after ML NNI, over its rate
         // categories; with ML NNI off or one category it reports -1, as
         // when gamma is off.
@@ -598,7 +580,7 @@ fn apply_json_to_config(
     // `FastTree -fastest`, which is not what callers expect. Reject
     // explicitly until the upstream API catches up; `fastest=false`
     // is accepted as a no-op (matches the C default).
-    if let Some(true) = config.get("fastest").and_then(|v| v.as_bool()) {
+    if let Some(true) = config_bool(config, "fastest")? {
         return Err(
             "fastest=true is not yet supported: the ext/fasttree library API exposes \
              only a subset of the CLI's -fastest flag (missing tophitsRefresh and \
@@ -992,6 +974,12 @@ impl GplTool for FastTreeTool {
         config: &serde_json::Value,
         input: Vec<RecordBatch>,
     ) -> Result<ToolOutput, String> {
+        // The config first, so a bad knob is refused whatever the input.
+        // SAFETY: `fasttree_config_init` fills a plain struct of values.
+        let mut ft_config: FastTreeConfig = unsafe { std::mem::zeroed() };
+        unsafe { fasttree_config_init(&mut ft_config) };
+        apply_json_to_config(config, &mut ft_config)?;
+
         let (names, sequences) = Self::read_input(&input)?;
         // Copied out: release the input before the build
         drop(input);
@@ -1013,10 +1001,6 @@ impl GplTool for FastTreeTool {
         let c_seq_ptrs: Vec<*const c_char> = c_seqs.iter().map(|s| s.as_ptr()).collect();
 
         unsafe {
-            let mut ft_config: FastTreeConfig = std::mem::zeroed();
-            fasttree_config_init(&mut ft_config);
-            apply_json_to_config(config, &mut ft_config)?;
-
             let ctx = fasttree_create(&ft_config);
             if ctx.is_null() {
                 return Err("Failed to create fasttree context (out of memory)".to_string());
@@ -1175,11 +1159,23 @@ unsafe fn soa_to_record_batch(tree: &FastTreeSoa) -> Result<RecordBatch, String>
 mod tests {
     use super::*;
     use crate::test_util::{
-        assert_outputs_described, extracted_16s_phylip, outputs_of, parse_interleaved_phylip,
-        simulated_alignment, subset_alignment,
+        alignment_batch, assert_outputs_described, assert_simulated_tree, canonical_newick,
+        extracted_16s_phylip, outputs_of, parse_interleaved_phylip, simulated_alignment,
+        subset_alignment, tree_newick, FASTTREE_16S_50_NEWICK, SIMULATED_NEWICK,
     };
     use arrow::array::{Array, Float64Array};
     use std::ffi::CString;
+
+    /// Every knob is parsed strictly, before the input is read.
+    #[test]
+    fn test_every_knob_is_parsed_strictly() {
+        let execute = crate::test_util::execute_on_refused_input(&FastTreeTool);
+        crate::test_util::assert_config_strict(
+            &FastTreeTool.describe(),
+            serde_json::json!({}),
+            &[&execute],
+        );
+    }
 
     // Test-only FFI binding for `fasttree_tree_soa_to_newick`.
     // Used by parity tests to serialize a library-built SOA tree into the
@@ -1227,20 +1223,6 @@ mod tests {
     fn tree_of(output: ToolOutput) -> (serde_json::Value, RecordBatch) {
         let (result, [tree]) = outputs_of(output, [TREE.label]);
         (result, tree)
-    }
-
-    fn make_input_batch_owned(alignment: &[(String, String)]) -> RecordBatch {
-        let schema = Arc::new(input_schema());
-        let names: Vec<&str> = alignment.iter().map(|(n, _)| n.as_str()).collect();
-        let seqs: Vec<&str> = alignment.iter().map(|(_, s)| s.as_str()).collect();
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(names)),
-                Arc::new(StringArray::from(seqs)),
-            ],
-        )
-        .unwrap()
     }
 
     #[test]
@@ -1583,7 +1565,7 @@ mod tests {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
         assert_eq!(alignment.len(), 50);
 
-        let batch = make_input_batch_owned(&alignment);
+        let batch = alignment_batch(&alignment);
         let config = serde_json::json!({
             "seq_type": "nucleotide",
             "seed": 12345,
@@ -1753,25 +1735,9 @@ mod tests {
 
     /// Native-FastTree parity baseline: 50-sequence subset of
     /// `ext/fasttree/16S_500.tar.gz`'s `16S.1.p`, default config + fixed
-    /// seed, support values included.
-    ///
-    /// Regenerated with conda's `fasttree=2.2.0`:
-    ///   conda run -n fasttree FastTree -nt -seed 12345 \
-    ///       target/scratch/16S.1.50seq.fasta
-    /// where `target/scratch/16S.1.50seq.fasta` was produced by
-    ///   python3 scripts/subset-phylip-to-fasta.py 50 \
-    ///       < target/fasttree-testdata/16S.1.p
-    ///
-    /// If this test ever drifts, our linked `ext/fasttree` library has
-    /// diverged from upstream behavior — investigate before regenerating.
-    /// (See `REPORT-fasttree-library-cli-divergence.md` and
-    /// `REPORT-fasttree-cfcfd94-thread-safety-regression.md` for the
-    /// 2026-04-28 round-trip with the FastTree submodule team that
-    /// established this parity in the first place.)
+    /// seed, support values included (`FASTTREE_16S_50_NEWICK`).
     #[test]
     fn test_fasttree_50seq_parity_baseline() {
-        const EXPECTED: &str = "((10607:0.108728183,1828:0.122617756)0.968:0.029784172,((((112138:0.033883874,11326:0.060069834)1.000:0.139823276,(72728:0.469274735,(2181:0.170590261,(77434:0.082689947,(99565:0.092547907,101540:0.104777748)0.801:0.027296752)0.978:0.045947821)0.997:0.073100991)0.890:0.044420886)0.922:0.017371404,((105325:0.067027677,11179:0.058740204)1.000:0.135281789,(((109612:0.038444192,(52575:0.041602501,19103:0.029245209)0.825:0.010775536)1.000:0.071852375,((69848:0.052322287,(8071:0.038960071,((102957:0.036993227,(37204:0.032886181,(9944:0.010841675,9669:0.016835590)0.944:0.009614309)1.000:0.031400631)0.969:0.017801804,(75690:0.052930806,114738:0.048955244)0.188:0.004986093)1.000:0.051618818)0.926:0.026253833)0.890:0.016831614,72638:0.036015850)0.501:0.012705519)0.999:0.048395482,(111880:0.082925522,(29930:0.067479705,((100639:0.061363527,(54630:0.028632074,65474:0.058988375)0.981:0.023574978)0.063:0.007656523,(89315:0.034813563,(5903:0.034324338,101793:0.046061462)1.000:0.116234675)0.461:0.010309408)0.995:0.029255734)0.611:0.023606761)1.000:0.038934525)0.293:0.011670275)0.322:0.015313215)0.916:0.013617425,38854:0.119745452)0.925:0.012283122,(((109556:0.094712097,(83619:0.093304494,(40531:0.116098375,104854:0.036481237)0.988:0.026154190)0.861:0.013688556)0.964:0.022623573,(16077:0.122036067,(92528:0.125166108,(102607:0.120186435,(84810:0.012379015,3353:0.009442461)1.000:0.064244782)1.000:0.061086276)0.614:0.021412930)0.841:0.024118426)0.688:0.017162443,((103543:0.090887321,(78515:0.081205030,114176:0.179495854)0.994:0.040873948)0.997:0.048795167,(114317:0.128771221,((100492:0.037183916,104661:0.039529991)0.251:0.007801462,((25310:0.014386300,100957:0.035791254)0.877:0.005488228,22197:0.059582638)0.602:0.005619043)1.000:0.080180535)0.091:0.017948287)0.500:0.017997704)0.921:0.015062351);\n";
-
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
         let actual = unsafe {
             build_newick_via_json(
@@ -1781,7 +1747,7 @@ mod tests {
             )
         }
         .unwrap();
-        assert_eq!(actual, EXPECTED);
+        assert_eq!(actual, FASTTREE_16S_50_NEWICK);
     }
 
     // === bootstrap + nosupport ===
@@ -2274,108 +2240,11 @@ mod tests {
 
     // === simulated alignment ===
 
-    /// A Newick token: punctuation or a name, or the number after `)` (a
-    /// support value) or `:` (a branch length).
-    #[derive(Debug)]
-    enum NewickToken<'a> {
-        Text(&'a str),
-        Support(f64),
-        Length(f64),
-    }
-
-    fn newick_tokens(newick: &str) -> Vec<NewickToken<'_>> {
-        let mut tokens = Vec::new();
-        let mut after = None;
-        let mut rest = newick;
-        while !rest.is_empty() {
-            let end = rest.find(|c| "(),:;".contains(c)).unwrap_or(rest.len());
-            let (word, tail) = rest.split_at(end);
-            if !word.is_empty() {
-                tokens.push(match after {
-                    Some(':') => NewickToken::Length(word.parse().unwrap()),
-                    Some(')') => NewickToken::Support(word.parse().unwrap()),
-                    _ => NewickToken::Text(word),
-                });
-            }
-            if tail.is_empty() {
-                break;
-            }
-            tokens.push(NewickToken::Text(&tail[..1]));
-            after = tail.chars().next();
-            rest = &tail[1..];
-        }
-        tokens
-    }
-
-    /// The largest differences between two Newick strings' support values
-    /// and between their branch lengths, or the first token where their
-    /// names or structure differ.
-    fn newick_deviation(actual: &str, expected: &str) -> Result<(f64, f64), String> {
-        let (actual, expected) = (newick_tokens(actual), newick_tokens(expected));
-        let (mut support, mut length) = (0f64, 0f64);
-        for (i, pair) in actual.iter().zip(&expected).enumerate() {
-            match pair {
-                (NewickToken::Text(a), NewickToken::Text(e)) if a == e => {}
-                (NewickToken::Support(a), NewickToken::Support(e)) => {
-                    support = support.max((a - e).abs())
-                }
-                (NewickToken::Length(a), NewickToken::Length(e)) => {
-                    length = length.max((a - e).abs())
-                }
-                (a, e) => return Err(format!("token {i} is {a:?}, expected {e:?}")),
-            }
-        }
-        if actual.len() != expected.len() {
-            return Err(format!(
-                "{} tokens, expected {}",
-                actual.len(),
-                expected.len()
-            ));
-        }
-        Ok((support, length))
-    }
-
-    /// `newick_deviation` reports number drift, and refuses a name or
-    /// structure change.
-    #[test]
-    fn test_newick_deviation() {
-        let tree = "((a:0.1,b:0.2)0.900:0.3,c:0.4);\n";
-        let (support, length) = newick_deviation(tree, tree).unwrap();
-        assert_eq!((support, length), (0.0, 0.0));
-        let drift = "((a:0.1,b:0.25)0.902:0.3,c:0.4);\n";
-        let (support, length) = newick_deviation(drift, tree).unwrap();
-        assert!((support - 0.002).abs() < 1e-12 && (length - 0.05).abs() < 1e-12);
-        for other in [
-            "((a:0.1,d:0.2)0.900:0.3,c:0.4);\n",
-            "((a:0.1,c:0.2)0.900:0.3,b:0.4);\n",
-            "(a:0.1,(b:0.2,c:0.4)0.900:0.3);\n",
-            "((a:0.1,b:0.2)0.900:0.3,c:0.4,d:0.5);\n",
-            "((a:0.1,b:0.2)0.900:0.3,c:0.4);",
-        ] {
-            assert!(newick_deviation(other, tree).is_err(), "{other}");
-        }
-    }
-
     /// A simulated alignment (`simulated_alignment(60, 600)`, the
-    /// adapter's defaults) gives native Linux's tree on every target: the
-    /// same names, structure and branch lengths (as the Newick prints
-    /// them), a log-likelihood within `LOG_LK_BOUND`, and support values
-    /// that differ by at most one of the 1000 SH-like resamples. Under node
-    /// the log-likelihood is bit-equal and one support value differs by
-    /// one resample (0.791 natively, 0.792); the 16S parity tests above
-    /// are exact there. Another libm, or fused multiply-adds (macOS
-    /// arm64), may move the log-likelihood's last bits: the bound allows
-    /// that and nothing a change to the tree would do.
-    ///
-    /// `EXPECTED` and `EXPECTED_LOG_LK` are the output of this test on
-    /// x86-64 Linux (gcc); a failure prints the tree it got.
+    /// adapter's defaults) gives native Linux's tree on every target
+    /// (`assert_simulated_tree`).
     #[test]
     fn test_simulated_alignment_matches_native() {
-        const EXPECTED: &str = "(((s17:0.000000005,s31:0.044300198)1.000:0.044275331,s19:0.039035554)0.879:0.000000005,((s11:0.000000005,((s12:0.000000005,(s45:0.048525743,s18:0.036610236)0.726:0.000000005)1.000:0.035491869,(s14:0.000000005,((s25:0.000556649,s50:0.029989752)1.000:0.042654882,(s21:0.000000005,(s36:0.000000005,(s47:0.044132968,(s53:0.000000005,(s56:0.002086604,s58:0.058592459)1.000:0.047538871)1.000:0.040010687)0.000:0.000000005)1.000:0.024690005)0.412:0.002397569)1.000:0.038351156)1.000:0.051769704)0.744:0.001505468)1.000:0.030700138,((s7:0.000000005,(s20:0.037879375,s29:0.049082712)0.913:0.000000005)0.989:0.000000005,s10:0.040031480)1.000:0.036320946)0.736:0.001850489,(((s6:0.030308218,(s27:0.000000005,(s42:0.000000005,s44:0.038241541)1.000:0.024606069)1.000:0.034452528)0.754:0.001837142,((s9:0.000000005,((s16:0.000000005,s57:0.044250065)0.999:0.037388407,(s40:0.034760007,((s24:0.000000005,s51:0.037405691)1.000:0.028940763,s22:0.000000005)0.000:0.000000005)0.999:0.030877127)0.743:0.001593312)1.000:0.039575692,((s5:0.003464763,s13:0.032468247)1.000:0.036192241,(s0:0.000000006,(s1:0.044474961,((s2:0.000000005,(((s3:0.000000005,((s15:0.036971719,s37:0.059423187)0.904:0.000000005,((s30:0.000160134,s33:0.055209621)1.000:0.057308248,((s23:0.001827999,s28:0.035392969)1.000:0.050839074,(s8:0.000000005,(s26:0.000000005,((s32:0.001848947,s54:0.026542900)1.000:0.034743640,(s34:0.000000005,(s41:0.000000005,s48:0.045363995)1.000:0.044516715)1.000:0.046588726)0.761:0.000000005)1.000:0.026554847)1.000:0.045216670)0.379:0.004058363)0.908:0.000000005)0.000:0.000000005)0.883:0.000000005,(s39:0.055056656,((s49:0.000000005,s55:0.033492846)1.000:0.039502092,(s35:0.000000005,(s59:0.052327489,(s38:0.000000005,s43:0.042567547)0.763:0.002934489)1.000:0.032148201)0.721:0.000000005)1.000:0.047316539)0.427:0.002871090)1.000:0.051063189,s46:0.044065193)0.881:0.007494718)1.000:0.053904061,s52:0.056581929)0.742:0.001538959)0.209:0.000000005)0.756:0.002333702)1.000:0.040227992)0.926:0.000000006)0.791:0.000000005,s4:0.000000005)0.000:0.000000005);\n";
-        const EXPECTED_LOG_LK: f64 = -10930.437394140266;
-        const LOG_LK_BOUND: f64 = 1e-6;
-        const RESAMPLES: f64 = 1000.0;
-
         let alignment = simulated_alignment(60, 600);
         let (newick, log_lk) = unsafe {
             build_newick_via_c(
@@ -2385,20 +2254,23 @@ mod tests {
             )
         }
         .unwrap();
-        let (support, length) =
-            newick_deviation(&newick, EXPECTED).unwrap_or_else(|e| panic!("{e}; tree: {newick}"));
-        assert!(
-            (support * RESAMPLES).round() <= 1.0,
-            "a support value differs by {support}; tree: {newick}"
-        );
-        assert!(
-            length == 0.0,
-            "a branch length differs by {length}; tree: {newick}"
-        );
-        assert!(
-            (log_lk - EXPECTED_LOG_LK).abs() <= LOG_LK_BOUND,
-            "log-likelihood {log_lk:?}, expected {EXPECTED_LOG_LK:?}"
-        );
+        assert_simulated_tree(&newick, log_lk, SIMULATED_NEWICK);
+    }
+
+    /// The tree output, written as Newick (`tree_newick`), is the C
+    /// library's Newick of the same tree, with the children in the same
+    /// order (`canonical_newick`).
+    #[test]
+    fn test_the_tree_output_is_the_c_librarys_tree() {
+        let alignment = simulated_alignment(60, 600);
+        let config = serde_json::json!({});
+        let (newick, _) = unsafe {
+            build_newick_via_c(&alignment, |cfg| apply_json_to_config(&config, cfg), true)
+        }
+        .unwrap();
+        let input = alignment_batch(&alignment);
+        let (_, tree) = tree_of(FastTreeTool.execute(&config, vec![input]).unwrap());
+        assert_eq!(tree_newick(&tree), canonical_newick(&newick));
     }
 
     // === threads ===
@@ -2455,7 +2327,7 @@ mod tests {
     fn test_threads_4_sanity() {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
 
-        let batch = make_input_batch_owned(&alignment);
+        let batch = alignment_batch(&alignment);
         let output = FastTreeTool
             .execute(
                 &serde_json::json!({"seq_type": "nucleotide", "seed": 12345, "threads": 4}),
@@ -2704,6 +2576,26 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.gtr_rates, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(cfg.gtr_from_alignment, 0);
+    }
+
+    /// A null `gtrrates` or `gtrfreq` is absent, as every knob's null is:
+    /// the rates and frequencies stay estimated, and without `model: "gtr"`
+    /// neither is refused.
+    #[test]
+    fn test_null_gtr_arrays_are_absent() {
+        let apply = |config: serde_json::Value| {
+            let mut cfg: FastTreeConfig = unsafe { std::mem::zeroed() };
+            unsafe { fasttree_config_init(&mut cfg) };
+            apply_json_to_config(&config, &mut cfg)
+                .map(|()| (cfg.gtr_rates, cfg.gtr_freq, cfg.gtr_from_alignment))
+        };
+        let gtr = serde_json::json!({"seq_type": "nucleotide", "model": "gtr"});
+        let mut nulls = gtr.clone();
+        nulls["gtrrates"] = serde_json::Value::Null;
+        nulls["gtrfreq"] = serde_json::Value::Null;
+        assert_eq!(apply(nulls).unwrap(), apply(gtr).unwrap());
+        let without_gtr = serde_json::json!({"gtrrates": null, "gtrfreq": null});
+        assert!(apply(without_gtr).is_ok());
     }
 
     /// Explicit `gtrfreq` clears `gtr_from_alignment` and copies the
@@ -3169,7 +3061,7 @@ mod tests {
         let with = FastTreeTool
             .execute(
                 &serde_json::json!({"seq_type": "nucleotide", "seed": 12345, "gamma": true}),
-                vec![make_input_batch_owned(&alignment)],
+                vec![alignment_batch(&alignment)],
             )
             .expect("gamma=true failed");
         let glk = with.result["stats"]["gamma_log_lk"]
@@ -3180,7 +3072,7 @@ mod tests {
         let without = FastTreeTool
             .execute(
                 &serde_json::json!({"seq_type": "nucleotide", "seed": 12345}),
-                vec![make_input_batch_owned(&alignment)],
+                vec![alignment_batch(&alignment)],
             )
             .expect("gamma absent failed");
         let glk_off = without.result["stats"]["gamma_log_lk"]
