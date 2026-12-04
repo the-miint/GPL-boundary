@@ -200,7 +200,7 @@ cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
 make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
-make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module, under node
+make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module and the parity replay, under node
 make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
 
@@ -220,7 +220,12 @@ in `default`): a build with one compiles and registers only that family.
 `wasm32-unknown-emscripten` and runs them under node, then builds its module
 (`scripts/build-wasm.sh <variant>`, into `target/wasm-dist/<variant>/`) and
 runs the JavaScript tests in `wasm/test/` on it, under node; `make
-check-wasm` runs every variant, and CI's `wasm` job runs each. There is a
+check-wasm` runs every variant, and CI's `wasm` job runs each. `wasm/ABI.md`
+specifies the module's ABI. The parity cases (`src/module/parity.rs`) are
+each tool through the module, checked against the oracles its own tests use
+(the CLI's output, native Linux's): the unit tests run them in-process and
+write them out, `wasm/test/replay.test.mjs` replays each twice through the
+module, and the script then runs the unit test that checks the replays. There is a
 variant per tool family, and `bowtie2-threads` (bowtie2 with WebAssembly
 threads: the `atomics` and `bulk-memory` target features). The toolchain is
 miint's: `scripts/wasm-env.sh`, which both scripts source, pins emsdk
@@ -262,7 +267,8 @@ and `wasm-env.sh`, and the exports `build-wasm.sh` links and
 src/
   main.rs            # Entry point: the module list; runs the daemon (not run on WebAssembly)
   module/            # WebAssembly module (emscripten and tests only): mod.rs answers requests,
-                     # memory.rs holds blocks and outputs, exports.rs is the C ABI a host calls
+                     # memory.rs holds blocks and outputs, exports.rs is the C ABI a host calls;
+                     # parity.rs the parity cases (tests)
   daemon.rs          # Native daemon: CLI flags, stdin JSON dispatch, --worker mode, shm deregister
   frontend.rs        # Native front end: input segment → tool → output segments (respond)
   batch.rs           # One batch's run (decode, call, write outputs all or none) and the panic guard,
@@ -276,7 +282,7 @@ src/
   shm.rs             # POSIX shared memory, cleanup registry, signal handlers
   test_util/         # Shared test helpers (cfg(test) only): output checks, rows as TSV, a
                      # generator for simulated data; bowtie2.rs, prodigal.rs and fasttree.rs
-                     # fixtures (per family); shm.rs for shm tests (native only)
+                     # fixtures and oracles (per family); shm.rs for shm tests (native only)
   tools/
     mod.rs           # GplTool/StreamingContext traits, ToolOutput, Runner + open, inventory registry
     fasttree.rs      # FastTree FFI bindings + GplTool impl + tests

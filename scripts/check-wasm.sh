@@ -2,7 +2,8 @@
 # Check a variant's WebAssembly build: its unit tests, built for
 # wasm32-unknown-emscripten and run under node; then its module
 # (scripts/build-wasm.sh), loaded and called by the JavaScript tests in
-# wasm/test/ under node.
+# wasm/test/ under node, which replay the parity cases the unit tests write
+# (src/module/parity.rs); then the unit tests' check of the replays.
 #
 # Usage: scripts/check-wasm.sh <variant>
 #   variant: one of the VARIANTS in scripts/wasm-env.sh: a tool family (the
@@ -48,16 +49,23 @@ if [ "$variant" = fasttree ]; then
     fi
 fi
 
-# The tests also write the JavaScript tests' payloads (NODERAWFS shows
-# them the host's environment).
-payloads=$root/target/wasm-dist/$variant/payloads
-rm -rf -- "$payloads"
-GB_ABI_PAYLOADS=$payloads cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind \
-    --target "$TARGET" --target-dir "$target_dir" \
-    --bin gpl-boundary --no-default-features --features "$features"
+unit_tests=(cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind
+    --target "$TARGET" --target-dir "$target_dir"
+    --bin gpl-boundary --no-default-features --features "$features")
+
+# The tests also write the JavaScript tests' payloads and the parity cases
+# (NODERAWFS shows them the host's environment).
+dist=$root/target/wasm-dist/$variant
+payloads=$dist/payloads cases=$dist/cases replay=$dist/replay
+rm -rf -- "$payloads" "$cases" "$replay"
+GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
 
 # The module (built, as the tests are, with warnings as errors), through its
-# exports.
+# exports; the JavaScript tests replay the parity cases into $replay.
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
-GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_VARIANT=$variant \
-    $runner --test wasm/test/*.test.mjs
+GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$replay \
+    GB_VARIANT=$variant $runner --test wasm/test/*.test.mjs
+
+# Each replay, checked as the unit tests check each case in-process.
+GB_ABI_REPLAY=$replay "${unit_tests[@]}" -- --ignored --exact \
+    module::parity::tests::test_replayed_outputs_pass_their_checks

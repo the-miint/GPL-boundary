@@ -204,6 +204,37 @@ pub fn rows_tsv(batches: &[RecordBatch]) -> String {
     tsv
 }
 
+/// Rows as `rows_tsv` writes them, the header first and the rows sorted.
+pub fn sorted_rows(tsv: &str) -> String {
+    let mut lines = tsv.lines();
+    let header = lines.next().unwrap_or_default();
+    let mut rows: Vec<&str> = lines.collect();
+    rows.sort_unstable();
+    std::iter::once(header)
+        .chain(rows)
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// Panic at the first line where `actual` differs from `expected`,
+/// after writing `actual` to `target/test-scratch/<name>`.
+pub fn assert_rows(actual: &str, expected: &str, name: &str) {
+    if actual == expected {
+        return;
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-scratch");
+    std::fs::create_dir_all(dir).unwrap();
+    let path = format!("{dir}/{name}");
+    std::fs::write(&path, actual).unwrap();
+    let (line, (got, want)) = (actual.lines().zip(expected.lines()).enumerate())
+        .find(|(_, (got, want))| got != want)
+        .unwrap_or((0, ("(a line count differs)", "")));
+    panic!(
+        "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
+        line + 1
+    );
+}
+
 /// xorshift64 (shifts 13, 7, 17) from a fixed state: simulated test data
 /// that is the same on every target.
 pub struct XorShift64(pub u64);

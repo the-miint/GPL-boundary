@@ -1867,8 +1867,9 @@ impl GplTool for Bowtie2AlignTool {
 mod tests {
     use super::*;
     use crate::test_util::{
-        assert_outputs_described, build_index, outputs_of, rows_tsv, scratch_dir, simulated_reads,
-        simulated_reference,
+        assert_outputs_described, assert_rows, build_index, make_paired_end_input,
+        make_single_end_input, outputs_of, rows_tsv, scratch_dir, simulated_reads,
+        simulated_reads_batches, simulated_reference, SIMULATED_ROWS,
     };
     use crate::tools::bowtie2_build::{
         bt2_build_config_init, bt2_build_create, bt2_build_destroy, bt2_build_run, Bt2BuildConfig,
@@ -1888,54 +1889,6 @@ mod tests {
     }
 
     // -- Test input helpers --
-
-    fn make_single_end_input(
-        read_ids: &[&str],
-        sequences: &[&str],
-        quals: &[Option<&str>],
-    ) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("read_id", DataType::Utf8, false),
-            Field::new("sequence1", DataType::Utf8, false),
-            Field::new("qual1", DataType::Utf8, true),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(read_ids.to_vec())),
-                Arc::new(StringArray::from(sequences.to_vec())),
-                Arc::new(StringArray::from(quals.to_vec())),
-            ],
-        )
-        .unwrap()
-    }
-
-    fn make_paired_end_input(
-        read_ids: &[&str],
-        sequences1: &[&str],
-        sequences2: &[&str],
-        quals1: &[Option<&str>],
-        quals2: &[Option<&str>],
-    ) -> RecordBatch {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("read_id", DataType::Utf8, false),
-            Field::new("sequence1", DataType::Utf8, false),
-            Field::new("sequence2", DataType::Utf8, true),
-            Field::new("qual1", DataType::Utf8, true),
-            Field::new("qual2", DataType::Utf8, true),
-        ]));
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(read_ids.to_vec())),
-                Arc::new(StringArray::from(sequences1.to_vec())),
-                Arc::new(StringArray::from(sequences2.to_vec())),
-                Arc::new(StringArray::from(quals1.to_vec())),
-                Arc::new(StringArray::from(quals2.to_vec())),
-            ],
-        )
-        .unwrap()
-    }
 
     /// The result and the alignments of a successful run.
     fn alignments_of(output: ToolOutput) -> (serde_json::Value, RecordBatch) {
@@ -3348,12 +3301,6 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         assert_eq!(output.result["n_aligned"], 1);
     }
 
-    /// The rows of `testdata/bowtie2-align-simulated.tsv`: native Linux's,
-    /// at one thread (`align_simulated_reads(1)`). After a bowtie2 bump that
-    /// changes them, run the test on x86-64 Linux and take the file it
-    /// writes (`assert_rows`) once the differences are understood.
-    const SIMULATED_ROWS: &str = include_str!("testdata/bowtie2-align-simulated.tsv");
-
     /// The rows the simulated reads (`simulated_reads`) give against the
     /// index of the simulated reference, at `nthreads` and otherwise the
     /// defaults, through one context: the single-end batch, then the paired.
@@ -3361,67 +3308,15 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
         let reference = simulated_reference();
         let dir = scratch_dir();
         let index = build_index(&reference, dir.path());
-        let reads = simulated_reads(&reference);
         let config = serde_json::json!({"index_path": index, "nthreads": nthreads});
         let mut ctx = Bowtie2AlignTool
             .create_streaming_context(&config)
             .expect("context creation failed")
             .expect("tool should support streaming");
-
-        let ids: Vec<&str> = reads.single.iter().map(|(id, _)| id.as_str()).collect();
-        let seqs: Vec<&str> = reads.single.iter().map(|(_, r)| r.seq.as_str()).collect();
-        let quals: Vec<Option<&str>> = (reads.single.iter())
-            .map(|(_, r)| Some(r.qual.as_str()))
-            .collect();
-        let single = make_single_end_input(&ids, &seqs, &quals);
+        let [single, paired] = simulated_reads_batches(&simulated_reads(&reference));
         let (_, single) = alignments_of(ctx.run_batch(vec![single]).expect("single-end"));
-
-        let ids: Vec<&str> = reads.paired.iter().map(|(id, _, _)| id.as_str()).collect();
-        let seqs1: Vec<&str> = (reads.paired.iter())
-            .map(|(_, r, _)| r.seq.as_str())
-            .collect();
-        let seqs2: Vec<&str> = (reads.paired.iter())
-            .map(|(_, _, r)| r.seq.as_str())
-            .collect();
-        let quals1: Vec<Option<&str>> = (reads.paired.iter())
-            .map(|(_, r, _)| Some(r.qual.as_str()))
-            .collect();
-        let quals2: Vec<Option<&str>> = (reads.paired.iter())
-            .map(|(_, _, r)| Some(r.qual.as_str()))
-            .collect();
-        let paired = make_paired_end_input(&ids, &seqs1, &seqs2, &quals1, &quals2);
         let (_, paired) = alignments_of(ctx.run_batch(vec![paired]).expect("paired"));
-
         rows_tsv(&[single, paired])
-    }
-
-    /// Rows as `rows_tsv` writes them, the header first and the rows sorted.
-    fn sorted_rows(tsv: &str) -> String {
-        let mut lines = tsv.lines();
-        let header = lines.next().unwrap_or_default();
-        let mut rows: Vec<&str> = lines.collect();
-        rows.sort_unstable();
-        std::iter::once(header)
-            .chain(rows)
-            .map(|line| format!("{line}\n"))
-            .collect()
-    }
-
-    /// Panic at the first line where `actual` differs from `expected`,
-    /// after writing `actual` to `target/test-scratch/<name>`.
-    fn assert_rows(actual: &str, expected: &str, name: &str) {
-        if actual == expected {
-            return;
-        }
-        let path = format!("{}/target/test-scratch/{name}", env!("CARGO_MANIFEST_DIR"));
-        std::fs::write(&path, actual).unwrap();
-        let (line, (got, want)) = (actual.lines().zip(expected.lines()).enumerate())
-            .find(|(_, (got, want))| got != want)
-            .unwrap_or((0, ("(a line count differs)", "")));
-        panic!(
-            "line {}: got\n{got}\nexpected\n{want}\nall rows: {path}",
-            line + 1
-        );
     }
 
     /// The simulated reads at the defaults (one thread) give native Linux's
@@ -3437,6 +3332,7 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
     #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
     #[test]
     fn test_simulated_reads_align_as_natively_on_two_threads() {
+        use crate::test_util::sorted_rows;
         assert_rows(
             &sorted_rows(&align_simulated_reads(2)),
             &sorted_rows(SIMULATED_ROWS),

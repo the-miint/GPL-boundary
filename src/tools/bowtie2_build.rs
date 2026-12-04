@@ -455,11 +455,13 @@ impl GplTool for Bowtie2BuildTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{build_index, scratch_dir, simulated_reference};
+    use crate::test_util::{
+        assert_simulated_index, build_index, scratch_dir, simulated_reference,
+        SIMULATED_INDEX_SHA256,
+    };
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
-    use sha2::Digest;
     use std::sync::Arc;
 
     /// Every knob is parsed strictly, before the input is read.
@@ -534,50 +536,16 @@ mod tests {
     }
 
     /// The index of the simulated reference (`simulated_reference`) at the
-    /// defaults: each file's SHA-256 is native Linux's, on every target.
-    /// After a bowtie2 bump that changes them, the failure prints the
-    /// hashes x86-64 Linux gives (`left`); an index holds no floating point,
-    /// so a difference between targets is a bug, not a tolerance.
+    /// defaults: each file's SHA-256 is native Linux's, on every target
+    /// (`SIMULATED_INDEX_SHA256`).
     #[test]
     fn test_simulated_reference_index_as_natively() {
-        const EXPECTED: [(&str, &str); 6] = [
-            (
-                ".1.bt2",
-                "e25bf5e158b6208be49eab2ee471bacf925b8fbde5e2c2ec8bfda3b533033635",
-            ),
-            (
-                ".2.bt2",
-                "94a062f89cf99401e4b37baf107fdd274b11dd317f0bb62e2a75e759318d1e08",
-            ),
-            (
-                ".3.bt2",
-                "c19be9a518708c09b458c4382d69d7ff1f8130b84016df99db51898c5b44c531",
-            ),
-            (
-                ".4.bt2",
-                "27fd06cedb6201cbe324bc535bc7371155036097dc47a5439c5efb1dc52da685",
-            ),
-            (
-                ".rev.1.bt2",
-                "88d15398c3756dddc8e6c8541d1e5343d5b0200f3ea18219e222059f2aa8e593",
-            ),
-            (
-                ".rev.2.bt2",
-                "eb66d97870949cabe3f25796c36f8fdba53ec689a9ba662d29589066919fae9b",
-            ),
-        ];
         let dir = scratch_dir();
         let index = build_index(&simulated_reference(), dir.path());
-        let actual: Vec<(&str, String)> = (EXPECTED.iter())
-            .map(|&(suffix, _)| {
-                let bytes = std::fs::read(format!("{index}{suffix}")).unwrap();
-                (suffix, format!("{:x}", sha2::Sha256::digest(bytes)))
-            })
+        let files: Vec<(&str, Vec<u8>)> = (SIMULATED_INDEX_SHA256.iter())
+            .map(|&(suffix, _)| (suffix, std::fs::read(format!("{index}{suffix}")).unwrap()))
             .collect();
-        let expected: Vec<(&str, String)> = (EXPECTED.iter())
-            .map(|&(suffix, hash)| (suffix, hash.to_string()))
-            .collect();
-        assert_eq!(actual, expected);
+        assert_simulated_index(&files);
     }
 
     #[test]

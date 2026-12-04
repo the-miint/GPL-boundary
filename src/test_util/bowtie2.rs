@@ -40,29 +40,90 @@ pub fn simulated_reference() -> Vec<(String, String)> {
     reference
 }
 
-/// Build the index of `reference` with `bowtie2-build` at its defaults,
-/// under `dir`; returns the index basename.
-pub fn build_index(reference: &[(String, String)], dir: &Path) -> String {
+/// bowtie2-build's input: `reference`'s (name, sequence) pairs.
+pub fn reference_batch(reference: &[(String, String)]) -> RecordBatch {
     let schema = Arc::new(Schema::new(vec![
         Field::new("name", DataType::Utf8, false),
         Field::new("sequence", DataType::Utf8, false),
     ]));
     let names: Vec<&str> = reference.iter().map(|(n, _)| n.as_str()).collect();
     let seqs: Vec<&str> = reference.iter().map(|(_, s)| s.as_str()).collect();
-    let batch = RecordBatch::try_new(
+    RecordBatch::try_new(
         schema,
         vec![
             Arc::new(StringArray::from(names)),
             Arc::new(StringArray::from(seqs)),
         ],
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// Build the index of `reference` with `bowtie2-build` at its defaults,
+/// under `dir`; returns the index basename (`<dir>/simulated`).
+pub fn build_index(reference: &[(String, String)], dir: &Path) -> String {
     let index = dir.join("simulated").to_string_lossy().into_owned();
     Bowtie2BuildTool
-        .execute(&serde_json::json!({"index_path": index}), vec![batch])
+        .execute(
+            &serde_json::json!({"index_path": index}),
+            vec![reference_batch(reference)],
+        )
         .expect("bowtie2-build of the simulated reference");
     index
 }
+
+/// The files of the simulated reference's index (`build_index`), by suffix,
+/// with each one's SHA-256: native Linux's, on every target. After a
+/// bowtie2 bump that changes them, the failure prints the hashes x86-64
+/// Linux gives; an index holds no floating point, so a difference between
+/// targets is a bug, not a tolerance.
+pub const SIMULATED_INDEX_SHA256: [(&str, &str); 6] = [
+    (
+        ".1.bt2",
+        "e25bf5e158b6208be49eab2ee471bacf925b8fbde5e2c2ec8bfda3b533033635",
+    ),
+    (
+        ".2.bt2",
+        "94a062f89cf99401e4b37baf107fdd274b11dd317f0bb62e2a75e759318d1e08",
+    ),
+    (
+        ".3.bt2",
+        "c19be9a518708c09b458c4382d69d7ff1f8130b84016df99db51898c5b44c531",
+    ),
+    (
+        ".4.bt2",
+        "27fd06cedb6201cbe324bc535bc7371155036097dc47a5439c5efb1dc52da685",
+    ),
+    (
+        ".rev.1.bt2",
+        "88d15398c3756dddc8e6c8541d1e5343d5b0200f3ea18219e222059f2aa8e593",
+    ),
+    (
+        ".rev.2.bt2",
+        "eb66d97870949cabe3f25796c36f8fdba53ec689a9ba662d29589066919fae9b",
+    ),
+];
+
+/// Assert that `files`, by suffix, are the simulated reference's index:
+/// `SIMULATED_INDEX_SHA256`, as `(suffix, SHA-256)` pairs.
+pub fn assert_simulated_index(files: &[(&str, Vec<u8>)]) {
+    use sha2::Digest;
+    let actual: Vec<(&str, String)> = (files.iter())
+        .map(|(suffix, bytes)| (*suffix, format!("{:x}", sha2::Sha256::digest(bytes))))
+        .collect();
+    let expected: Vec<(&str, String)> = (SIMULATED_INDEX_SHA256.iter())
+        .map(|&(suffix, hash)| (suffix, hash.to_string()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+/// The rows of `tools/testdata/bowtie2-align-simulated.tsv`: native
+/// Linux's, as `rows_tsv` writes them, for the simulated reads
+/// (`simulated_reads_batches`: the single-end batch, then the paired)
+/// aligned through one context against the simulated reference's index at
+/// the defaults and one thread. After a bowtie2 bump that changes them, run
+/// `test_simulated_reads_align_as_natively` on x86-64 Linux and take the
+/// file it writes (`assert_rows`) once the differences are understood.
+pub const SIMULATED_ROWS: &str = include_str!("../tools/testdata/bowtie2-align-simulated.tsv");
 
 /// A read's bases and its Phred+33 qualities.
 pub struct Read {
@@ -150,4 +211,82 @@ pub fn simulated_reads(reference: &[(String, String)]) -> SimulatedReads {
         paired.push((format!("pe{i}"), mate1, mate2));
     }
     SimulatedReads { single, paired }
+}
+
+/// The simulated reads as bowtie2-align's input, with their qualities:
+/// the single-end reads, and the pairs.
+pub fn simulated_reads_batches(reads: &SimulatedReads) -> [RecordBatch; 2] {
+    let ids: Vec<&str> = reads.single.iter().map(|(id, _)| id.as_str()).collect();
+    let seqs: Vec<&str> = reads.single.iter().map(|(_, r)| r.seq.as_str()).collect();
+    let quals: Vec<Option<&str>> = (reads.single.iter())
+        .map(|(_, r)| Some(r.qual.as_str()))
+        .collect();
+    let single = make_single_end_input(&ids, &seqs, &quals);
+
+    let ids: Vec<&str> = reads.paired.iter().map(|(id, _, _)| id.as_str()).collect();
+    let seqs1: Vec<&str> = (reads.paired.iter())
+        .map(|(_, r, _)| r.seq.as_str())
+        .collect();
+    let seqs2: Vec<&str> = (reads.paired.iter())
+        .map(|(_, _, r)| r.seq.as_str())
+        .collect();
+    let quals1: Vec<Option<&str>> = (reads.paired.iter())
+        .map(|(_, r, _)| Some(r.qual.as_str()))
+        .collect();
+    let quals2: Vec<Option<&str>> = (reads.paired.iter())
+        .map(|(_, _, r)| Some(r.qual.as_str()))
+        .collect();
+    let paired = make_paired_end_input(&ids, &seqs1, &seqs2, &quals1, &quals2);
+    [single, paired]
+}
+
+/// bowtie2-align's single-end input: `read_id`, `sequence1` and `qual1`.
+pub fn make_single_end_input(
+    read_ids: &[&str],
+    sequences: &[&str],
+    quals: &[Option<&str>],
+) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("read_id", DataType::Utf8, false),
+        Field::new("sequence1", DataType::Utf8, false),
+        Field::new("qual1", DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(read_ids.to_vec())),
+            Arc::new(StringArray::from(sequences.to_vec())),
+            Arc::new(StringArray::from(quals.to_vec())),
+        ],
+    )
+    .unwrap()
+}
+
+/// bowtie2-align's paired-end input: `read_id`, `sequence1`,
+/// `sequence2`, `qual1` and `qual2`.
+pub fn make_paired_end_input(
+    read_ids: &[&str],
+    sequences1: &[&str],
+    sequences2: &[&str],
+    quals1: &[Option<&str>],
+    quals2: &[Option<&str>],
+) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("read_id", DataType::Utf8, false),
+        Field::new("sequence1", DataType::Utf8, false),
+        Field::new("sequence2", DataType::Utf8, true),
+        Field::new("qual1", DataType::Utf8, true),
+        Field::new("qual2", DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(read_ids.to_vec())),
+            Arc::new(StringArray::from(sequences1.to_vec())),
+            Arc::new(StringArray::from(sequences2.to_vec())),
+            Arc::new(StringArray::from(quals1.to_vec())),
+            Arc::new(StringArray::from(quals2.to_vec())),
+        ],
+    )
+    .unwrap()
 }

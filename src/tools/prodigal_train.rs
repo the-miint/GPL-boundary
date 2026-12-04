@@ -234,6 +234,7 @@ mod tests {
         anthus, anthus_batch, assert_anthus_model, contigs_batch, gene_coordinates,
         gff_coordinates, prediction_of, prodigal_truth, scratch_dir, Prediction,
         PRODIGAL_REF_TRAIN as REF_TRAIN, PRODIGAL_REF_TRAIN_SHA256 as REF_TRAIN_SHA256,
+        PRODIGAL_TRAIN_BYTES_MATCH as TRAIN_BYTES_MATCH,
     };
     use crate::tools::prodigal::{sha256_hex, ProdigalTool};
     use crate::tools::GplTool;
@@ -251,11 +252,6 @@ mod tests {
             &[&execute],
         );
     }
-
-    /// macOS training writes different bytes, with the same settings and
-    /// genes: seen on ARM64, and Intel macOS is unchecked
-    /// (ext/prodigal/docs/testing.md).
-    const TRAIN_BYTES_MATCH: bool = !cfg!(target_os = "macos");
 
     /// prodigal-train on a batch: its result JSON (it has no outputs), or
     /// the error.

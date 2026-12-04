@@ -9,6 +9,8 @@
 //! suite and clippy cover it too.
 
 mod memory;
+#[cfg(test)]
+mod parity;
 
 pub mod exports;
 
