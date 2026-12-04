@@ -19,6 +19,11 @@
 #   EXPORTED_FUNCTIONS       the exports, and no main: the module is a
 #                            reactor, whose host calls it
 #   INVOKE_RUN=0             main is not run
+#   WASM_ASYNC_COMPILATION=0 the instance compiles and starts within the
+#                            factory call: the object a host passes is the
+#                            instance, ready when the call returns, so a host
+#                            that cannot wait (one called synchronously) uses
+#                            it then; the factory's promise resolves to it later
 #   EXPORTED_RUNTIME_METHODS wasmMemory, to read module memory through, and
 #                            FS: the host writes a tool's input files into the
 #                            instance's file system (MEMFS) and reads its
@@ -42,6 +47,7 @@ cargo +"$RUST_TOOLCHAIN" rustc -Zbuild-std=std,panic_unwind --release \
     -Clink-arg=-sEXPORT_NAME=createGplBoundary \
     "-Clink-arg=-sEXPORTED_FUNCTIONS=$(echo "$EXPORTS" | tr ' ' ',')" \
     -Clink-arg=-sINVOKE_RUN=0 \
+    -Clink-arg=-sWASM_ASYNC_COMPILATION=0 \
     -Clink-arg=-sEXPORTED_RUNTIME_METHODS=wasmMemory,FS
 
 built=$target_dir/$TARGET/release

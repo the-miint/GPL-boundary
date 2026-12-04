@@ -3,8 +3,8 @@
 //
 // GB_MODULE is the module's loader, gpl-boundary.js, which
 // scripts/build-wasm.sh writes beside gpl_boundary.wasm and prints. The
-// WebAssembly is compiled once; each instance (`instantiate`) gets its own
-// memory and file system.
+// WebAssembly is read once; each instance (`instantiate`) compiles it and
+// gets its own memory and file system.
 
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -15,8 +15,10 @@ if (!loader) {
   throw new Error('GB_MODULE: set it to the module loader scripts/build-wasm.sh prints');
 }
 const createGplBoundary = createRequire(import.meta.url)(loader);
-const compiled = await WebAssembly.compile(
-  await readFile(join(dirname(loader), 'gpl_boundary.wasm')),
+// An ArrayBuffer: the loader copies a typed array it is given for each
+// instance, and views an ArrayBuffer.
+const wasmBinary = await readFile(join(dirname(loader), 'gpl_boundary.wasm')).then((bytes) =>
+  bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
 );
 
 // The module's exports, as the loader names them.
@@ -33,13 +35,7 @@ export const EXPORTS = [
 // A new instance of the module. `options` are the factory's (a test passes
 // `printErr`, which gets what the instance writes to stderr).
 export async function instantiate(options = {}) {
-  const module = await createGplBoundary({
-    ...options,
-    instantiateWasm(imports, receive) {
-      WebAssembly.instantiate(compiled, imports).then((instance) => receive(instance, compiled));
-      return {};
-    },
-  });
+  const module = await createGplBoundary({ ...options, wasmBinary });
   return new Instance(module);
 }
 

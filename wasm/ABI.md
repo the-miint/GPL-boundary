@@ -23,12 +23,17 @@ fields a tool fills are the tool's: a description's contents, and a batch's
 `gpl_boundary.wasm`. The variants are `VARIANTS` in `scripts/wasm-env.sh`:
 one per tool family, and one with WebAssembly threads.
 
-The loader is a CommonJS module that exports one async factory,
+The loader is a CommonJS module that exports one factory,
 `createGplBoundary(options)`; each call makes an instance, with its own
-memory and file system. A host that makes many instances compiles the
-`.wasm` once and passes `instantiateWasm` (`wasm/test/module.mjs` does). The
-module has no `main`: the instance is ready when the factory resolves. It
-has:
+memory and file system. A host passes the `.wasm`'s bytes as
+`options.wasmBinary`, an `ArrayBuffer` (the loader copies a typed array for
+each instance), and each instance compiles them. The module compiles and
+starts within the call, and has no `main`: when the factory returns, the
+object passed as `options` is the instance, ready, though the promise the
+factory returns resolves to it only later. A host that cannot wait (one
+called synchronously) uses `options` at once. A host must not pass
+`instantiateWasm`: the loader would take the promise it then makes for the
+instance as the instance's exports. The instance has:
 
 - the exports, each under its name with a leading `_` (`_gb_call`);
 - `wasmMemory`, the instance's `WebAssembly.Memory`;
