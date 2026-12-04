@@ -72,9 +72,11 @@ jobs:
       # Each tool family built alone, linted and its tool tests run.
       - run: make check-features
 
-  # Each tool family's unit tests built for wasm32-unknown-emscripten and run
-  # under node, with the toolchain scripts/check-wasm.sh pins (miint's);
-  # tests/shell/check_build_lanes.sh holds the matrix and the pins to it.
+  # Each variant's unit tests built for wasm32-unknown-emscripten and run
+  # under node, then its module, through the JavaScript tests and the parity
+  # replay (scripts/check-wasm.sh), with the toolchain scripts/wasm-env.sh
+  # pins (miint's); tests/shell/check_build_lanes.sh holds the matrix and the
+  # pins to it.
   wasm:
     strategy:
       fail-fast: false

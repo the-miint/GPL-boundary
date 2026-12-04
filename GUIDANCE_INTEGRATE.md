@@ -274,22 +274,21 @@ impl GplTool for NewTool {
 
 **`execute()` follows this pattern:**
 
-1. Read the input batches: every batch of the request's stream, in order;
+1. Initialize C config via FFI: `zeroed()` + `config_init()`, then apply
+   the JSON strictly, before the input is read, so a bad knob is refused
+   whatever the input: `config_knobs_known(config, &params)` refuses a
+   knob `--describe` doesn't list, and the `config_*` readers in
+   `crate::tools` refuse a wrong JSON type or an integer out of range,
+   naming the knob, and take null as the default.
+2. Read the input batches: every batch of the request's stream, in order;
    there may be none. Natively they are read-only views of the caller's
    input segment: don't keep them, or anything sliced from them, past the
    call.
-2. Extract columns, validate (a null where the tool needs a value is an
+3. Extract columns, validate (a null where the tool needs a value is an
    error naming the input row), convert to C types (`Vec<CString>` etc.;
    a NUL byte is an error, not an `unwrap`). `utf8_column`, `non_null` and
    `c_strings` in `crate::tools` do these and word the errors. Once the
    input is copied out, `drop(input)` before the C library runs.
-3. Initialize C config via FFI: `zeroed()` + `config_init()`, then apply
-   the JSON strictly, before reading the input (step 2), so a bad knob is
-   refused whatever the input: `config_knobs_known(config, &params)`
-   refuses a knob `--describe` doesn't list, and `config_bool`/`config_str`/
-   `config_f64`/`config_i64`/`config_cint`/`config_array` (all in
-   `crate::tools`) refuse a wrong JSON type or an integer out of range,
-   naming the knob, and take null as the default
 4. Create context: `newtool_create(&config)`, check for null
 5. Call the computation: `newtool_run(ctx, ...)`
 6. On error: `strerror(rc)` + `last_error(ctx)` → `Err(format!(...))`,

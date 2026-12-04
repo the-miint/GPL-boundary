@@ -89,9 +89,10 @@ struct Bound {
 pub struct Module {
     bound: Option<Bound>,
     /// Set when a panic has left the bound runner without its streaming
-    /// context: the refusal every later batch gets. `close` does not clear
-    /// it, since the panic may have left the tool's C library state
-    /// inconsistent: the host discards the instance.
+    /// context, or reached the export's backstop (`die`): the refusal every
+    /// later batch gets. `close` does not clear it, since the panic may have
+    /// left the tool's C library state inconsistent: the host discards the
+    /// instance.
     dead: Option<String>,
     /// How a batch's runner is made: `None` for the registered tools'
     /// (`tools::open`); a test gives its own.
@@ -196,10 +197,8 @@ impl Module {
             reply["batch_id"] = batch_id.into();
         }
         if let Some(bound) = self.bound.as_ref().filter(|b| b.runner.is_dead()) {
-            let tool = &bound.fingerprint.tool;
-            self.dead.get_or_insert_with(|| {
-                format!("this instance is dead (a batch of tool '{tool}' panicked): discard it")
-            });
+            let why = format!("a batch of tool '{}' panicked", bound.fingerprint.tool);
+            self.die(&why);
         }
         if self.dead.is_some() {
             reply["dead"] = true.into();
@@ -208,6 +207,13 @@ impl Module {
             Some(outputs) => Reply::with_outputs(reply, outputs),
             None => Reply::new(reply),
         }
+    }
+
+    /// Leave the instance dead, after a panic (`why`) that may have left
+    /// its state inconsistent: every later batch is refused, and the host
+    /// discards the instance. The first panic is the one a refusal names.
+    pub fn die(&mut self, why: &str) {
+        (self.dead).get_or_insert_with(|| format!("this instance is dead ({why}): discard it"));
     }
 
     /// The instance's runner for `fingerprint`: the one it is bound to, or,
@@ -339,7 +345,7 @@ mod tests {
     }
 
     /// A block holding `bytes`.
-    fn block(bytes: &[u8]) -> Block {
+    pub(super) fn block(bytes: &[u8]) -> Block {
         let mut block = Block::alloc(bytes.len()).unwrap();
         block.as_mut_slice().copy_from_slice(bytes);
         block
@@ -351,58 +357,51 @@ mod tests {
         RecordBatch::try_from_iter([("n", column)]).unwrap()
     }
 
-    /// A batch of UTF-8 columns.
-    #[cfg(any(feature = "fasttree", feature = "bowtie2"))]
-    fn utf8_batch(columns: &[(&str, Vec<String>)]) -> RecordBatch {
-        use arrow::array::StringArray;
-        RecordBatch::try_from_iter(columns.iter().map(|(name, values)| {
-            let array = Arc::new(StringArray::from(values.clone())) as ArrayRef;
-            (*name, array)
-        }))
-        .unwrap()
-    }
-
     /// FastTree's input: a simulated alignment of 8 sequences.
     #[cfg(feature = "fasttree")]
     fn alignment() -> RecordBatch {
-        let alignment = crate::test_util::simulated_alignment(8, 120);
-        let (names, sequences) = alignment.into_iter().unzip();
-        utf8_batch(&[("name", names), ("sequence", sequences)])
+        use crate::test_util::{alignment_batch, simulated_alignment};
+        alignment_batch(&simulated_alignment(8, 120))
     }
 
     /// bowtie2-build's input: the simulated reference.
     #[cfg(feature = "bowtie2")]
     fn reference() -> RecordBatch {
-        let (names, sequences) = crate::test_util::simulated_reference().into_iter().unzip();
-        utf8_batch(&[("name", names), ("sequence", sequences)])
+        use crate::test_util::{reference_batch, simulated_reference};
+        reference_batch(&simulated_reference())
     }
 
     /// bowtie2-align's input: the simulated single-end reads, with their
-    /// qualities if `qualities`.
+    /// qualities.
     #[cfg(feature = "bowtie2")]
-    fn reads(qualities: bool) -> RecordBatch {
-        use crate::test_util::{simulated_reads, simulated_reference};
-        let reads = simulated_reads(&simulated_reference()).single;
-        let ids = reads.iter().map(|(id, _)| id.clone()).collect();
-        let seqs = reads.iter().map(|(_, read)| read.seq.clone()).collect();
-        let quals = reads.iter().map(|(_, read)| read.qual.clone()).collect();
-        let mut columns = vec![("read_id", ids), ("sequence1", seqs)];
-        if qualities {
-            columns.push(("qual1", quals));
-        }
-        utf8_batch(&columns)
+    fn reads() -> RecordBatch {
+        use crate::test_util::{simulated_reads, simulated_reads_batches, simulated_reference};
+        let [single, _] = simulated_reads_batches(&simulated_reads(&simulated_reference()));
+        single
     }
 
     /// `batch` as an Arrow IPC stream.
-    fn stream(batch: &RecordBatch) -> Vec<u8> {
+    pub(super) fn stream(batch: &RecordBatch) -> Vec<u8> {
         encode_stream(Vec::new(), batch).unwrap()
+    }
+
+    /// The batch request of `tool` and `config`, with `batch_id`.
+    pub(super) fn batch_json(tool: &str, config: &Value, batch_id: usize) -> Value {
+        json!({"batch": {"tool": tool, "config": config, "batch_id": batch_id}})
     }
 
     /// The batch request of `tool` and `config`, with batch_id 7.
     fn batch_request(tool: &str, config: Value) -> Vec<u8> {
-        json!({"batch": {"tool": tool, "config": config, "batch_id": 7}})
-            .to_string()
-            .into_bytes()
+        batch_json(tool, &config, 7).to_string().into_bytes()
+    }
+
+    /// A tool's result without the time it took (`elapsed_ms`).
+    pub(super) fn untimed(result: &Value) -> Value {
+        let mut result = result.clone();
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("elapsed_ms");
+        }
+        result
     }
 
     /// A batch reply's outputs, read where the reply's JSON says they are,
@@ -475,12 +474,28 @@ mod tests {
     /// panic for `opening-panics`, and an error for any other. Each
     /// runner's schema_version is 7. `opens` counts the opens tried, those
     /// that fail too.
+    /// A streaming context whose batch panics, and whose drop panics too.
+    struct PanicsTwice;
+
+    impl StreamingContext for PanicsTwice {
+        fn run_batch(&mut self, _input: Vec<RecordBatch>) -> Result<ToolOutput, String> {
+            panic!("the test context panics")
+        }
+    }
+
+    impl Drop for PanicsTwice {
+        fn drop(&mut self) {
+            panic!("the test context's drop panics")
+        }
+    }
+
     fn test_module(opens: Arc<AtomicUsize>, dropped: Arc<AtomicBool>) -> Module {
         let open = move |tool: &str, _config: &Value| {
             opens.fetch_add(1, Ordering::SeqCst);
             let runner = match tool {
                 "echo" => echo(Arc::default(), Arc::clone(&dropped)),
                 "panics" => Runner::Streaming(Box::new(PanickingContext)),
+                "panics-twice" => Runner::Streaming(Box::new(PanicsTwice)),
                 "panicky" => Runner::PerBatch(Box::new(PanicsOnRequest)),
                 "refuses" => {
                     let run = |_| Err("the test tool refuses this batch".to_string());
@@ -858,6 +873,24 @@ mod tests {
         assert_eq!(live::blocks(), 0);
     }
 
+    /// A context dropped after its batch panicked, whose drop panics too,
+    /// still leaves the instance dead, the batch answered: the drop is
+    /// guarded as the batch is.
+    #[test]
+    fn test_a_context_whose_drop_panics_leaves_the_instance_dead() {
+        let mut module = module();
+        let first = json_of(&module.call(&batch_request("panics-twice", json!({})), None));
+        let error = first["error"].as_str().unwrap();
+        assert!(error.contains("panicked handling this batch"), "{error}");
+        assert_eq!(first["dead"], true, "{first}");
+        assert_eq!(
+            ask(&mut module, json!({"close": {}})),
+            json!({"success": true})
+        );
+        let echo = json_of(&module.call(&batch_request("echo", json!({})), None));
+        assert_eq!(echo["dead"], true, "{echo}");
+    }
+
     /// A per-batch runner holds no state: after a batch panics, the next
     /// runs the tool again, and the instance is not dead.
     #[test]
@@ -952,11 +985,6 @@ mod tests {
         let (mut runner, schema_version) = tools::open(tool, &config).unwrap();
         let direct = runner.run(&config, vec![input]).unwrap();
         assert_eq!(json["schema_version"], schema_version);
-        let untimed = |result: &Value| {
-            let mut result = result.clone();
-            result.as_object_mut().unwrap().remove("elapsed_ms");
-            result
-        };
         assert_eq!(untimed(&json["result"]), untimed(&direct.result), "{tool}");
         let outputs = outputs_of(&reply);
         let direct: Vec<(String, Vec<RecordBatch>)> = (direct.outputs.into_iter())
@@ -994,7 +1022,7 @@ mod tests {
         assert!(reply["outputs"].as_array().unwrap().is_empty());
         assert_eq!(ask(&mut module, json!({"close": {}}))["success"], true);
         let config = json!({"index_path": index, "nthreads": 1});
-        assert_module_runs_as_the_tool(&mut module, "bowtie2-align", config, reads(true));
+        assert_module_runs_as_the_tool(&mut module, "bowtie2-align", config, reads());
     }
 
     /// The payloads of the JavaScript tests in wasm/test/, written to the
@@ -1008,7 +1036,7 @@ mod tests {
         #[cfg(feature = "fasttree")]
         payloads.extend([("alignment", alignment())]);
         #[cfg(feature = "bowtie2")]
-        payloads.extend([("reference", reference()), ("reads", reads(false))]);
+        payloads.extend([("reference", reference()), ("reads", reads())]);
         let dir = std::env::var("GB_ABI_PAYLOADS").ok();
         if let Some(dir) = &dir {
             std::fs::create_dir_all(dir).unwrap();

@@ -1,7 +1,7 @@
 # The gpl-boundary WebAssembly module
 
 On `wasm32-unknown-emscripten`, gpl-boundary is a module that a JavaScript
-host loads and calls through seven exports. This is its ABI: what a host
+host loads and calls through its exports. This is its ABI: what a host
 may call, what it owns, and what each request gets back. The code is
 `src/module/`, and the tests are `src/module/` (Rust) and `wasm/test/`
 (through the exports, under node).
@@ -40,7 +40,7 @@ A pointer is an offset into the instance's memory: unsigned and 32 bits
 wide. An export returns it as a JavaScript number that may be negative, so
 a host reads it as `ptr >>> 0`. A pointer of 0 is null.
 
-Memory grows on demand, up to 2 GB (emscripten's default maximum, at the
+Memory grows on demand, up to 2 GiB (emscripten's default maximum, at the
 emsdk `scripts/wasm-env.sh` pins). Growing it
 replaces `wasmMemory.buffer`: a view of the old buffer is then empty, or, in
 the threads variant (a `SharedArrayBuffer`), ends where memory used to. So a
@@ -147,9 +147,9 @@ request is read (above) has neither.
 
 `{"close":{}}` → `{"success":true}`
 
-Drop the instance's runner (a streaming context's C library state is
-destroyed), so that the instance serves no fingerprint. Closing an instance
-that serves none succeeds.
+Drop the instance's runner (see "One fingerprint per instance"; a
+streaming context's C library state is destroyed), so that the instance
+serves no fingerprint. Closing an instance that serves none succeeds.
 
 ## One fingerprint per instance
 
@@ -158,7 +158,9 @@ the instance to the batch's fingerprint: the runner is the tool's streaming
 context (a loaded index or model), kept for the fingerprint's later
 batches, or, for a tool without one, the tool, run afresh for each batch. A
 runner that does not open (a missing index), or whose opening panics, binds
-nothing. A batch of another fingerprint is refused, naming both, until
+nothing. A tool without a streaming context opens without reading its
+config, so its first batch binds the instance even when the tool then
+refuses that config. A batch of another fingerprint is refused, naming both, until
 `close`. A host serving several fingerprints at once keeps an instance for
 each.
 
@@ -183,9 +185,9 @@ instance that aligns against it. Temporary files go to `/tmp`.
   its fingerprint and after a `close` too, while the other kinds still
   answer. The panic may also have left the tool's C library state
   inconsistent, so the host discards a dead instance. A per-batch runner
-  runs on. A panic
-  anywhere else in a call is answered with an error reply
-  (`gpl-boundary panicked: …`).
+  runs on. A panic anywhere else in a call (a context's drop on `close`,
+  for one) is answered with an error reply (`gpl-boundary panicked: …`),
+  and leaves the instance dead in the same way.
 - **A trap or an exception** ends a call by throwing from the `gb_*` call:
   a trap (a stack overflow, an allocation the module cannot recover from)
   or a JavaScript exception (emscripten's `abort` and `exit`, called in C or
@@ -193,7 +195,8 @@ instance that aligns against it. Temporary files go to `/tmp`.
   later call is refused: the host discards it and calls none of its exports
   again, not even to free.
 - **Memory.** The module reserves its copy of each encoded output
-  fallibly: an output memory cannot hold that copy of fails its batch, with
-  an error that names the output and says `module memory is full`. The tools' own allocations,
+  fallibly: an output whose copy memory cannot hold fails its batch, with
+  an error that names the output and says `module memory is full`. The
+  tools' own allocations,
   and the buffer the Arrow encoder builds each output in first, are not
   fallible: a batch too large for memory at all traps.

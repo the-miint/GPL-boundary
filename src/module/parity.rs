@@ -17,9 +17,9 @@
     allow(dead_code)
 )]
 
-use super::memory::Block;
+use super::tests::{batch_json, block, stream, untimed};
 use super::Module;
-use crate::arrow_ipc::{decode_stream, encode_stream};
+use crate::arrow_ipc::decode_stream;
 use crate::test_util::scratch_dir;
 use arrow::buffer::Buffer;
 use arrow::record_batch::RecordBatch;
@@ -93,12 +93,6 @@ fn read(path: impl Into<String>) -> Step {
 }
 
 impl Case {
-    /// The request of a batch of `tool` and `config`, the case's `n`th
-    /// batch, with `n` as its batch_id.
-    fn request(tool: &str, config: &Value, n: usize) -> Value {
-        json!({"batch": {"tool": tool, "config": config, "batch_id": n}})
-    }
-
     /// Write the case to `dir`: `steps.json`, a list of steps (`{"instance":
     /// {}}`, `{"write": {"path", "file"}}`, `{"batch": {"request",
     /// "payload"}}`, `{"read": {"path"}}`), and beside it the files and
@@ -122,7 +116,7 @@ impl Case {
                 } => {
                     let payload = format!("{i}.arrows");
                     std::fs::write(dir.join(&payload), stream(input)).unwrap();
-                    let request = Case::request(tool, config, batches);
+                    let request = batch_json(tool, config, batches);
                     batches += 1;
                     json!({"batch": {"request": request, "payload": payload}})
                 }
@@ -151,11 +145,9 @@ impl Case {
                     config,
                     input,
                 } => {
-                    let request = rooted(&Case::request(tool, config, run.batches.len()), root);
-                    let bytes = stream(input);
-                    let mut payload = Block::alloc(bytes.len()).unwrap();
-                    payload.as_mut_slice().copy_from_slice(&bytes);
-                    let reply = module.call(request.to_string().as_bytes(), Some(payload));
+                    let request = rooted(&batch_json(tool, config, run.batches.len()), root);
+                    let payload = Some(block(&stream(input)));
+                    let reply = module.call(request.to_string().as_bytes(), payload);
                     let json: Value = serde_json::from_slice(reply.json()).unwrap();
                     assert_eq!(json["success"], true, "{}: {json}", self.name);
                     let outputs = (reply.outputs.iter())
@@ -171,11 +163,6 @@ impl Case {
         }
         run
     }
-}
-
-/// `batch` as an Arrow IPC stream.
-fn stream(batch: &RecordBatch) -> Vec<u8> {
-    encode_stream(Vec::new(), batch).unwrap()
 }
 
 /// `value` with `{root}` in each string replaced by `root`.
@@ -254,9 +241,7 @@ impl Run {
     fn difference(&self, other: &Run) -> Option<String> {
         let reply = |reply: &Value| {
             let mut reply = reply.clone();
-            if let Some(result) = reply["result"].as_object_mut() {
-                result.remove("elapsed_ms");
-            }
+            reply["result"] = untimed(&reply["result"]);
             for output in reply["outputs"].as_array_mut().into_iter().flatten() {
                 output.as_object_mut().unwrap().remove("ptr");
             }
@@ -392,7 +377,7 @@ mod fasttree {
     use crate::test_util::{
         alignment_batch, assert_simulated_tree, canonical_newick, extracted_16s_phylip,
         parse_interleaved_phylip, simulated_alignment, subset_alignment, tree_newick,
-        FASTTREE_16S_50_NEWICK,
+        FASTTREE_16S_50_NEWICK, SIMULATED_NEWICK,
     };
 
     /// The first 50 sequences of 16S.1.p give native FastTree's tree.
@@ -420,7 +405,8 @@ mod fasttree {
             check: |run| {
                 let [tree] = run.outputs(0, ["tree"]);
                 let log_lk = run.result(0)["stats"]["log_likelihood"].as_f64();
-                assert_simulated_tree(&tree_newick(&tree), log_lk.unwrap());
+                let expected = canonical_newick(SIMULATED_NEWICK);
+                assert_simulated_tree(&tree_newick(&tree), log_lk.unwrap(), &expected);
             },
             deterministic: true,
         }
@@ -483,7 +469,8 @@ mod bowtie2 {
     }
 
     /// At two threads, the rows are the ones one thread gives, in the order
-    /// the threads finish them.
+    /// the threads finish them: where the build has threads (without them,
+    /// bowtie2-align refuses `nthreads` above 1).
     #[cfg(any(not(target_os = "emscripten"), target_feature = "atomics"))]
     pub fn two_threads() -> Case {
         use crate::test_util::sorted_rows;

@@ -1,7 +1,7 @@
 //! Shared Arrow IPC helpers for reading and writing RecordBatches via POSIX
 //! shared memory.
 //!
-//! ## Output: sparse-mmap zero-copy writer
+//! ## Output: a sparse-mmap writer, with no copy of the whole stream
 //!
 //! `ShmWriter` reserves a large virtual region (default 1 GiB, override via
 //! `GPL_BOUNDARY_MAX_SHM_BYTES`) backed by a sparse `shm_open` segment. POSIX

@@ -129,8 +129,8 @@ pub struct Output {
 
 /// A batch's outputs, encoded into module memory for its reply. The
 /// module's copy of each encoded output is reserved fallibly, so an output
-/// memory cannot hold that copy of, or one longer than `cap` bytes, fails
-/// the batch rather than the module. Arrow's encoder builds each batch's
+/// whose copy memory cannot hold, or one longer than `cap` bytes, fails the
+/// batch rather than the module. Arrow's encoder builds each batch's
 /// body in a buffer of its own first, which is not reserved fallibly: an
 /// output too large to encode at all still traps. `cap` is for the tests;
 /// the module's is `usize::MAX`.
@@ -207,7 +207,7 @@ impl Write for Fallible {
 mod tests {
     use super::*;
     use crate::arrow_ipc::decode_stream;
-    use crate::module::tests::numbers;
+    use crate::module::tests::{block, numbers, stream};
 
     #[test]
     fn test_blocks_are_aligned_and_none_when_memory_cannot_hold_them() {
@@ -223,7 +223,7 @@ mod tests {
         // Larger than any layout (rounded up to the alignment, past isize::MAX).
         assert!(Block::alloc(usize::MAX).is_none());
         // A valid layout no allocator can give: on wasm32 the whole of
-        // memory's 2 GB maximum.
+        // memory's 2 GiB maximum.
         assert!(Block::alloc(isize::MAX as usize & !(BLOCK_ALIGN - 1)).is_none());
         assert_eq!(live::blocks(), 0);
     }
@@ -232,10 +232,7 @@ mod tests {
     /// arrays read from it are.
     #[test]
     fn test_a_block_lives_as_long_as_the_arrays_read_from_it() {
-        let stream = encode_stream(Vec::new(), &numbers(3)).unwrap();
-        let mut block = Block::alloc(stream.len()).unwrap();
-        block.as_mut_slice().copy_from_slice(&stream);
-        let decoded = decode_stream(block.into_buffer()).unwrap();
+        let decoded = decode_stream(block(&stream(&numbers(3))).into_buffer()).unwrap();
         assert_eq!(live::blocks(), 1);
         let column = decoded[0].column(0).clone();
         drop(decoded);
@@ -260,8 +257,8 @@ mod tests {
         assert_eq!(decoded, vec![batch]);
     }
 
-    /// An output memory cannot hold a copy of is an error, not a trap. On
-    /// wasm32 memory's maximum is 2 GB: 1.2 GB written, its copy cannot be
+    /// An output whose copy memory cannot hold is an error, not a trap. On
+    /// wasm32 memory's maximum is 2 GiB: 1.2 GB written, its copy cannot be
     /// reserved.
     #[cfg(target_os = "emscripten")]
     #[test]

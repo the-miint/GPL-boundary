@@ -1159,9 +1159,9 @@ unsafe fn soa_to_record_batch(tree: &FastTreeSoa) -> Result<RecordBatch, String>
 mod tests {
     use super::*;
     use crate::test_util::{
-        assert_outputs_described, assert_simulated_tree, canonical_newick, extracted_16s_phylip,
-        outputs_of, parse_interleaved_phylip, simulated_alignment, subset_alignment, tree_newick,
-        FASTTREE_16S_50_NEWICK,
+        alignment_batch, assert_outputs_described, assert_simulated_tree, canonical_newick,
+        extracted_16s_phylip, outputs_of, parse_interleaved_phylip, simulated_alignment,
+        subset_alignment, tree_newick, FASTTREE_16S_50_NEWICK, SIMULATED_NEWICK,
     };
     use arrow::array::{Array, Float64Array};
     use std::ffi::CString;
@@ -1169,7 +1169,10 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| FastTreeTool.execute(c, vec![]).map(|_| ());
+        let execute = |c: &serde_json::Value| {
+            let input = vec![crate::test_util::unread_input()];
+            FastTreeTool.execute(c, input).map(|_| ())
+        };
         crate::test_util::assert_config_strict(
             &FastTreeTool.describe(),
             serde_json::json!({}),
@@ -1223,20 +1226,6 @@ mod tests {
     fn tree_of(output: ToolOutput) -> (serde_json::Value, RecordBatch) {
         let (result, [tree]) = outputs_of(output, [TREE.label]);
         (result, tree)
-    }
-
-    fn make_input_batch_owned(alignment: &[(String, String)]) -> RecordBatch {
-        let schema = Arc::new(input_schema());
-        let names: Vec<&str> = alignment.iter().map(|(n, _)| n.as_str()).collect();
-        let seqs: Vec<&str> = alignment.iter().map(|(_, s)| s.as_str()).collect();
-        RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(StringArray::from(names)),
-                Arc::new(StringArray::from(seqs)),
-            ],
-        )
-        .unwrap()
     }
 
     #[test]
@@ -1579,7 +1568,7 @@ mod tests {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
         assert_eq!(alignment.len(), 50);
 
-        let batch = make_input_batch_owned(&alignment);
+        let batch = alignment_batch(&alignment);
         let config = serde_json::json!({
             "seq_type": "nucleotide",
             "seed": 12345,
@@ -2268,7 +2257,7 @@ mod tests {
             )
         }
         .unwrap();
-        assert_simulated_tree(&newick, log_lk);
+        assert_simulated_tree(&newick, log_lk, SIMULATED_NEWICK);
     }
 
     /// The tree output, written as Newick (`tree_newick`), is the C
@@ -2282,7 +2271,7 @@ mod tests {
             build_newick_via_c(&alignment, |cfg| apply_json_to_config(&config, cfg), true)
         }
         .unwrap();
-        let input = make_input_batch_owned(&alignment);
+        let input = alignment_batch(&alignment);
         let (_, tree) = tree_of(FastTreeTool.execute(&config, vec![input]).unwrap());
         assert_eq!(tree_newick(&tree), canonical_newick(&newick));
     }
@@ -2341,7 +2330,7 @@ mod tests {
     fn test_threads_4_sanity() {
         let alignment = subset_alignment(&parse_interleaved_phylip(&extracted_16s_phylip()), 50);
 
-        let batch = make_input_batch_owned(&alignment);
+        let batch = alignment_batch(&alignment);
         let output = FastTreeTool
             .execute(
                 &serde_json::json!({"seq_type": "nucleotide", "seed": 12345, "threads": 4}),
@@ -2590,6 +2579,26 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.gtr_rates, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
         assert_eq!(cfg.gtr_from_alignment, 0);
+    }
+
+    /// A null `gtrrates` or `gtrfreq` is absent, as every knob's null is:
+    /// the rates and frequencies stay estimated, and without `model: "gtr"`
+    /// neither is refused.
+    #[test]
+    fn test_null_gtr_arrays_are_absent() {
+        let apply = |config: serde_json::Value| {
+            let mut cfg: FastTreeConfig = unsafe { std::mem::zeroed() };
+            unsafe { fasttree_config_init(&mut cfg) };
+            apply_json_to_config(&config, &mut cfg)
+                .map(|()| (cfg.gtr_rates, cfg.gtr_freq, cfg.gtr_from_alignment))
+        };
+        let gtr = serde_json::json!({"seq_type": "nucleotide", "model": "gtr"});
+        let mut nulls = gtr.clone();
+        nulls["gtrrates"] = serde_json::Value::Null;
+        nulls["gtrfreq"] = serde_json::Value::Null;
+        assert_eq!(apply(nulls).unwrap(), apply(gtr).unwrap());
+        let without_gtr = serde_json::json!({"gtrrates": null, "gtrfreq": null});
+        assert!(apply(without_gtr).is_ok());
     }
 
     /// Explicit `gtrfreq` clears `gtr_from_alignment` and copies the
@@ -3055,7 +3064,7 @@ mod tests {
         let with = FastTreeTool
             .execute(
                 &serde_json::json!({"seq_type": "nucleotide", "seed": 12345, "gamma": true}),
-                vec![make_input_batch_owned(&alignment)],
+                vec![alignment_batch(&alignment)],
             )
             .expect("gamma=true failed");
         let glk = with.result["stats"]["gamma_log_lk"]
@@ -3066,7 +3075,7 @@ mod tests {
         let without = FastTreeTool
             .execute(
                 &serde_json::json!({"seq_type": "nucleotide", "seed": 12345}),
-                vec![make_input_batch_owned(&alignment)],
+                vec![alignment_batch(&alignment)],
             )
             .expect("gamma absent failed");
         let glk_off = without.result["stats"]["gamma_log_lk"]

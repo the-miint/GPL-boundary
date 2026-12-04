@@ -68,11 +68,20 @@ pub fn assert_outputs_described(desc: &ToolDescription, output: &ToolOutput) {
 /// its streaming context).
 pub type ConfigRoute<'a> = &'a dyn Fn(&serde_json::Value) -> Result<(), String>;
 
-/// Check that a tool parses its config strictly, on each route in `routes`
-/// (each runs the tool with a config and no input): every knob its
-/// description lists refuses a value of another JSON type, naming the knob;
-/// so does an unknown knob, and a config that is not an object. `base` is a
-/// config the rest of each case starts from (a required knob, for one).
+/// A batch no tool reads (one Int64 column, `n`): a route of
+/// `assert_config_strict` that reads the input passes it, so that a tool
+/// that read its input before its config would refuse the input instead.
+pub fn unread_input() -> RecordBatch {
+    let column = std::sync::Arc::new(arrow::array::Int64Array::from(vec![1]));
+    RecordBatch::try_from_iter([("n", column as arrow::array::ArrayRef)]).unwrap()
+}
+
+/// Check that a tool parses its config strictly, and before its input, on
+/// each route in `routes` (each runs the tool with a config, and an input
+/// the tool refuses, `unread_input`, or none): every knob its description
+/// lists refuses a value of another JSON type, naming the knob; so does an
+/// unknown knob, and a config that is not an object. `base` is a config the
+/// rest of each case starts from (a required knob, for one).
 pub fn assert_config_strict(
     desc: &ToolDescription,
     base: serde_json::Value,

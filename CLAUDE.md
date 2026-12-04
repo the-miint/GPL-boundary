@@ -199,7 +199,7 @@ We do not exhaustively test submodules; that is their own CI's job.
 cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
-make check-features  # each tool family built alone (its cargo feature): clippy + its tool tests
+make check-features  # each tool family built alone (its cargo feature): clippy + its tool and module tests
 make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module and the parity replay, under node
 make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
@@ -241,7 +241,7 @@ and `wasm-env.sh`, and the exports `build-wasm.sh` links and
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
   `-pthread` when the target has `atomics`; `link_emscripten`: an 8 MB stack
-  below static data, where an overflow traps, a heap that grows to 2 GB,
+  below static data, where an overflow traps, a heap that grows to 2 GiB,
   `-pthread` with `atomics`). The module's own link flags (a factory, its exports, no
   `main`, `wasmMemory` and `FS` for the host) are in `build-wasm.sh`;
   test-only flags (NODERAWFS, EXIT_RUNTIME, the `timeout` runner) in
@@ -758,8 +758,9 @@ A `.` in a sequence is read as `N`, as bowtie2's FASTA and FASTQ parsers
 read it. Refused, naming the input row, are the reads bowtie2's in-memory
 parser would shorten, skip or fail the batch on without a reason: an empty
 sequence, a sequence character other than a letter or `.`, a quality string
-whose length differs from its read's, a quality character outside Phred+33
-(`!` to DEL), and a tab in `read_id`.
+whose length differs from its read's, a quality character outside the
+range bowtie2 reads (Phred+33's `!` to `~`, and DEL), and a tab in
+`read_id`.
 
 **Bowtie2-align output** (written by gpl-boundary to shm_outputs, label "alignments"; schema_version=2):
 - `read_id: Utf8` -- read name (QNAME)
@@ -843,7 +844,7 @@ directory of `index_path` exists. Config knobs: `nthreads`, `seed`, `offrate`,
 
 ## Arrow IPC write strategy
 
-**Output (`write_batch_to_output_shm`)**: zero-copy via `arrow_ipc::ShmWriter`,
+**Output (`write_batch_to_output_shm`)**: no copy of the whole stream, via `arrow_ipc::ShmWriter`,
 which `shm_open`s a fresh segment, sparsely reserves `GPL_BOUNDARY_MAX_SHM_BYTES`
 virtual bytes (default 1 GiB) via a single `ftruncate`, and `mmap`s once. The
 Arrow `StreamWriter` writes directly into the mapping. On `finish()` the

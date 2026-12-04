@@ -3,6 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { EXPORTS, instantiate } from './module.mjs';
 
@@ -135,4 +136,53 @@ test('each instance has its own memory and file system', async () => {
   assert.equal(b.module.FS.analyzePath('/only-in-a').exists, false);
   assert.equal(a.call({ init: {} }).success, true);
   assert.equal(b.call({ init: {} }).success, true);
+});
+
+// The offsets of a WebAssembly binary's active data segments: those of its
+// data section (id 11) with flags 0 or 2, each placed by an `i32.const`.
+function activeDataOffsets(bytes) {
+  let at = 8; // past the magic number and the version
+  const leb = (signed) => {
+    let [value, shift, byte] = [0, 0, 0x80];
+    while (byte & 0x80) {
+      byte = bytes[at++];
+      value |= (byte & 0x7f) << shift;
+      shift += 7;
+    }
+    return signed && shift < 32 && byte & 0x40 ? value | (-1 << shift) : value >>> 0;
+  };
+  while (at < bytes.length) {
+    const id = bytes[at++];
+    const end = leb() + at;
+    if (id === 11) {
+      const offsets = [];
+      for (let count = leb(); count > 0; count--) {
+        const flags = leb();
+        if (flags !== 1) {
+          if (flags === 2) leb(); // the memory's index
+          assert.equal(bytes[at++], 0x41, 'a data offset that is not an i32.const');
+          offsets.push(leb(true));
+          assert.equal(bytes[at++], 0x0b);
+        }
+        const length = leb();
+        at += length;
+      }
+      return offsets;
+    }
+    at = end;
+  }
+  return [];
+}
+
+// The stack is the first 8 MiB of memory (build.rs: STACK_SIZE and
+// --stack-first), below static data, so an overflow traps rather than
+// overwrite data.
+test('static data sits above the stack', {
+  skip: process.env.GB_VARIANT?.endsWith('-threads') &&
+    'the threads module places its data at run time (passive segments)',
+}, () => {
+  const wasm = readFileSync(join(dirname(process.env.GB_MODULE), 'gpl_boundary.wasm'));
+  const offsets = activeDataOffsets(wasm);
+  assert.ok(offsets.length > 0, 'no active data segments');
+  assert.ok(Math.min(...offsets) >= 8 * 1024 * 1024, `data at ${Math.min(...offsets)}`);
 });

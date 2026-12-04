@@ -3,7 +3,7 @@
 //! native FastTree gives for them, and the tree output as Newick.
 
 use super::{column, XorShift64};
-use arrow::array::{Array, BooleanArray, Float64Array, Int64Array, StringArray};
+use arrow::array::{Array, BooleanArray, Float64Array, Int32Array, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -182,39 +182,34 @@ pub fn simulated_alignment(n_seqs: usize, n_sites: usize) -> Vec<(String, String
 ///   python3 scripts/subset-phylip-to-fasta.py 50 \
 ///       < target/fasttree-testdata/16S.1.p
 ///
-/// If a test of it ever drifts, our linked `ext/fasttree` library has
-/// diverged from upstream behavior — investigate before regenerating.
-/// (See `REPORT-fasttree-library-cli-divergence.md` and
-/// `REPORT-fasttree-cfcfd94-thread-safety-regression.md` for the
-/// 2026-04-28 round-trip with the FastTree submodule team that
-/// established this parity in the first place.)
+/// A test of it that drifts means our linked `ext/fasttree` library has
+/// diverged from upstream FastTree: investigate before regenerating.
 pub const FASTTREE_16S_50_NEWICK: &str = "((10607:0.108728183,1828:0.122617756)0.968:0.029784172,((((112138:0.033883874,11326:0.060069834)1.000:0.139823276,(72728:0.469274735,(2181:0.170590261,(77434:0.082689947,(99565:0.092547907,101540:0.104777748)0.801:0.027296752)0.978:0.045947821)0.997:0.073100991)0.890:0.044420886)0.922:0.017371404,((105325:0.067027677,11179:0.058740204)1.000:0.135281789,(((109612:0.038444192,(52575:0.041602501,19103:0.029245209)0.825:0.010775536)1.000:0.071852375,((69848:0.052322287,(8071:0.038960071,((102957:0.036993227,(37204:0.032886181,(9944:0.010841675,9669:0.016835590)0.944:0.009614309)1.000:0.031400631)0.969:0.017801804,(75690:0.052930806,114738:0.048955244)0.188:0.004986093)1.000:0.051618818)0.926:0.026253833)0.890:0.016831614,72638:0.036015850)0.501:0.012705519)0.999:0.048395482,(111880:0.082925522,(29930:0.067479705,((100639:0.061363527,(54630:0.028632074,65474:0.058988375)0.981:0.023574978)0.063:0.007656523,(89315:0.034813563,(5903:0.034324338,101793:0.046061462)1.000:0.116234675)0.461:0.010309408)0.995:0.029255734)0.611:0.023606761)1.000:0.038934525)0.293:0.011670275)0.322:0.015313215)0.916:0.013617425,38854:0.119745452)0.925:0.012283122,(((109556:0.094712097,(83619:0.093304494,(40531:0.116098375,104854:0.036481237)0.988:0.026154190)0.861:0.013688556)0.964:0.022623573,(16077:0.122036067,(92528:0.125166108,(102607:0.120186435,(84810:0.012379015,3353:0.009442461)1.000:0.064244782)1.000:0.061086276)0.614:0.021412930)0.841:0.024118426)0.688:0.017162443,((103543:0.090887321,(78515:0.081205030,114176:0.179495854)0.994:0.040873948)0.997:0.048795167,(114317:0.128771221,((100492:0.037183916,104661:0.039529991)0.251:0.007801462,((25310:0.014386300,100957:0.035791254)0.877:0.005488228,22197:0.059582638)0.602:0.005619043)1.000:0.080180535)0.091:0.017948287)0.500:0.017997704)0.921:0.015062351);\n";
 
 /// The tree of the simulated alignment (`simulated_alignment(60, 600)`) at
-/// the adapter's defaults, and its log-likelihood: the output on x86-64
-/// Linux (gcc). `assert_simulated_tree` checks a tree against them.
+/// the adapter's defaults, as the C library lists it, and its
+/// log-likelihood: the output on x86-64 Linux (gcc). `assert_simulated_tree`
+/// checks a tree against them.
 pub const SIMULATED_NEWICK: &str = "(((s17:0.000000005,s31:0.044300198)1.000:0.044275331,s19:0.039035554)0.879:0.000000005,((s11:0.000000005,((s12:0.000000005,(s45:0.048525743,s18:0.036610236)0.726:0.000000005)1.000:0.035491869,(s14:0.000000005,((s25:0.000556649,s50:0.029989752)1.000:0.042654882,(s21:0.000000005,(s36:0.000000005,(s47:0.044132968,(s53:0.000000005,(s56:0.002086604,s58:0.058592459)1.000:0.047538871)1.000:0.040010687)0.000:0.000000005)1.000:0.024690005)0.412:0.002397569)1.000:0.038351156)1.000:0.051769704)0.744:0.001505468)1.000:0.030700138,((s7:0.000000005,(s20:0.037879375,s29:0.049082712)0.913:0.000000005)0.989:0.000000005,s10:0.040031480)1.000:0.036320946)0.736:0.001850489,(((s6:0.030308218,(s27:0.000000005,(s42:0.000000005,s44:0.038241541)1.000:0.024606069)1.000:0.034452528)0.754:0.001837142,((s9:0.000000005,((s16:0.000000005,s57:0.044250065)0.999:0.037388407,(s40:0.034760007,((s24:0.000000005,s51:0.037405691)1.000:0.028940763,s22:0.000000005)0.000:0.000000005)0.999:0.030877127)0.743:0.001593312)1.000:0.039575692,((s5:0.003464763,s13:0.032468247)1.000:0.036192241,(s0:0.000000006,(s1:0.044474961,((s2:0.000000005,(((s3:0.000000005,((s15:0.036971719,s37:0.059423187)0.904:0.000000005,((s30:0.000160134,s33:0.055209621)1.000:0.057308248,((s23:0.001827999,s28:0.035392969)1.000:0.050839074,(s8:0.000000005,(s26:0.000000005,((s32:0.001848947,s54:0.026542900)1.000:0.034743640,(s34:0.000000005,(s41:0.000000005,s48:0.045363995)1.000:0.044516715)1.000:0.046588726)0.761:0.000000005)1.000:0.026554847)1.000:0.045216670)0.379:0.004058363)0.908:0.000000005)0.000:0.000000005)0.883:0.000000005,(s39:0.055056656,((s49:0.000000005,s55:0.033492846)1.000:0.039502092,(s35:0.000000005,(s59:0.052327489,(s38:0.000000005,s43:0.042567547)0.763:0.002934489)1.000:0.032148201)0.721:0.000000005)1.000:0.047316539)0.427:0.002871090)1.000:0.051063189,s46:0.044065193)0.881:0.007494718)1.000:0.053904061,s52:0.056581929)0.742:0.001538959)0.209:0.000000005)0.756:0.002333702)1.000:0.040227992)0.926:0.000000006)0.791:0.000000005,s4:0.000000005)0.000:0.000000005);\n";
 pub const SIMULATED_LOG_LK: f64 = -10930.437394140266;
 
-/// Assert that `newick` and `log_lk` are the simulated alignment's tree
-/// (`SIMULATED_NEWICK`, `SIMULATED_LOG_LK`), as native Linux gives it on
-/// every target: the same names, structure and branch lengths (as the
-/// Newick prints them), a log-likelihood within `LOG_LK_BOUND`, and support
-/// values that differ by at most one of the 1000 SH-like resamples. Under
-/// node the log-likelihood is bit-equal and one support value differs by
-/// one resample (0.791 natively, 0.792); the 16S parity tests are exact
-/// there. Another libm, or fused multiply-adds (macOS arm64), may move the
-/// log-likelihood's last bits: the bound allows that and nothing a change to
-/// the tree would do. The children may be in any order: both trees are
-/// compared in `canonical_newick`'s. A failure prints the tree it got.
-pub fn assert_simulated_tree(newick: &str, log_lk: f64) {
+/// Assert that `newick` and `log_lk` are the simulated alignment's tree, as
+/// native Linux gives it on every target: `expected` is `SIMULATED_NEWICK`,
+/// for a tree listed as the C library lists it, or its `canonical_newick`,
+/// for one `tree_newick` wrote. The same names, structure and branch
+/// lengths (as the Newick prints them), a log-likelihood within
+/// `LOG_LK_BOUND` of `SIMULATED_LOG_LK`, and support values that differ by
+/// at most one of the 1000 SH-like resamples. Under node the log-likelihood
+/// is bit-equal and one support value differs by one resample (0.791
+/// natively, 0.792); the 16S parity tests are exact there. Another libm, or
+/// fused multiply-adds (macOS arm64), may move the log-likelihood's last
+/// bits: the bound allows that and nothing a change to the tree would do. A
+/// failure prints the tree it got.
+pub fn assert_simulated_tree(newick: &str, log_lk: f64, expected: &str) {
     const LOG_LK_BOUND: f64 = 1e-6;
     const RESAMPLES: f64 = 1000.0;
-    let (support, length) = newick_deviation(
-        &canonical_newick(newick),
-        &canonical_newick(SIMULATED_NEWICK),
-    )
-    .unwrap_or_else(|e| panic!("{e}; tree: {newick}"));
+    let (support, length) =
+        newick_deviation(newick, expected).unwrap_or_else(|e| panic!("{e}; tree: {newick}"));
     assert!(
         (support * RESAMPLES).round() <= 1.0,
         "a support value differs by {support}; tree: {newick}"
@@ -229,68 +224,9 @@ pub fn assert_simulated_tree(newick: &str, log_lk: f64) {
     );
 }
 
-/// A Newick token: punctuation or a name, or the number after `)` (a
-/// support value) or `:` (a branch length).
-#[derive(Debug)]
-enum NewickToken<'a> {
-    Text(&'a str),
-    Support(f64),
-    Length(f64),
-}
-
-fn newick_tokens(newick: &str) -> Vec<NewickToken<'_>> {
-    let mut tokens = Vec::new();
-    let mut after = None;
-    let mut rest = newick;
-    while !rest.is_empty() {
-        let end = rest.find(|c| "(),:;".contains(c)).unwrap_or(rest.len());
-        let (word, tail) = rest.split_at(end);
-        if !word.is_empty() {
-            tokens.push(match after {
-                Some(':') => NewickToken::Length(word.parse().unwrap()),
-                Some(')') => NewickToken::Support(word.parse().unwrap()),
-                _ => NewickToken::Text(word),
-            });
-        }
-        if tail.is_empty() {
-            break;
-        }
-        tokens.push(NewickToken::Text(&tail[..1]));
-        after = tail.chars().next();
-        rest = &tail[1..];
-    }
-    tokens
-}
-
-/// The largest differences between two Newick strings' support values
-/// and between their branch lengths, or the first token where their
-/// names or structure differ.
-pub fn newick_deviation(actual: &str, expected: &str) -> Result<(f64, f64), String> {
-    let (actual, expected) = (newick_tokens(actual), newick_tokens(expected));
-    let (mut support, mut length) = (0f64, 0f64);
-    for (i, pair) in actual.iter().zip(&expected).enumerate() {
-        match pair {
-            (NewickToken::Text(a), NewickToken::Text(e)) if a == e => {}
-            (NewickToken::Support(a), NewickToken::Support(e)) => {
-                support = support.max((a - e).abs())
-            }
-            (NewickToken::Length(a), NewickToken::Length(e)) => length = length.max((a - e).abs()),
-            (a, e) => return Err(format!("token {i} is {a:?}, expected {e:?}")),
-        }
-    }
-    if actual.len() != expected.len() {
-        return Err(format!(
-            "{} tokens, expected {}",
-            actual.len(),
-            expected.len()
-        ));
-    }
-    Ok((support, length))
-}
-
 /// A node of a tree as Newick writes it: a tip's name or an inner node's
 /// support (the text after its `)`, if any), its branch length's text (none
-/// for the root), and its children.
+/// for the root), and its children, in the order written.
 struct Node {
     label: String,
     length: Option<String>,
@@ -298,20 +234,17 @@ struct Node {
 }
 
 impl Node {
-    /// A tip with that name, or an inner node with those children, in the
-    /// order of the smallest tip name under each.
-    fn new(label: String, length: Option<String>, mut children: Vec<Node>) -> Self {
-        children.sort_by(|a, b| a.first_tip().cmp(b.first_tip()));
-        Self {
-            label,
-            length,
-            children,
-        }
-    }
-
     /// The smallest tip name under the node (its own, for a tip).
     fn first_tip(&self) -> &str {
         (self.children.iter().map(Node::first_tip).min()).unwrap_or(&self.label)
+    }
+
+    /// The node with the children of every node under it, its own
+    /// included, in the order of the smallest tip name under each.
+    fn sorted(mut self) -> Self {
+        self.children = self.children.into_iter().map(Node::sorted).collect();
+        (self.children).sort_by(|a, b| a.first_tip().cmp(b.first_tip()));
+        self
     }
 
     fn write(&self, out: &mut String) {
@@ -368,29 +301,95 @@ impl Node {
             *text = rest;
             word(text)
         });
-        Node::new(label, length, children)
+        Node {
+            label,
+            length,
+            children,
+        }
     }
+
+    /// The largest differences between the support values of `self` and
+    /// `expected`, and between their branch lengths, or where their names
+    /// or structure first differ.
+    fn deviation(&self, expected: &Node) -> Result<(f64, f64), String> {
+        let at = expected.first_tip();
+        let number = |text: &str| -> Result<f64, String> {
+            text.parse().map_err(|e| format!("at {at}: {text:?}: {e}"))
+        };
+        let (mut support, mut length) = (0f64, 0f64);
+        if self.children.len() != expected.children.len() {
+            return Err(format!(
+                "the node over {at} has {} children, expected {}",
+                self.children.len(),
+                expected.children.len()
+            ));
+        }
+        if self.children.is_empty() {
+            if self.label != expected.label {
+                return Err(format!("tip {}, expected {at}", self.label));
+            }
+        } else if self.label.is_empty() != expected.label.is_empty() {
+            return Err(format!("the node over {at}: support {:?}", self.label));
+        } else if !self.label.is_empty() {
+            support = (number(&self.label)? - number(&expected.label)?).abs();
+        }
+        match (&self.length, &expected.length) {
+            (Some(a), Some(e)) => length = (number(a)? - number(e)?).abs(),
+            (None, None) => {}
+            _ => return Err(format!("the node over {at}: a branch length differs")),
+        }
+        for (child, expected) in self.children.iter().zip(&expected.children) {
+            let (s, l) = child.deviation(expected)?;
+            (support, length) = (support.max(s), length.max(l));
+        }
+        Ok((support, length))
+    }
+}
+
+/// The tree `newick` holds, and the text after it.
+fn read_tree(newick: &str) -> (Node, &str) {
+    let mut text = newick;
+    let root = Node::read(&mut text);
+    (root, text)
+}
+
+/// The largest differences between two Newick strings' support values
+/// and between their branch lengths, or where their names or structure,
+/// the order of each node's children included, or the text after the tree
+/// first differ.
+pub fn newick_deviation(actual: &str, expected: &str) -> Result<(f64, f64), String> {
+    let ((actual, actual_end), (expected, expected_end)) = (read_tree(actual), read_tree(expected));
+    if actual_end != expected_end {
+        return Err(format!(
+            "the tree ends {actual_end:?}, expected {expected_end:?}"
+        ));
+    }
+    actual.deviation(&expected)
 }
 
 /// `newick` (one tree, ended by `;`) with each node's children in the
 /// order of the smallest tip name under each: the form `tree_newick`
 /// writes, so that trees compare as trees whose children have no order.
 pub fn canonical_newick(newick: &str) -> String {
-    let mut text = newick.trim_end();
-    let root = Node::read(&mut text);
-    assert_eq!(text, ";", "Newick: the tree ends before {text:?}");
-    root.newick()
+    let (root, end) = read_tree(newick);
+    assert_eq!(end.trim_end(), ";", "Newick: the tree ends before {end:?}");
+    root.sorted().newick()
 }
 
 /// FastTree's tree output as Newick: as the C library writes a tree
 /// (support values to 3 places, where there is one, and branch lengths to
 /// 9; none on the root), with each node's children in `canonical_newick`'s
-/// order, which the output does not record.
+/// order, which the output does not record. Checks the columns Newick does
+/// not show: `node_index` is the row, `edge_id` is the node's index but
+/// null on the root, `n_children` counts the node's children, and only a
+/// tip has a name.
 pub fn tree_newick(tree: &RecordBatch) -> String {
     let index = column::<Int64Array>(tree, "node_index");
     let parent = column::<Int64Array>(tree, "parent_index");
+    let edge = column::<Int64Array>(tree, "edge_id");
     let length = column::<Float64Array>(tree, "branch_length");
     let support = column::<Float64Array>(tree, "support");
+    let n_children = column::<Int32Array>(tree, "n_children");
     let is_tip = column::<BooleanArray>(tree, "is_tip");
     let name = column::<StringArray>(tree, "name");
     let n = tree.num_rows();
@@ -399,15 +398,27 @@ pub fn tree_newick(tree: &RecordBatch) -> String {
     for row in 0..n {
         assert_eq!(index.value(row), row as i64, "node_index of row {row}");
         if parent.is_null(row) {
+            assert!(edge.is_null(row), "the root's edge_id");
             assert!(root.replace(row).is_none(), "a second root, row {row}");
         } else {
+            assert_eq!(edge.value(row), row as i64, "edge_id of row {row}");
             children[parent.value(row) as usize].push(row);
         }
     }
+    for (row, under) in children.iter().enumerate() {
+        let count = under.len();
+        assert_eq!(
+            n_children.value(row) as usize,
+            count,
+            "n_children of row {row}"
+        );
+        assert_eq!(is_tip.value(row), count == 0, "is_tip of row {row}");
+        assert_eq!(name.is_null(row), count > 0, "name of row {row}");
+    }
     fn node(row: usize, columns: &Columns, children: &[Vec<usize>]) -> Node {
-        let (parent, length, support, is_tip, name) = columns;
+        let (parent, length, support, name) = columns;
         let is_root = parent.is_null(row);
-        let label = if is_tip.value(row) {
+        let label = if children[row].is_empty() {
             name.value(row).to_string()
         } else if is_root || support.is_null(row) {
             String::new()
@@ -418,22 +429,25 @@ pub fn tree_newick(tree: &RecordBatch) -> String {
             true => "nan".to_string(),
             false => format!("{:.9}", length.value(row)),
         });
-        let under = children[row].iter();
-        Node::new(
+        let children = (children[row].iter())
+            .map(|&c| node(c, columns, children))
+            .collect();
+        Node {
             label,
             length,
-            under.map(|&c| node(c, columns, children)).collect(),
-        )
+            children,
+        }
     }
     type Columns<'a> = (
         &'a Int64Array,
         &'a Float64Array,
         &'a Float64Array,
-        &'a BooleanArray,
         &'a StringArray,
     );
-    let columns = (parent, length, support, is_tip, name);
-    node(root.expect("a root"), &columns, &children).newick()
+    let columns = (parent, length, support, name);
+    node(root.expect("a root"), &columns, &children)
+        .sorted()
+        .newick()
 }
 
 #[cfg(test)]
@@ -464,8 +478,8 @@ mod tests {
         assert_eq!(subset[49], alignment[49]);
     }
 
-    /// `newick_deviation` reports number drift, and refuses a name or
-    /// structure change.
+    /// `newick_deviation` reports number drift, and refuses a change to a
+    /// name, the structure, the children's order or the tree's end.
     #[test]
     fn test_newick_deviation() {
         let tree = "((a:0.1,b:0.2)0.900:0.3,c:0.4);\n";
@@ -479,6 +493,7 @@ mod tests {
             "((a:0.1,c:0.2)0.900:0.3,b:0.4);\n",
             "(a:0.1,(b:0.2,c:0.4)0.900:0.3);\n",
             "((a:0.1,b:0.2)0.900:0.3,c:0.4,d:0.5);\n",
+            "((b:0.2,a:0.1)0.900:0.3,c:0.4);\n",
             "((a:0.1,b:0.2)0.900:0.3,c:0.4);",
         ] {
             assert!(newick_deviation(other, tree).is_err(), "{other}");

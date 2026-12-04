@@ -82,7 +82,10 @@ impl Guarded {
         let handled = catch_unwind(AssertUnwindSafe(|| handle(runner)));
         handled.map_err(|payload| {
             if matches!(self.runner, Some(Runner::Streaming(_))) {
-                self.runner = None;
+                // Dropped under a guard too, so that a context whose drop
+                // panics as well is gone all the same.
+                let context = self.runner.take();
+                let _ = catch_unwind(AssertUnwindSafe(|| drop(context)));
             }
             format!(
                 "Tool '{}' panicked handling this batch: {}",

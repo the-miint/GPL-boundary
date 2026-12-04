@@ -259,7 +259,7 @@ Closing stdin or letting `idle_timeout_ms` elapse is equivalent to sending
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `tool` | string | yes | Must match a tool from `--list-tools` |
-| `config` | object | yes | May be `{}`; a missing or null knob takes its default. A knob the tool's `--describe` does not list, or a value of the wrong JSON type, is refused, naming the knob. |
+| `config` | object | no | May be `{}`, null or missing; a missing or null knob takes its default. A knob the tool's `--describe` does not list, or a value of the wrong JSON type, is refused, naming the knob. |
 | `shm_input` | string | yes | POSIX shm name (must start with `/`) |
 | `shm_input_size` | integer | yes | Exact byte count of the Arrow IPC stream in `shm_input`. The reader uses this to size its mapping; `fstat` is not reliable on Darwin POSIX shm. miint, which created the input segment, already knows this value. |
 | `batch_id` | integer | no | Echoed on the response so out-of-order completions across fingerprints can be correlated |

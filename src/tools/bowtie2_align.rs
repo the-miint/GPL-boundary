@@ -483,8 +483,9 @@ fn validate_qual_uniformity(
 /// in its sequence as `N`, as bowtie2's FASTA and FASTQ parsers do. That
 /// parser drops a sequence character that is not a letter, skips an empty
 /// read (no output row), and fails the batch, without a reason, on a quality
-/// outside Phred+33 or a quality count unlike the read's length; each is
-/// refused here instead, naming the input row and column.
+/// outside the range it reads (Phred+33's `!` to `~`, and DEL) or a quality
+/// count unlike the read's length; each is refused here instead, naming the
+/// input row and column.
 fn check_read(
     row: usize,
     seq_column: &str,
@@ -513,14 +514,18 @@ fn check_read(
         *seq = seq.replace('.', "N");
     }
     if let Some(qual) = qual {
-        let phred33 = '!'..='\u{7f}';
-        if let Some((i, c)) = qual.chars().enumerate().find(|(_, c)| !phred33.contains(c)) {
+        let readable = '!'..='\u{7f}';
+        if let Some((i, c)) = qual
+            .chars()
+            .enumerate()
+            .find(|(_, c)| !readable.contains(c))
+        {
             if c == '\0' {
                 return Err(holds_nul(row, qual_column));
             }
             return Err(format!(
-                "input row {row}: {qual_column} holds {c:?} at position {}, outside Phred+33 \
-                 ('!' to DEL)",
+                "input row {row}: {qual_column} holds {c:?} at position {}, outside the \
+                 qualities bowtie2 reads ('!' to DEL)",
                 i + 1
             ));
         }
@@ -1879,7 +1884,10 @@ mod tests {
     /// Every knob is parsed strictly, before the input is read or the context opened.
     #[test]
     fn test_every_knob_is_parsed_strictly() {
-        let execute = |c: &serde_json::Value| Bowtie2AlignTool.execute(c, vec![]).map(|_| ());
+        let execute = |c: &serde_json::Value| {
+            let input = vec![crate::test_util::unread_input()];
+            Bowtie2AlignTool.execute(c, input).map(|_| ())
+        };
         let open = |c: &serde_json::Value| Bowtie2AlignTool.create_streaming_context(c).map(|_| ());
         crate::test_util::assert_config_strict(
             &Bowtie2AlignTool.describe(),
@@ -3486,13 +3494,20 @@ CGATCATGCATGCAGGTACGATCAGACAGGCTAGCATCGATCAGC";
             };
             assert!(err.contains(wanted), "wanted {wanted:?}, got {err:?}");
         }
-        // Letters of either case (bowtie2 reads a non-ACGT letter as N) and
-        // `.` reach the index, which does not exist here
-        for seq in ["acgtacgtac", "ACGTRYKMAC", "ACGT.CGTAC"] {
-            let Err(err) = run(single(seq, None)) else {
+        // Letters of either case (bowtie2 reads a non-ACGT letter as N),
+        // `.`, and qualities from `!` to DEL reach the index, which does not
+        // exist here
+        let readable = [
+            ("acgtacgtac", None),
+            ("ACGTRYKMAC", None),
+            ("ACGT.CGTAC", None),
+            ("ACGTACGTAC", Some("!~\u{7f}IIIIIII")),
+        ];
+        for (seq, qual) in readable {
+            let Err(err) = run(single(seq, qual)) else {
                 panic!("{seq}: aligned without an index")
             };
-            assert!(!err.contains("input row"), "{seq}: {err}");
+            assert!(!err.contains("input row"), "{seq} {qual:?}: {err}");
         }
     }
 

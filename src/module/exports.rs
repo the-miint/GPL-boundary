@@ -122,17 +122,21 @@ pub unsafe extern "C" fn gb_call(
         };
         let call = || hold.module().call(request, block);
         let reply = catch_unwind(AssertUnwindSafe(call)).unwrap_or_else(|panic| {
-            Reply::error(&format!(
-                "gpl-boundary panicked: {}",
-                panic_message(&*panic)
-            ))
+            let why = format!("gpl-boundary panicked: {}", panic_message(&*panic));
+            // The panic may have left the module, or a tool's state,
+            // inconsistent.
+            hold.module().die(&why);
+            Reply::error(&why)
         });
         // Only here: a trap or an exception that ends the call leaves the
         // module held.
         hold.release();
         reply
     } else {
-        Reply::error("the module is in another call, or one ended in a trap: discard this instance")
+        Reply::error(
+            "the instance is in another call, or one that a trap or an exception ended: \
+             discard this instance",
+        )
     };
     Box::into_raw(Box::new(reply))
 }
@@ -299,8 +303,9 @@ mod tests {
             .contains("discard this instance"));
         INSTANCE.held.store(false, Ordering::Release);
 
-        // A panic outside a batch's guard is answered, and the module is
-        // released: here a context's drop, on close.
+        // A panic outside a batch's guard is answered, the module is
+        // released, and the instance is dead: here a context's drop, on
+        // close.
         {
             let mut hold = INSTANCE.try_hold().unwrap();
             hold.module().open = Some(Box::new(|_, _| {
@@ -319,9 +324,17 @@ mod tests {
             call(br#"{"close":{}}"#, ptr::null_mut(), 0)["success"],
             true
         );
+        let reply = call(br#"{"batch":{"tool":"t"}}"#, ptr::null_mut(), 0);
+        let dead = "this instance is dead (gpl-boundary panicked: the context's drop panics): \
+                    discard it";
+        assert_eq!(
+            reply,
+            serde_json::json!({"success": false, "error": dead, "dead": true})
+        );
         {
             let mut hold = INSTANCE.try_hold().unwrap();
             hold.module().open = None;
+            hold.module().dead = None;
             hold.release();
         }
 

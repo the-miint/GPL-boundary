@@ -449,7 +449,7 @@ pub fn open(tool: &str, config: &serde_json::Value) -> Result<(Runner, u32), Str
     }
 }
 
-/// The error for a tool no module registered.
+/// The error for a tool that is not registered.
 pub fn unknown_tool(tool: &str) -> String {
     format!("Unknown tool: {tool}")
 }
