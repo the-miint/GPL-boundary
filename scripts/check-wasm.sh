@@ -2,8 +2,9 @@
 # Check a variant's WebAssembly build: its unit tests, built for
 # wasm32-unknown-emscripten and run under node; then its module
 # (scripts/build-wasm.sh), loaded and called by the JavaScript tests in
-# wasm/test/ under node, which replay the parity cases the unit tests write
-# (src/module/parity.rs); then the unit tests' check of the replays.
+# wasm/test/ (which replay the parity cases the unit tests write,
+# src/module/parity.rs) and served by the inline host's tests in
+# wasm/host/inline/, under node; then the unit tests' check of the replays.
 #
 # Usage: scripts/check-wasm.sh <variant>
 #   variant: one of the VARIANTS in scripts/wasm-env.sh: a tool family (the
@@ -61,10 +62,11 @@ rm -rf -- "$payloads" "$cases" "$replay"
 GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
 
 # The module (built, as the tests are, with warnings as errors), through its
-# exports; the JavaScript tests replay the parity cases into $replay.
+# exports and through the inline host; the JavaScript tests replay the
+# parity cases into $replay.
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
 GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$replay \
-    GB_VARIANT=$variant $runner --test wasm/test/*.test.mjs
+    GB_VARIANT=$variant $runner --test wasm/test/*.test.mjs wasm/host/inline/*.test.mjs
 
 # Each replay, checked as the unit tests check each case in-process. A
 # filter that matches no test passes, so the run must report the check.
