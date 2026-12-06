@@ -36,6 +36,10 @@
   const EMPTY = new Uint8Array(0);
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+  // The instance's device and process trees, which no file may shadow.
+  const RESERVED = ['/dev', '/proc'];
+  // The longest delay setTimeout keeps (a longer one fires at once).
+  const MAX_DELAY = 2 ** 31 - 1;
 
   // What a gb_* call threw: a trap, or an exception (emscripten's abort).
   // The instance is unusable from then on, and none of its exports is
@@ -151,6 +155,76 @@
     }
   }
 
+  // Why `path` cannot name a file the host puts or takes, or null: it must be
+  // absolute, with no empty, `.` or `..` segment, and not in a reserved
+  // tree.
+  function pathError(path) {
+    if (typeof path !== 'string' || !path.startsWith('/') || path === '/') {
+      return `${JSON.stringify(path)} is not an absolute path to a file`;
+    }
+    if (path.slice(1).split('/').some((part) => part === '' || part === '.' || part === '..')) {
+      return `${JSON.stringify(path)} is not a plain path (an empty, . or .. segment)`;
+    }
+    if (RESERVED.some((tree) => path === tree || path.startsWith(`${tree}/`))) {
+      return `${path}: a path under ${RESERVED.join(' or ')}, the instance's own`;
+    }
+    return null;
+  }
+
+  // The directories of `FS`, an instance's file system as it starts, but
+  // for the reserved trees' contents.
+  function directories(FS, dir = '/', found = new Set()) {
+    for (const name of FS.readdir(dir)) {
+      if (name === '.' || name === '..') {
+        continue;
+      }
+      const path = dir === '/' ? `/${name}` : `${dir}/${name}`;
+      if (FS.isDir(FS.stat(path).mode)) {
+        found.add(path);
+        if (!RESERVED.includes(path)) {
+          directories(FS, path, found);
+        }
+      }
+    }
+    return found;
+  }
+
+  // Why a file cannot be put at `path` in the instance whose file system is
+  // `FS`, or null: a file where a directory of the path is, or a directory
+  // where the file would be. A file there is replaced.
+  function blocker(FS, path) {
+    const parts = path.slice(1).split('/');
+    let prefix = '';
+    for (const [i, part] of parts.entries()) {
+      prefix += `/${part}`;
+      const found = FS.analyzePath(prefix);
+      if (!found.exists) {
+        return null;
+      }
+      const directory = FS.isDir(found.object.mode);
+      if (i < parts.length - 1 && !directory) {
+        return `${prefix} is a file in an instance`;
+      }
+      if (i === parts.length - 1 && directory) {
+        return `${prefix} is a directory in an instance`;
+      }
+    }
+    return null;
+  }
+
+  // Put `bytes` at `path` in the file system `FS`: shared, not copied
+  // (canOwn), and read-only, so a tool cannot change the host's copy.
+  function mount(FS, path, bytes) {
+    const parent = path.slice(0, path.lastIndexOf('/'));
+    if (parent !== '') {
+      FS.mkdirTree(parent);
+    }
+    if (FS.analyzePath(path).exists) {
+      FS.unlink(path);
+    }
+    FS.writeFile(path, bytes, { canOwn: true, mode: 0o444 });
+  }
+
   function wasmBuffer(family, wasm) {
     if (wasm instanceof ArrayBuffer) {
       return wasm;
@@ -179,6 +253,11 @@
       this.toolFamily = new Map();
       this.instances = [];
       this.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+      // The files the host put: path → its copy, in every instance.
+      this.files = new Map();
+      // The directories every instance starts with.
+      this.freshDirectories = null;
+      this.timer = null;
       this.running = false;
       this.closed = false;
 
@@ -196,6 +275,7 @@
         }
         this.families.set(family, { factory: entry.factory, wasm });
         const instance = this.spawn(family);
+        this.freshDirectories ??= directories(instance.module.FS);
         if (typeof SharedArrayBuffer !== 'undefined' && instance.module.wasmMemory.buffer instanceof SharedArrayBuffer) {
           this.discard(instance);
           throw new Error(`family ${family}: a build with threads (its memory is shared); the inline host runs one thread`);
@@ -231,6 +311,7 @@
         gpl_boundary_version: version,
         tools,
       };
+      this.arm();
     }
 
     // The host and every family's tools.
@@ -302,6 +383,113 @@
       }, echo);
     }
 
+    // Put a file in every instance, and in every one made later: `bytes`
+    // (a Uint8Array) is copied once, into the host. A file the host put
+    // before at `path` is replaced, and so is a file a tool wrote there.
+    putFile(path, bytes) {
+      return this.serving(() => {
+        const invalid = pathError(path);
+        if (invalid !== null) {
+          return refusal(`putFile: ${invalid}`);
+        }
+        if (!(bytes instanceof Uint8Array)) {
+          throw new TypeError('bytes: a Uint8Array');
+        }
+        const clash = this.clash(path);
+        if (clash !== null) {
+          return refusal(`putFile ${path}: ${clash}`);
+        }
+        const copy = bytes.slice();
+        this.copies.in += 1;
+        this.copies.bytesIn += copy.length;
+        for (const instance of this.instances) {
+          mount(instance.module.FS, path, copy);
+        }
+        this.files.set(path, copy);
+        return { success: true };
+      });
+    }
+
+    // Remove a file the host put, from the host and every instance.
+    removeFile(path) {
+      return this.serving(() => {
+        if (!this.files.has(path)) {
+          return refusal(`removeFile ${path}: not a file the host put`);
+        }
+        for (const instance of this.instances) {
+          if (instance.module.FS.analyzePath(path).exists) {
+            instance.module.FS.unlink(path);
+          }
+        }
+        this.files.delete(path);
+        return { success: true };
+      });
+    }
+
+    // Take the file a tool wrote at `path` out of the instance serving
+    // `request`'s tool and config: copied into the Uint8Array
+    // `allocate(size, path)` returns, then removed from the instance.
+    takeFile(request, path, allocate) {
+      if (typeof request !== 'object' || request === null) {
+        throw new TypeError('request: {tool, config}');
+      }
+      return this.serving(() => {
+        if (typeof allocate !== 'function') {
+          throw new TypeError('allocate: a function (size, path) giving a Uint8Array of size bytes');
+        }
+        const { tool, config } = request;
+        const family = this.toolFamily.get(tool);
+        if (family === undefined) {
+          return refusal(`Unknown tool: ${tool}`);
+        }
+        const invalid = pathError(path);
+        if (invalid !== null) {
+          return refusal(`takeFile: ${invalid}`);
+        }
+        if (this.files.has(path)) {
+          return refusal(`takeFile ${path}: a file the host put; removeFile removes it`);
+        }
+        const unserved = refusal(
+          `takeFile ${path}: no instance serves ${tool} with this config: none ran a batch of it, or it was evicted`,
+        );
+        const mine = this.instances.filter((instance) => instance.family === family);
+        if (mine.length === 0) {
+          return unserved;
+        }
+        const fingerprint = this.attempt(mine[mine.length - 1], {}, (instance) =>
+          instance.call({ fingerprint: { tool, config } }, EMPTY, (reply) => reply),
+        );
+        if (!fingerprint.success) {
+          return fingerprint;
+        }
+        const instance = mine.find((candidate) => candidate.fingerprint === fingerprint.fingerprint);
+        if (instance === undefined) {
+          return unserved;
+        }
+        const FS = instance.module.FS;
+        const found = FS.analyzePath(path);
+        if (!found.exists || !FS.isFile(found.object.mode)) {
+          return refusal(`takeFile: no file ${path} in the instance serving ${fingerprint.fingerprint}`);
+        }
+        const { size } = FS.stat(path);
+        const target = allocate(size, path);
+        if (!(target instanceof Uint8Array) || target.length !== size) {
+          throw new TypeError(`allocate(${size}, ${JSON.stringify(path)}) must give a Uint8Array of ${size} bytes`);
+        }
+        const stream = FS.open(path, 'r');
+        try {
+          FS.read(stream, target, 0, size, 0);
+        } finally {
+          FS.close(stream);
+        }
+        this.copies.out += 1;
+        this.copies.bytesOut += size;
+        FS.unlink(path);
+        instance.lastUsed = Date.now();
+        return { success: true, size };
+      });
+    }
+
     // Live instances, and the copies made across the boundary.
     stats() {
       const now = Date.now();
@@ -315,12 +503,13 @@
       };
     }
 
-    // Drop every instance; the host takes no call after.
+    // Drop every instance and every file; the host takes no call after.
     close() {
       this.serving(() => {
         for (const instance of [...this.instances]) {
           this.discard(instance);
         }
+        this.files.clear();
         this.closed = true;
       });
     }
@@ -337,6 +526,7 @@
       }
       this.running = true;
       try {
+        this.sweep();
         return body();
       } catch (error) {
         if (error instanceof Refusal) {
@@ -345,7 +535,41 @@
         throw error;
       } finally {
         this.running = false;
+        this.arm();
       }
+    }
+
+    // Drop every instance unused for idleMs.
+    sweep() {
+      const now = Date.now();
+      for (const instance of [...this.instances]) {
+        if (now - instance.lastUsed >= this.idleMs) {
+          this.discard(instance);
+        }
+      }
+    }
+
+    // Set the one timer for the first instance to reach idleMs unused; a
+    // timer cannot fire while a call runs (the host is called in the thread
+    // that runs it), so a call's own sweep covers the time a busy thread
+    // kept the timer from running.
+    arm() {
+      if (this.timer !== null) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      if (this.closed || this.instances.length === 0 || !Number.isFinite(this.idleMs)) {
+        return;
+      }
+      const due = Math.min(...this.instances.map((instance) => instance.lastUsed)) + this.idleMs;
+      const delay = Math.min(Math.max(due - Date.now(), 0), MAX_DELAY);
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.sweep();
+        this.arm();
+      }, delay);
+      // Under node, the timer does not keep the process alive.
+      this.timer?.unref?.();
     }
 
     // `use(instance)`, as one use of it. An export that throws discards it,
@@ -401,13 +625,39 @@
       );
     }
 
-    // A new instance of `family`, in room the least recently used ones
-    // leave.
+    // Why a file cannot be put at `path`, or null: a clash with the host's
+    // files, a directory every instance has, or what a live instance holds.
+    clash(path) {
+      for (const file of this.files.keys()) {
+        if (path.startsWith(`${file}/`)) {
+          return `${file} is a file the host put`;
+        }
+        if (file.startsWith(`${path}/`)) {
+          return `${path} is a directory of files the host put`;
+        }
+      }
+      if (this.freshDirectories.has(path)) {
+        return `${path} is a directory in every instance`;
+      }
+      for (const instance of this.instances) {
+        const found = blocker(instance.module.FS, path);
+        if (found !== null) {
+          return found;
+        }
+      }
+      return null;
+    }
+
+    // A new instance of `family`, holding the host's files, in room the
+    // least recently used ones leave.
     spawn(family) {
       while (this.instances.length >= this.maxInstances) {
         this.discard(this.instances.reduce((a, b) => (b.lastUsed < a.lastUsed ? b : a)));
       }
       const instance = new Instance(family, this.families.get(family), this.copies);
+      for (const [path, bytes] of this.files) {
+        mount(instance.module.FS, path, bytes);
+      }
       this.instances.push(instance);
       return instance;
     }
