@@ -7,18 +7,15 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { createGplBoundary, wasmBinary } from '../../test/module.mjs';
 
 const require = createRequire(import.meta.url);
 export const { HOST_VERSION, createInlineHost } = require('./host.js');
 
-const loader = process.env.GB_MODULE;
-assert.ok(loader, 'GB_MODULE: the module loader scripts/build-wasm.sh prints');
-export const factory = require(loader);
-export const wasm = (() => {
-  const bytes = readFileSync(join(dirname(loader), 'gpl_boundary.wasm'));
-  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-})();
+// The variant's module: its loader's factory, and its bytes.
+export const factory = createGplBoundary;
+export const wasm = wasmBinary;
 
 // Each family: its tools; a batch of one of them with three configs (the
 // second's keys reordered gives the same fingerprint) and the labels of its
@@ -189,6 +186,19 @@ export function allocator() {
 }
 
 export const fail = () => assert.fail('allocate called for a reply without outputs');
+
+// Assert that `copies` (copiesDuring's) copied `input` once, into an
+// instance, and each of `targets` (allocator's) once, from an instance.
+export function assertOneCopyEachWay(copies, input, targets) {
+  const fromInput = copies.filter(({ from }) => from?.buffer === input.buffer);
+  assert.equal(fromInput.length, 1, 'the input is copied once');
+  assert.equal(fromInput[0].intoMemory, true, 'into the instance');
+  for (const { label, bytes } of targets) {
+    const into = copies.filter((copy) => copy.into === bytes);
+    assert.equal(into.length, 1, `${label} is copied once`);
+    assert.equal(into[0].fromMemory, true, `${label}, from the instance`);
+  }
+}
 
 // The fingerprint of a batch of the family's tool with `config`, as the
 // module gives it: [tool, config] as JSON, the keys sorted (the configs

@@ -1,5 +1,7 @@
 // A host for the tests: loads the module a variant's build wrote and calls
-// its exports as a host does.
+// its exports as a host does. It is the ABI's own test host, kept apart from
+// the inline host (wasm/host/inline/host.js) so that the module's tests do
+// not rest on the host built on it.
 //
 // GB_MODULE is the module's loader, gpl-boundary.js, which
 // scripts/build-wasm.sh writes beside gpl_boundary.wasm and prints. The
@@ -14,10 +16,10 @@ const loader = process.env.GB_MODULE;
 if (!loader) {
   throw new Error('GB_MODULE: set it to the module loader scripts/build-wasm.sh prints');
 }
-const createGplBoundary = createRequire(import.meta.url)(loader);
+export const createGplBoundary = createRequire(import.meta.url)(loader);
 // An ArrayBuffer: the loader copies a typed array it is given for each
 // instance, and views an ArrayBuffer.
-const wasmBinary = await readFile(join(dirname(loader), 'gpl_boundary.wasm')).then((bytes) =>
+export const wasmBinary = await readFile(join(dirname(loader), 'gpl_boundary.wasm')).then((bytes) =>
   bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
 );
 

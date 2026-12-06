@@ -46,19 +46,23 @@ test('a new instance past maxInstances evicts the least recently used', served, 
 
 test('an instance unused for idleMs is dropped: by the timer, or by the next call when no timer ran', served, (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
-  const { gb } = host({ idleMs: 60000 });
-  const [a, b] = family.configs;
+  const { gb, modules } = host({ idleMs: 60000 });
+  const [a] = family.configs;
   run(gb, a);
   t.mock.timers.tick(59999);
   assert.deepEqual(live(gb), [fingerprint(a)]);
   t.mock.timers.tick(1);
   assert.deepEqual(live(gb), []);
   run(gb, a);
-  // The clock moves on, and no timer runs (the Worker was busy).
+  // The clock moves on, and no timer runs (the Worker was busy). The next
+  // call drops the instance before it runs, so `a` gets a new one; a sweep
+  // after the call would have let `a` use the old one.
   t.mock.timers.setTime(Date.now() + 60000);
   assert.deepEqual(live(gb), [fingerprint(a)]);
-  run(gb, b);
-  assert.deepEqual(live(gb), [fingerprint(b)]);
+  const count = modules.length;
+  run(gb, a);
+  assert.equal(modules.length, count + 1);
+  assert.deepEqual(live(gb), [fingerprint(a)]);
 });
 
 test('with idleMs Infinity an instance is kept', served, (t) => {

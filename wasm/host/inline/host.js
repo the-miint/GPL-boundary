@@ -45,8 +45,9 @@
   // The instance is unusable from then on, and none of its exports is
   // called again.
   class ModuleFailure extends Error {
-    constructor(cause) {
-      super(cause instanceof Error ? cause.message : String(cause));
+    constructor(cause, aborted) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      super(aborted ? `${message} (aborted: ${aborted})` : message);
       this.cause = cause;
     }
   }
@@ -58,6 +59,59 @@
     return { success: false, error, ...echo };
   }
 
+  function unknownTool(tool, echo) {
+    return refusal(`Unknown tool: ${tool}`, echo);
+  }
+
+  function copyOf(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
+  // Throw, naming the key, if `object` has a key not in `known`.
+  function onlyKeys(what, object, known) {
+    for (const key of Object.keys(object)) {
+      if (!known.includes(key)) {
+        throw new TypeError(`${what}: unknown key ${JSON.stringify(key)} (it takes ${known.join(', ')})`);
+      }
+    }
+  }
+
+  function requireString(what, value) {
+    if (typeof value !== 'string') {
+      throw new TypeError(`${what}: a string (got ${typeof value})`);
+    }
+  }
+
+  function requireBytes(what, value) {
+    if (!(value instanceof Uint8Array)) {
+      throw new TypeError(`${what}: a Uint8Array`);
+    }
+  }
+
+  function requireFunction(what, value) {
+    if (typeof value !== 'function') {
+      throw new TypeError(`${what}: a function (size, name) giving a Uint8Array of size bytes`);
+    }
+  }
+
+  // Throw unless `target`, what allocate gave for `name`, is a Uint8Array of
+  // `size` bytes.
+  function requireTarget(target, size, name) {
+    if (!(target instanceof Uint8Array) || target.length !== size) {
+      throw new TypeError(`allocate(${size}, ${JSON.stringify(name)}) must give a Uint8Array of ${size} bytes`);
+    }
+  }
+
+  function tally(copies, direction, size) {
+    if (direction === 'in') {
+      copies.in += 1;
+      copies.bytesIn += size;
+    } else {
+      copies.out += 1;
+      copies.bytesOut += size;
+    }
+  }
+
   // One instance of a family's module, with its own memory and file system.
   class Instance {
     constructor(family, entry, copies) {
@@ -65,25 +119,54 @@
       // The fingerprint of the first batch sent to it, whatever came of
       // the batch; it is sent no other.
       this.fingerprint = null;
+      // When it last ran a batch or gave up a file of its own (Date.now(),
+      // for the idle limit), and the order of those uses among all
+      // instances (for the least recently used).
       this.lastUsed = Date.now();
+      this.recency = 0;
       // The host's copy counters, which this instance adds to.
       this.copies = copies;
       this.failed = false;
-      let aborted;
+      this.aborted = undefined;
+      let started = false;
       const module = {
         wasmBinary: entry.wasm,
-        onAbort(what) {
-          aborted = what;
+        onRuntimeInitialized() {
+          started = true;
+        },
+        onAbort: (what) => {
+          this.aborted = what;
         },
       };
       // The module starts within this call (a build with synchronous
-      // compilation), so the object passed is the instance when it returns;
-      // the promise settles later, and a failure to start shows here too.
-      Promise.resolve(entry.factory(module)).catch(() => {});
-      if (aborted !== undefined || !module.wasmMemory || EXPORTS.some((name) => typeof module[name] !== 'function')) {
+      // compilation): its runtime is initialized, and the object passed is
+      // the instance, when the call returns, or the start failed. The
+      // promise settles later, with the start's error if it failed.
+      Promise.resolve(entry.factory(module)).catch((error) => {
+        globalThis.console?.error(`gpl-boundary inline host: family ${family} did not start: ${error}`);
+      });
+      // The memory exists once the module is compiled, before its runtime
+      // starts.
+      if (module.wasmMemory !== undefined && !(module.wasmMemory.buffer instanceof ArrayBuffer)) {
         throw new Refusal(
-          `family ${family}: the module did not start${aborted === undefined ? '' : `: ${aborted}`}`,
+          `family ${family}: a build with threads (its memory is shared); the inline host runs one thread`,
         );
+      }
+      if (!started) {
+        throw new Refusal(
+          `family ${family}: the module did not start${this.aborted ? `: ${this.aborted}` : ''}`,
+        );
+      }
+      if (typeof module._gb_abi_version !== 'function' || module._gb_abi_version() >>> 0 !== ABI_VERSION) {
+        const abi = typeof module._gb_abi_version === 'function' ? module._gb_abi_version() >>> 0 : 'none';
+        throw new Refusal(`family ${family}: the module speaks ABI ${abi}; this host speaks ${ABI_VERSION}`);
+      }
+      const missing = EXPORTS.filter((name) => typeof module[name] !== 'function');
+      if (module.wasmMemory === undefined) {
+        missing.push('wasmMemory');
+      }
+      if (missing.length > 0) {
+        throw new Refusal(`family ${family}: the module lacks ${missing.join(', ')}`);
       }
       this.module = module;
     }
@@ -99,7 +182,7 @@
         return this.module[name](...args);
       } catch (error) {
         this.failed = true;
-        throw new ModuleFailure(error);
+        throw new ModuleFailure(error, this.aborted);
       }
     }
 
@@ -129,8 +212,7 @@
           this.run('_gb_dealloc', requestBlock, json.length);
           throw new Refusal(`module memory is full: no room for an input of ${payload.length} bytes`);
         }
-        this.copies.in += 1;
-        this.copies.bytesIn += payload.length;
+        tally(this.copies, 'in', payload.length);
       }
       // The payload block is the module's from here on, whatever the call
       // does.
@@ -147,11 +229,15 @@
       }
     }
 
+    // A request without a payload, and its reply.
+    ask(request) {
+      return this.call(request, EMPTY, (reply) => reply);
+    }
+
     // Copy `size` bytes at `ptr` into `target`: an output's one copy.
     copyOut(ptr, size, target) {
       target.set(this.memory().subarray(ptr, ptr + size));
-      this.copies.out += 1;
-      this.copies.bytesOut += size;
+      tally(this.copies, 'out', size);
     }
   }
 
@@ -159,7 +245,7 @@
   // absolute, with no empty, `.` or `..` segment, and not in a reserved
   // tree.
   function pathError(path) {
-    if (typeof path !== 'string' || !path.startsWith('/') || path === '/') {
+    if (!path.startsWith('/') || path === '/') {
       return `${JSON.stringify(path)} is not an absolute path to a file`;
     }
     if (path.slice(1).split('/').some((part) => part === '' || part === '.' || part === '..')) {
@@ -213,7 +299,9 @@
   }
 
   // Put `bytes` at `path` in the file system `FS`: shared, not copied
-  // (canOwn), and read-only, so a tool cannot change the host's copy.
+  // (canOwn), and read-only, so a tool cannot change the host's copy (it
+  // can still replace the file in its instance, by renaming another over
+  // it).
   function mount(FS, path, bytes) {
     const parent = path.slice(0, path.lastIndexOf('/'));
     if (parent !== '') {
@@ -225,6 +313,8 @@
     FS.writeFile(path, bytes, { canOwn: true, mode: 0o444 });
   }
 
+  // A family's module bytes: an ArrayBuffer is held as given, a view is
+  // copied.
   function wasmBuffer(family, wasm) {
     if (wasm instanceof ArrayBuffer) {
       return wasm;
@@ -237,21 +327,28 @@
 
   class InlineHost {
     constructor(options) {
-      const { families, maxInstances = 4, idleMs = 300000 } = options ?? {};
+      if (typeof options !== 'object' || options === null) {
+        throw new TypeError('options: {families, maxInstances, idleMs}');
+      }
+      onlyKeys('options', options, ['families', 'maxInstances', 'idleMs']);
+      const { families, maxInstances = 4, idleMs = 300000 } = options;
       if (typeof families !== 'object' || families === null || Object.keys(families).length === 0) {
         throw new TypeError('families: an object naming each family module, {<name>: {factory, wasm}}');
       }
       if (!Number.isInteger(maxInstances) || maxInstances < 1) {
         throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
       }
-      if (typeof idleMs !== 'number' || !(idleMs >= 0)) {
+      if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
         throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
       }
       this.maxInstances = maxInstances;
       this.idleMs = idleMs;
       this.families = new Map();
       this.toolFamily = new Map();
+      this.descriptions = new Map();
       this.instances = [];
+      this.uses = 0;
+      // Running totals since the host was made.
       this.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
       // The files the host put: path → its copy, in every instance.
       this.files = new Map();
@@ -261,30 +358,33 @@
       this.running = false;
       this.closed = false;
 
-      const tools = [];
-      let version;
+      // Every family's entry is checked before any starts.
       for (const [family, entry] of Object.entries(families)) {
-        if (typeof entry?.factory !== 'function') {
+        if (typeof entry !== 'object' || entry === null) {
+          throw new TypeError(`family ${family}: {factory, wasm}`);
+        }
+        onlyKeys(`family ${family}`, entry, ['factory', 'wasm']);
+        if (typeof entry.factory !== 'function') {
           throw new TypeError(`family ${family}: factory must be the module loader's createGplBoundary`);
         }
         const wasm = wasmBuffer(family, entry.wasm);
+        // Compiled here for its error: a module that does not compile fails
+        // to start, and the start's error reaches only the factory's
+        // promise.
         try {
           new WebAssembly.Module(wasm);
         } catch (error) {
           throw new Error(`family ${family}: ${error.message}`);
         }
         this.families.set(family, { factory: entry.factory, wasm });
+      }
+
+      const tools = [];
+      let version;
+      for (const family of this.families.keys()) {
         const instance = this.spawn(family);
         this.freshDirectories ??= directories(instance.module.FS);
-        if (typeof SharedArrayBuffer !== 'undefined' && instance.module.wasmMemory.buffer instanceof SharedArrayBuffer) {
-          this.discard(instance);
-          throw new Error(`family ${family}: a build with threads (its memory is shared); the inline host runs one thread`);
-        }
-        const abi = instance.run('_gb_abi_version') >>> 0;
-        if (abi !== ABI_VERSION) {
-          throw new Error(`family ${family}: the module speaks ABI ${abi}; this host speaks ${ABI_VERSION}`);
-        }
-        const init = instance.call({ init: {} }, EMPTY, (reply) => reply);
+        const init = instance.ask({ init: {} });
         if (!init.success) {
           throw new Error(`family ${family}: init failed: ${init.error}`);
         }
@@ -300,6 +400,13 @@
             throw new Error(`tool ${tool.name} is in two families: ${other} and ${family}`);
           }
           this.toolFamily.set(tool.name, family);
+          // A build's descriptions do not change, so they are kept, and
+          // describe starts no instance.
+          const description = instance.ask({ describe: { tool: tool.name } });
+          if (!description.success) {
+            throw new Error(`family ${family}: describe ${tool.name} failed: ${description.error}`);
+          }
+          this.descriptions.set(tool.name, description);
           tools.push(tool);
         }
       }
@@ -316,19 +423,15 @@
 
     // The host and every family's tools.
     init() {
-      return this.serving(() => JSON.parse(JSON.stringify(this.initReply)));
+      return this.serving(() => copyOf(this.initReply));
     }
 
     // The tool's description, as the module gives it.
     describe(tool) {
+      requireString('tool', tool);
       return this.serving(() => {
-        const family = this.toolFamily.get(tool);
-        if (family === undefined) {
-          return refusal(`Unknown tool: ${tool}`);
-        }
-        return this.attempt(this.anyInstance(family), {}, (instance) =>
-          instance.call({ describe: { tool } }, EMPTY, (reply) => reply),
-        );
+        const description = this.descriptions.get(tool);
+        return description === undefined ? unknownTool(tool) : copyOf(description);
       });
     }
 
@@ -341,27 +444,27 @@
       if (typeof request !== 'object' || request === null) {
         throw new TypeError('request: {tool, config, batch_id}');
       }
+      onlyKeys('request', request, ['tool', 'config', 'batch_id']);
       const { tool, config, batch_id: batchId } = request;
+      requireString('tool', tool);
+      if (batchId !== undefined && !(Number.isSafeInteger(batchId) && batchId >= 0)) {
+        throw new TypeError(`batch_id: an unsigned integer (got ${JSON.stringify(batchId)})`);
+      }
+      requireBytes('input', input);
+      requireFunction('allocate', allocate);
       const echo = batchId === undefined ? {} : { batch_id: batchId };
       return this.serving(() => {
-        if (!(input instanceof Uint8Array)) {
-          throw new TypeError('input: a Uint8Array (an empty one for no input)');
-        }
-        if (typeof allocate !== 'function') {
-          throw new TypeError('allocate: a function (size, label) giving a Uint8Array of size bytes');
-        }
         const family = this.toolFamily.get(tool);
         if (family === undefined) {
-          return refusal(`Unknown tool: ${tool}`, echo);
+          return unknownTool(tool, echo);
         }
-        const fingerprint = this.attempt(this.anyInstance(family), echo, (instance) =>
-          instance.call({ fingerprint: { tool, config } }, EMPTY, (reply) => reply),
-        );
+        const fingerprint = this.fingerprint(family, tool, config, echo, true);
         if (!fingerprint.success) {
           return { ...fingerprint, ...echo };
         }
         const instance = this.instanceFor(family, fingerprint.fingerprint);
         instance.fingerprint = fingerprint.fingerprint;
+        this.touch(instance);
         return this.attempt(instance, echo, () =>
           instance.call({ batch: { tool, config, batch_id: batchId } }, input, (reply) => {
             if (!reply.success) {
@@ -369,11 +472,7 @@
             }
             const outputs = reply.outputs.map(({ label, ptr, size }) => {
               const target = allocate(size, label);
-              if (!(target instanceof Uint8Array) || target.length !== size) {
-                throw new TypeError(
-                  `allocate(${size}, ${JSON.stringify(label)}) must give a Uint8Array of ${size} bytes`,
-                );
-              }
+              requireTarget(target, size, label);
               instance.copyOut(ptr, size, target);
               return { label, size };
             });
@@ -387,21 +486,19 @@
     // (a Uint8Array) is copied once, into the host. A file the host put
     // before at `path` is replaced, and so is a file a tool wrote there.
     putFile(path, bytes) {
+      requireString('path', path);
+      requireBytes('bytes', bytes);
       return this.serving(() => {
         const invalid = pathError(path);
         if (invalid !== null) {
           return refusal(`putFile: ${invalid}`);
-        }
-        if (!(bytes instanceof Uint8Array)) {
-          throw new TypeError('bytes: a Uint8Array');
         }
         const clash = this.clash(path);
         if (clash !== null) {
           return refusal(`putFile ${path}: ${clash}`);
         }
         const copy = bytes.slice();
-        this.copies.in += 1;
-        this.copies.bytesIn += copy.length;
+        tally(this.copies, 'in', copy.length);
         for (const instance of this.instances) {
           mount(instance.module.FS, path, copy);
         }
@@ -410,8 +507,10 @@
       });
     }
 
-    // Remove a file the host put, from the host and every instance.
+    // Remove a file the host put, from the host and every instance (a file
+    // a tool renamed over it there included).
     removeFile(path) {
+      requireString('path', path);
       return this.serving(() => {
         if (!this.files.has(path)) {
           return refusal(`removeFile ${path}: not a file the host put`);
@@ -433,14 +532,15 @@
       if (typeof request !== 'object' || request === null) {
         throw new TypeError('request: {tool, config}');
       }
+      onlyKeys('request', request, ['tool', 'config']);
+      const { tool, config } = request;
+      requireString('tool', tool);
+      requireString('path', path);
+      requireFunction('allocate', allocate);
       return this.serving(() => {
-        if (typeof allocate !== 'function') {
-          throw new TypeError('allocate: a function (size, path) giving a Uint8Array of size bytes');
-        }
-        const { tool, config } = request;
         const family = this.toolFamily.get(tool);
         if (family === undefined) {
-          return refusal(`Unknown tool: ${tool}`);
+          return unknownTool(tool);
         }
         const invalid = pathError(path);
         if (invalid !== null) {
@@ -452,17 +552,16 @@
         const unserved = refusal(
           `takeFile ${path}: no instance serves ${tool} with this config: none ran a batch of it, or it was evicted`,
         );
-        const mine = this.instances.filter((instance) => instance.family === family);
-        if (mine.length === 0) {
+        const fingerprint = this.fingerprint(family, tool, config, {}, false);
+        if (fingerprint === null) {
           return unserved;
         }
-        const fingerprint = this.attempt(mine[mine.length - 1], {}, (instance) =>
-          instance.call({ fingerprint: { tool, config } }, EMPTY, (reply) => reply),
-        );
         if (!fingerprint.success) {
           return fingerprint;
         }
-        const instance = mine.find((candidate) => candidate.fingerprint === fingerprint.fingerprint);
+        const instance = this.instances.find(
+          (candidate) => candidate.family === family && candidate.fingerprint === fingerprint.fingerprint,
+        );
         if (instance === undefined) {
           return unserved;
         }
@@ -473,31 +572,30 @@
         }
         const { size } = FS.stat(path);
         const target = allocate(size, path);
-        if (!(target instanceof Uint8Array) || target.length !== size) {
-          throw new TypeError(`allocate(${size}, ${JSON.stringify(path)}) must give a Uint8Array of ${size} bytes`);
-        }
+        requireTarget(target, size, path);
         const stream = FS.open(path, 'r');
         try {
           FS.read(stream, target, 0, size, 0);
         } finally {
           FS.close(stream);
         }
-        this.copies.out += 1;
-        this.copies.bytesOut += size;
+        tally(this.copies, 'out', size);
         FS.unlink(path);
-        instance.lastUsed = Date.now();
+        this.touch(instance);
         return { success: true, size };
       });
     }
 
-    // Live instances, and the copies made across the boundary.
+    // A snapshot of the live instances, and the copies made across the
+    // boundary since the host was made. Not a call: it answers at any
+    // time, and drops nothing.
     stats() {
       const now = Date.now();
       return {
         instances: this.instances.map((instance) => ({
           family: instance.family,
           fingerprint: instance.fingerprint,
-          idleMs: now - instance.lastUsed,
+          unusedMs: now - instance.lastUsed,
         })),
         copies: { ...this.copies },
       };
@@ -515,8 +613,8 @@
     }
 
     // Run `body` as the one call the host is running. A refusal it throws
-    // (an instance that did not start) is answered as an error reply,
-    // with `echo`.
+    // (an instance that did not start, a module whose memory is full) is
+    // answered as an error reply, with `echo`.
     serving(body, echo = {}) {
       if (this.closed) {
         throw new Error('the host is closed');
@@ -572,13 +670,20 @@
       this.timer?.unref?.();
     }
 
-    // `use(instance)`, as one use of it. An export that throws discards it,
-    // and the call is answered with an error reply; so is a reply saying the
+    // Count a use of `instance`: a batch of its own, or a file taken from
+    // it. Asking it what needs no binding (a fingerprint) is not a use.
+    touch(instance) {
+      instance.lastUsed = Date.now();
+      this.uses += 1;
+      instance.recency = this.uses;
+    }
+
+    // `use(instance)`. An export that throws discards the instance, and the
+    // call is answered with an error reply; so is a reply saying the
     // instance is dead.
     attempt(instance, echo, use) {
       try {
         const reply = use(instance);
-        instance.lastUsed = Date.now();
         if (reply.dead === true) {
           this.discard(instance);
         }
@@ -600,18 +705,19 @@
       }
     }
 
-    // An instance of `family` to ask what needs no binding (describe, a
-    // fingerprint): one serving no fingerprint, else the latest used.
-    anyInstance(family) {
+    // The module's fingerprint of `tool` with `config`, asked of an instance
+    // of `family` serving none, else of the most recently used one, else,
+    // when `spawn` allows, of a new one; null when none is alive and
+    // `spawn` does not allow one.
+    fingerprint(family, tool, config, echo, spawn) {
       const mine = this.instances.filter((instance) => instance.family === family);
       const free = mine.find((instance) => instance.fingerprint === null);
-      if (free !== undefined) {
-        return free;
+      const latest = mine.reduce((a, b) => (a === undefined || b.recency > a.recency ? b : a), undefined);
+      const instance = free ?? latest ?? (spawn ? this.spawn(family) : null);
+      if (instance === null) {
+        return null;
       }
-      if (mine.length > 0) {
-        return mine.reduce((a, b) => (b.lastUsed > a.lastUsed ? b : a));
-      }
-      return this.spawn(family);
+      return this.attempt(instance, echo, () => instance.ask({ fingerprint: { tool, config } }));
     }
 
     // The instance serving `fingerprint`: the one it is bound to, else one
@@ -652,12 +758,14 @@
     // least recently used ones leave.
     spawn(family) {
       while (this.instances.length >= this.maxInstances) {
-        this.discard(this.instances.reduce((a, b) => (b.lastUsed < a.lastUsed ? b : a)));
+        this.discard(this.instances.reduce((a, b) => (b.recency < a.recency ? b : a)));
       }
       const instance = new Instance(family, this.families.get(family), this.copies);
       for (const [path, bytes] of this.files) {
         mount(instance.module.FS, path, bytes);
       }
+      this.uses += 1;
+      instance.recency = this.uses;
       this.instances.push(instance);
       return instance;
     }

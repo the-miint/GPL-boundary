@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import {
   NONE_HELD,
   allocator,
+  assertOneCopyEachWay,
   batch,
   copiesDuring,
   fail,
@@ -30,6 +31,10 @@ function bytes(length) {
   return view;
 }
 
+function tool(request) {
+  return { tool: request.tool, config: request.config };
+}
+
 test('a tool\'s file, taken out and put back, is read by another tool, also on an instance made after an eviction', withFiles, () => {
   const { gb, modules } = host({ maxInstances: 1 });
   const { make, wrote, put, use } = family.files;
@@ -40,11 +45,12 @@ test('a tool\'s file, taken out and put back, is read by another tool, also on a
   const paths = wrote(made);
   assert.ok(paths.length > 0);
   for (const path of paths) {
+    const written = maker.FS.readFile(path);
     const { targets, allocate } = allocator();
-    const [taken, copies] = copiesDuring(modules, () => gb.takeFile(makeRequest, path, allocate));
-    assert.equal(taken.success, true, taken.error);
-    assert.deepEqual(taken, { success: true, size: targets[0].bytes.length });
+    const [taken, copies] = copiesDuring(modules, () => gb.takeFile(tool(makeRequest), path, allocate));
+    assert.deepEqual(taken, { success: true, size: written.length });
     assert.equal(targets[0].label, path);
+    assert.deepEqual(targets[0].bytes, written, `${path}, as the tool wrote it`);
     assert.equal(copies.filter(({ into }) => into === targets[0].bytes).length, 1, `${path} is copied out once`);
     assert.equal(maker.FS.analyzePath(path).exists, false, `${path} is taken out of the instance`);
     assert.deepEqual(gb.putFile(put(path), targets[0].bytes), { success: true });
@@ -52,9 +58,11 @@ test('a tool\'s file, taken out and put back, is read by another tool, also on a
   const [useRequest, useInput, labels] = use(made);
   const run = () => {
     const { targets, allocate } = allocator();
-    const reply = gb.batch({ ...useRequest, batch_id: 2 }, payload(useInput), allocate);
+    const input = payload(useInput);
+    const [reply, copies] = copiesDuring(modules, () => gb.batch({ ...useRequest, batch_id: 2 }, input, allocate));
     assert.equal(reply.success, true, reply.error);
     assert.deepEqual(reply.outputs.map((output) => output.label), labels);
+    assertOneCopyEachWay(copies, input, targets);
     return targets.map((target) => target.bytes);
   };
   const first = run();
@@ -69,7 +77,31 @@ test('a tool\'s file, taken out and put back, is read by another tool, also on a
   assert.deepEqual(held(modules), NONE_HELD);
 });
 
-test('a put file is copied in once, is in every instance, read-only, and removeFile takes it out of each', served, () => {
+test('an instance serves the fingerprint of its first batch, which failed; its context opens on a later batch', withFiles, () => {
+  const { gb, modules } = host();
+  const { make, wrote, put, use } = family.files;
+  const [makeRequest, makeInput] = make;
+  const made = gb.batch(makeRequest, payload(makeInput), allocator().allocate);
+  assert.equal(made.success, true, made.error);
+  const [useRequest, useInput] = use(made);
+  // Its files are not put yet: the batch fails, and its instance serves
+  // its fingerprint.
+  const failed = gb.batch(useRequest, payload(useInput), fail);
+  assert.equal(failed.success, false);
+  const count = modules.length;
+  const serving = gb.stats().instances.map((instance) => instance.fingerprint);
+  for (const path of wrote(made)) {
+    const { targets, allocate } = allocator();
+    assert.equal(gb.takeFile(tool(makeRequest), path, allocate).success, true);
+    assert.equal(gb.putFile(put(path), targets[0].bytes).success, true);
+  }
+  const reply = gb.batch(useRequest, payload(useInput), allocator().allocate);
+  assert.equal(reply.success, true, reply.error);
+  assert.equal(modules.length, count, 'on the same instance');
+  assert.deepEqual(gb.stats().instances.map((instance) => instance.fingerprint), serving);
+});
+
+test('a put file is copied in once, is in every instance, shared and read-only, and removeFile takes it out of each', served, () => {
   const { gb, modules } = host();
   const input = payload(family.payload);
   gb.batch(batch(family.configs[0]), input, allocator().allocate);
@@ -80,18 +112,17 @@ test('a put file is copied in once, is in every instance, read-only, and removeF
   const [reply, copies] = copiesDuring(modules, () => gb.putFile('/work/data/a.bin', view));
   assert.deepEqual(reply, { success: true });
   assert.equal(copies.filter(({ from }) => from?.buffer === view.buffer).length, 1, 'copied in once');
-  assert.equal(
-    copies.filter(({ from }) => from?.length === view.length).length,
-    1,
-    'and not again for each instance',
-  );
   assert.equal(gb.stats().copies.bytesIn, input.length * 2 + view.length);
   // The caller's memory is its own again.
   view.fill(0);
   gb.batch(batch(family.configs[2]), input, allocator().allocate);
   assert.equal(modules.length, 3, 'an instance made after the put');
+  // One copy, the host's, in every instance (MEMFS keeps a file's bytes in
+  // its node's contents).
+  const shared = modules[0].FS.analyzePath('/work/data/a.bin').object.contents.buffer;
   for (const [i, module] of modules.entries()) {
     assert.deepEqual(module.FS.readFile('/work/data/a.bin'), content, `instance ${i}`);
+    assert.equal(module.FS.analyzePath('/work/data/a.bin').object.contents.buffer, shared, `instance ${i} shares it`);
     assert.throws(() => module.FS.open('/work/data/a.bin', 'r+'), (error) => error.errno === EACCES, `instance ${i}`);
   }
   assert.deepEqual(gb.removeFile('/work/data/a.bin'), { success: true });
@@ -101,8 +132,25 @@ test('a put file is copied in once, is in every instance, read-only, and removeF
   assert.match(gb.removeFile('/work/data/a.bin').error, /not a file the host put/);
 });
 
+test('a tool may replace a put file in its own instance; the host\'s copy stays, for the other instances', { skip: served.skip || (variant !== 'prodigal' && 'prodigal-train writes by renaming over its path') }, () => {
+  const { gb, modules } = host();
+  const put = bytes(100);
+  assert.deepEqual(gb.putFile('/work/model.bin', put), { success: true });
+  const trained = gb.batch(
+    { tool: 'prodigal-train', config: { training_path: '/work/model.bin' } },
+    payload('anthus'),
+    allocator().allocate,
+  );
+  assert.equal(trained.success, true, trained.error);
+  assert.notDeepEqual(modules[0].FS.readFile('/work/model.bin'), put);
+  gb.batch(batch(family.configs[0]), payload(family.payload), allocator().allocate);
+  assert.deepEqual(modules[1].FS.readFile('/work/model.bin'), put.slice(), 'a new instance holds the put bytes');
+  assert.deepEqual(gb.removeFile('/work/model.bin'), { success: true });
+  assert.equal(modules[0].FS.analyzePath('/work/model.bin').exists, false, 'the tool\'s file is removed too');
+});
+
 test('putFile refuses a path that is not absolute and plain, or that clashes with a directory or a file', served, () => {
-  const { gb } = host();
+  const { gb, modules } = host();
   const one = new Uint8Array([1]);
   for (const path of ['work/a', '/work/../a', '/work/./a', '/work//a', '/work/a/', '/', '/dev/x', '/proc/self/x']) {
     const reply = gb.putFile(path, one);
@@ -116,13 +164,14 @@ test('putFile refuses a path that is not absolute and plain, or that clashes wit
   // Every instance's own directories.
   assert.match(gb.putFile('/tmp', one).error, /\/tmp is a directory/);
   assert.deepEqual(gb.putFile('/work/a', new Uint8Array([2])), { success: true }, 'a put file is replaced');
+  assert.deepEqual(modules[0].FS.readFile('/work/a'), new Uint8Array([2]));
 });
 
 test('takeFile refuses a fingerprint no instance serves, a path with no file, a put file and an unknown tool', served, () => {
   const { gb } = host();
-  const request = batch(family.configs[0]);
+  const request = { tool: family.tool, config: family.configs[0] };
   assert.match(gb.takeFile(request, '/tmp/x', fail).error, /no instance serves/);
-  assert.equal(gb.batch(request, payload(family.payload), allocator().allocate).success, true);
+  assert.equal(gb.batch(batch(family.configs[0]), payload(family.payload), allocator().allocate).success, true);
   assert.match(gb.takeFile(request, '/tmp/none', fail).error, /no file \/tmp\/none/);
   assert.match(gb.takeFile(request, '/tmp', fail).error, /no file \/tmp/);
   assert.deepEqual(gb.putFile('/work/p', new Uint8Array([1, 2])), { success: true });
