@@ -22,6 +22,7 @@ import {
   fingerprint,
   held,
   host,
+  live,
   payload,
   served,
   threads,
@@ -38,6 +39,16 @@ function hostWith(make, options = {}) {
   return createInlineHost({ families: { [variant]: { factory: make, wasm } }, ...options });
 }
 
+// The module's own reply to `request`, on an instance of its own.
+async function direct(request, input = new Uint8Array()) {
+  return (await instantiate()).call(request, input);
+}
+
+// A host reply's keys, sorted: a refused call's are batch_id (a batch's),
+// error and success, and no `dead`.
+const keys = (reply) => Object.keys(reply).sort();
+const REFUSED = ['batch_id', 'error', 'success'];
+
 test('the host refuses a build with threads, naming its family', { skip: !threads && 'a variant without threads' }, () => {
   assert.throws(() => host(), /family bowtie2-threads: a build with threads/);
 });
@@ -50,35 +61,43 @@ test('host.js sets globalThis.GplBoundaryInlineHost where there is no CommonJS m
   assert.equal(vm.runInContext('typeof GplBoundaryInlineHost.createInlineHost', context), 'function');
 });
 
-test('init reports the family\'s tools, the ABI and the host\'s version', served, () => {
+test('init reports the family\'s tools, the ABI and the host\'s version', served, async () => {
   const { gb } = host();
   const init = gb.init();
+  const module = await direct({ init: {} });
   assert.equal(HOST_VERSION, 1);
   assert.equal(init.success, true);
   assert.equal(init.host_version, HOST_VERSION);
   assert.equal(init.abi_version, 1);
-  assert.match(init.gpl_boundary_version, /^\d+\.\d+\.\d+/);
-  assert.deepEqual(init.tools.map((tool) => tool.name), family.tools);
-  for (const tool of init.tools) {
-    assert.ok(Number.isInteger(tool.schema_version), tool.name);
-  }
+  assert.equal(init.gpl_boundary_version, module.gpl_boundary_version);
+  assert.ok(init.tools.length > 0);
+  assert.deepEqual(init.tools, module.tools, 'the module\'s tools, sorted by name');
   // The instance init ran on is kept, serving no fingerprint yet.
   assert.deepEqual(gb.stats().instances.map((instance) => instance.fingerprint), [null]);
 });
 
-test('describe gives the module\'s description, starting no instance; an unknown tool is refused, a batch of one under its batch_id', served, async () => {
+test('describe gives the module\'s description, starting no instance; an unknown tool is refused as the module refuses it', served, async () => {
   const { gb, modules } = host({ maxInstances: 1 });
-  const direct = await instantiate();
-  for (const tool of family.tools) {
-    assert.deepEqual(gb.describe(tool), direct.call({ describe: { tool } }));
+  for (const { name } of gb.init().tools) {
+    assert.deepEqual(gb.describe(name), await direct({ describe: { tool: name } }));
   }
   assert.equal(modules.length, 1);
-  assert.deepEqual(gb.describe('nope'), { success: false, error: 'Unknown tool: nope' });
-  assert.deepEqual(gb.batch({ tool: 'nope', config: {}, batch_id: 9 }, new Uint8Array(), fail), {
-    success: false,
-    error: 'Unknown tool: nope',
-    batch_id: 9,
-  });
+  assert.deepEqual(gb.describe('nope'), await direct({ describe: { tool: 'nope' } }));
+  const unknown = { tool: 'nope', config: {}, batch_id: 9 };
+  assert.deepEqual(gb.batch(unknown, new Uint8Array(), fail), await direct({ batch: unknown }));
+});
+
+test('an empty input is sent as none, and the reply is the module\'s', served, async () => {
+  const { gb, modules } = host();
+  const before = gb.stats().copies;
+  const { targets, allocate } = allocator();
+  const reply = gb.batch(batch(family.configs[0], 3), new Uint8Array(), allocate);
+  const module = await direct({ batch: batch(family.configs[0], 3) });
+  const outputs = module.outputs?.map(({ label, size }) => ({ label, size }));
+  assert.deepEqual(reply, outputs ? { ...module, outputs } : module);
+  assert.deepEqual(targets.map(({ bytes }) => bytes), module.outputs?.map(({ bytes }) => bytes) ?? []);
+  assert.equal(gb.stats().copies.in, before.in, 'nothing copied in');
+  assert.deepEqual(held(modules), NONE_HELD);
 });
 
 test('each fingerprint gets an instance of its own', served, () => {
@@ -255,7 +274,7 @@ test('a module whose memory cannot hold the input refuses the batch, and serves 
   assert.deepEqual(held(modules), NONE_HELD);
 });
 
-test('createInlineHost throws for a module that does not compile, start or speak this ABI, a tool in two families, and bad options', served, () => {
+test('createInlineHost throws for a module that does not compile, start or speak this ABI, a tool in two families, and bad options', served, async () => {
   assert.throws(
     () => createInlineHost({ families: { [variant]: { factory, wasm: new Uint8Array([0, 1, 2, 3]) } } }),
     new RegExp(`family ${variant}: .*`),
@@ -284,7 +303,7 @@ test('createInlineHost throws for a module that does not compile, start or speak
   );
   assert.throws(
     () => createInlineHost({ families: { one: { factory, wasm }, two: { factory, wasm } } }),
-    new RegExp(`tool ${family.tools[0]} is in two families: one and two`),
+    new RegExp(`tool ${(await direct({ init: {} })).tools[0].name} is in two families: one and two`),
   );
   for (const options of [
     { families: {} },
@@ -314,15 +333,20 @@ test('an instance that does not start is a refused call, under the batch\'s batc
   const input = payload(family.payload);
   assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
   const reply = gb.batch(batch(family.configs[1], 7), input, fail);
+  assert.deepEqual(keys(reply), REFUSED);
   assert.equal(reply.success, false);
   assert.equal(reply.batch_id, 7);
   assert.match(reply.error, new RegExp(`family ${variant}: the module did not start`));
 });
 
-test('arguments of the wrong type throw, and so does any call after close', served, () => {
-  const { gb } = host();
+test('arguments of the wrong type throw before the call does anything, and so does any call after close but stats', served, () => {
+  const { gb, modules } = host();
   const input = payload(family.payload);
   const ok = allocator().allocate;
+  const cyclic = {};
+  cyclic.self = cyclic;
+  const calls = () => modules.map((module) => ({ ...module.held.calls }));
+  const before = calls();
   for (const call of [
     () => gb.describe(7),
     () => gb.batch({ tool: 7, config: {} }, input, ok),
@@ -331,36 +355,62 @@ test('arguments of the wrong type throw, and so does any call after close', serv
     () => gb.batch({ tool: family.tool, config: {}, batchId: 7 }, input, ok),
     () => gb.batch({ tool: family.tool, config: {} }, [...input], ok),
     () => gb.batch({ tool: family.tool, config: {} }, input, null),
+    () => gb.batch({ tool: family.tool, config: { seed: 1n } }, input, ok),
+    () => gb.batch({ tool: family.tool, config: cyclic }, input, ok),
+    () => gb.batch({ tool: family.tool, config: () => {} }, input, ok),
     () => gb.putFile(7, new Uint8Array(1)),
     () => gb.putFile('relative', 'bytes'),
     () => gb.removeFile(7),
     () => gb.takeFile({ tool: family.tool, config: {}, batch_id: 1 }, '/tmp/x', ok),
     () => gb.takeFile({ tool: family.tool, config: {} }, 7, ok),
+    () => gb.takeFile({ tool: family.tool, config: cyclic }, '/tmp/x', ok),
   ]) {
     assert.throws(call, TypeError, String(call));
   }
-  assert.deepEqual(gb.stats().copies, { in: 0, bytesIn: 0, out: 0, bytesOut: 0 }, 'none of them ran');
+  assert.equal(modules.length, 1, 'no instance started');
+  assert.deepEqual(calls(), before, 'no export called');
   gb.close();
-  assert.deepEqual(gb.stats().instances, []);
+  assert.deepEqual(gb.stats().instances, [], 'stats answers after close');
   assert.throws(() => gb.init(), /the host is closed/);
   assert.throws(() => gb.batch(batch(family.configs[0]), input, ok), /the host is closed/);
   assert.throws(() => gb.close(), /the host is closed/);
 });
 
-test('an instance is unused from the end of its batch, however long the batch ran', withOutputs, (t) => {
+test('an instance is unused from the end of its batch, however long the batch ran and whatever came of it', served, (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
-  const { gb, modules } = host({ idleMs: 60000 });
+  // Once the host is made, each call into a module runs past idleMs: the
+  // clock moves on while it runs (no timer runs: the thread is busy).
+  let moving = false;
+  const modules = [];
+  const gb = hostWith(
+    (module) => {
+      const started = factory(module);
+      const call = module._gb_call;
+      module._gb_call = (...args) => {
+        if (moving) {
+          t.mock.timers.setTime(Date.now() + 60001);
+        }
+        return call(...args);
+      };
+      modules.push(module);
+      return started;
+    },
+    { idleMs: 60000 },
+  );
+  moving = true;
   const input = payload(family.payload);
-  // The batch runs past idleMs: the clock moves on while it runs.
-  const { allocate } = allocator();
-  const reply = gb.batch(batch(family.configs[0]), input, (size, label) => {
-    t.mock.timers.setTime(Date.now() + 60001);
-    return allocate(size, label);
-  });
-  assert.equal(reply.success, true, reply.error);
-  const count = modules.length;
-  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
-  assert.equal(modules.length, count, 'the next batch runs on the same instance');
+  for (const [i, [config, success]] of [
+    [family.configs[0], true],
+    [{ ...family.configs[0], no_such_knob: 1 }, false],
+  ].entries()) {
+    for (const run of [1, 2]) {
+      const reply = gb.batch(batch(config), input, allocator().allocate);
+      assert.equal(reply.success, success, reply.error);
+      assert.equal(modules.length, i + 1, `batch ${run} of config ${i} runs on its instance`);
+      const mine = gb.stats().instances.find((instance) => instance.fingerprint === fingerprint(config));
+      assert.equal(mine.unusedMs, 0, `config ${i}`);
+    }
+  }
 });
 
 test('an instance failing as it is asked a fingerprint is discarded, and the batch runs on another', served, () => {
@@ -378,7 +428,135 @@ test('an instance failing as it is asked a fingerprint is discarded, and the bat
   const reply = gb.batch(batch(family.configs[1], 2), input, allocator().allocate);
   assert.equal(reply.success, true, reply.error);
   assert.equal(modules.length, 2, 'a new instance');
-  assert.deepEqual(gb.stats().instances.map((instance) => instance.fingerprint), [fingerprint(family.configs[1])]);
+  assert.deepEqual(live(gb), [fingerprint(family.configs[1])]);
+});
+
+test('an instance with no room for a fingerprint request is passed over, and serves on', served, () => {
+  const { gb, modules } = host();
+  const input = payload(family.payload);
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  // The instance serving the first fingerprint, asked for the second's, has
+  // no room for the request.
+  const [module] = modules;
+  const alloc = module._gb_alloc;
+  module._gb_alloc = () => {
+    module._gb_alloc = alloc;
+    return 0;
+  };
+  const reply = gb.batch(batch(family.configs[1], 2), input, allocator().allocate);
+  assert.equal(reply.success, true, reply.error);
+  assert.deepEqual(live(gb), family.configs.slice(0, 2).map(fingerprint));
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true, 'it serves on');
+  assert.equal(modules.length, 2);
+  assert.deepEqual(held(modules), NONE_HELD);
+});
+
+test('a fingerprint request every instance traps on is answered dead by the new instance asked, which is not replaced', served, () => {
+  let made = 0;
+  let trapping = false;
+  const gb = hostWith((module) => {
+    made += 1;
+    // Past this, instances are started without end.
+    assert.ok(made <= 3, `instance ${made} started`);
+    const started = factory(module);
+    const call = module._gb_call;
+    module._gb_call = (...args) => {
+      if (trapping) {
+        throw new Error('a trap');
+      }
+      return call(...args);
+    };
+    return started;
+  });
+  const input = payload(family.payload);
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  trapping = true;
+  const reply = gb.batch(batch(family.configs[1], 5), input, fail);
+  assert.deepEqual(reply, {
+    success: false,
+    error: 'the module failed, and its instance is discarded: a trap',
+    batch_id: 5,
+    dead: true,
+  });
+  assert.equal(made, 2, 'the instance asked first, then one new one');
+  assert.deepEqual(live(gb), []);
+});
+
+test('takeFile starts no instance to ask a fingerprint: a failure as it asks is answered, or leaves none serving', served, () => {
+  const { gb, modules } = host();
+  const request = { tool: family.tool, config: family.configs[0] };
+  assert.equal(gb.batch(batch(family.configs[0]), payload(family.payload), allocator().allocate).success, true);
+  const [module] = modules;
+  // No room for the request: the instance serves on, and may be the one
+  // serving the fingerprint; its refusal is the answer.
+  const alloc = module._gb_alloc;
+  module._gb_alloc = () => {
+    module._gb_alloc = alloc;
+    return 0;
+  };
+  const full = gb.takeFile(request, '/tmp/x', fail);
+  assert.deepEqual(keys(full), ['error', 'success']);
+  assert.match(full.error, /module memory is full/);
+  assert.equal(live(gb).length, 1);
+  // A trap: the instance is discarded, and none is left to serve it.
+  const call = module._gb_call;
+  module._gb_call = () => {
+    module._gb_call = call;
+    throw new Error('a trap');
+  };
+  const trapped = gb.takeFile(request, '/tmp/x', fail);
+  assert.deepEqual(keys(trapped), ['error', 'success']);
+  assert.match(trapped.error, /no instance serves .*: none ran a batch of it, or its instance was dropped/);
+  assert.equal(modules.length, 1, 'no instance started');
+  assert.deepEqual(live(gb), []);
+});
+
+test('a reply that is not JSON ends the instance, its reply unfreed, and the call is answered dead', served, () => {
+  const { gb, modules } = host();
+  const input = payload(family.payload);
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  // The second reply from here (the batch's; the first is its fingerprint's)
+  // is cut short.
+  const [module] = modules;
+  const length = module._gb_reply_json_len;
+  let replies = 0;
+  module._gb_reply_json_len = (reply) => {
+    replies += 1;
+    return length(reply) - (replies === 2 ? 1 : 0);
+  };
+  const reply = gb.batch(batch(family.configs[0], 6), input, fail);
+  assert.equal(replies, 2);
+  assert.equal(reply.success, false);
+  assert.equal(reply.dead, true);
+  assert.equal(reply.batch_id, 6);
+  assert.match(reply.error, /its reply is not JSON/);
+  assert.equal(module.held.replies, 1, 'the reply is not freed');
+  const calls = { ...module.held.calls };
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  assert.equal(modules.length, 2, 'the next batch runs on a new instance');
+  assert.deepEqual(module.held.calls, calls, 'the ended instance is called no more');
+  assert.deepEqual(held(modules.slice(1)), NONE_HELD);
+});
+
+test('what allocate throws goes on though the reply then cannot be freed, and the instance is discarded', withOutputs, () => {
+  const { gb, modules } = host();
+  const [module] = modules;
+  const free = module._gb_reply_free;
+  assert.throws(
+    () =>
+      gb.batch(batch(family.configs[0]), payload(family.payload), () => {
+        module._gb_reply_free = () => {
+          module._gb_reply_free = free;
+          module.held.failed = true;
+          throw new Error('the reply cannot be freed');
+        };
+        throw new Error('out of memory, as malloc says');
+      }),
+    /out of memory, as malloc says/,
+  );
+  assert.deepEqual(live(gb), []);
+  assert.equal(gb.batch(batch(family.configs[0]), payload(family.payload), allocator().allocate).success, true);
+  assert.deepEqual(held(modules), NONE_HELD);
 });
 
 test('a new instance that fails as it starts, or cannot hold the put files, is a refused call', served, () => {
@@ -400,6 +578,7 @@ test('a new instance that fails as it starts, or cannot hold the put files, is a
     };
   };
   const failed = gb.batch(batch(family.configs[1], 3), input, fail);
+  assert.deepEqual(keys(failed), REFUSED);
   assert.equal(failed.batch_id, 3);
   assert.match(failed.error, new RegExp(`family ${variant}: the module failed as it started: a trap`));
   assert.deepEqual(gb.putFile('/work/held.bin', new Uint8Array([1, 2, 3])), { success: true });
@@ -409,6 +588,7 @@ test('a new instance that fails as it starts, or cannot hold the put files, is a
     };
   };
   const full = gb.batch(batch(family.configs[1], 4), input, fail);
+  assert.deepEqual(keys(full), REFUSED);
   assert.equal(full.batch_id, 4);
   assert.match(full.error, /a new instance cannot hold \/work\/held\.bin: ErrnoError 28/);
 });

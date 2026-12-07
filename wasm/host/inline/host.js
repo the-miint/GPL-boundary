@@ -1,6 +1,6 @@
 // The inline host: runs gpl-boundary's tools for a caller in the same
-// thread, synchronously (miint, from C through EM_JS, in the Worker that
-// runs DuckDB). It loads the family modules, keeps an instance per
+// thread, synchronously (for miint, from C through EM_JS, in the Worker
+// that runs DuckDB). It loads the family modules, keeps an instance per
 // fingerprint, and makes the copies: the input into an instance, and each
 // output into memory the caller allocates. API.md specifies it, and the
 // module it calls is specified by wasm/ABI.md.
@@ -94,6 +94,26 @@
     }
   }
 
+  // `config` as the module gets it: the JSON JSON.stringify writes of it (a
+  // missing config is null), parsed. Throws for a value it cannot write.
+  function jsonConfig(config) {
+    let json;
+    try {
+      json = JSON.stringify(config === undefined ? null : config);
+    } catch (error) {
+      throw new TypeError(`config: not a JSON value (${error.message})`);
+    }
+    if (json === undefined) {
+      throw new TypeError(`config: not a JSON value (a ${typeof config})`);
+    }
+    return JSON.parse(json);
+  }
+
+  // The instance in `instances` used most recently, or undefined.
+  function mostRecent(instances) {
+    return instances.reduce((a, b) => (a === undefined || b.recency > a.recency ? b : a), undefined);
+  }
+
   // Throw unless `target`, what allocate gave for `name`, is a Uint8Array of
   // `size` bytes.
   function requireTarget(target, size, name) {
@@ -128,9 +148,9 @@
       // The fingerprint of the first batch sent to it, whatever came of
       // the batch; it is sent no other.
       this.fingerprint = null;
-      // When it last ran a batch or gave up a file of its own (Date.now(),
-      // for the idle limit), and the order of those uses among all
-      // instances (for the least recently used).
+      // When it started, last ran a batch or last gave up a file of its own
+      // (Date.now(), for the idle limit), and the order of those uses among
+      // all instances (for the least recently used).
       this.lastUsed = Date.now();
       this.recency = 0;
       // The host's copy counters, which this instance adds to.
@@ -214,7 +234,8 @@
 
     // Send `request` with `payload` (copied in: the input's one copy) and
     // pass the reply, parsed, to `use`; the reply is freed when `use`
-    // returns or throws. Returns what `use` returns.
+    // returns or throws. Returns what `use` returns. What `use` throws goes
+    // on even if the reply's free then fails (which ends the instance).
     call(request, payload, use) {
       const json = encoder.encode(JSON.stringify(request));
       const requestBlock = this.write(json);
@@ -234,6 +255,7 @@
       // does.
       const reply = this.run('_gb_call', requestBlock, json.length, payloadBlock, payload.length) >>> 0;
       this.run('_gb_dealloc', requestBlock, json.length);
+      let result;
       try {
         const at = this.run('_gb_reply_json', reply) >>> 0;
         const length = this.run('_gb_reply_json_len', reply) >>> 0;
@@ -241,16 +263,25 @@
         try {
           parsed = JSON.parse(decoder.decode(this.memory().subarray(at, at + length)));
         } catch (error) {
-          // A module that writes no JSON is not to be trusted with a call.
+          // A reply that is not JSON says the module's memory is not as the
+          // ABI has it: its reply is not freed, since freeing it could
+          // corrupt that memory further, and the instance ends.
           this.failed = true;
           throw new ModuleFailure(new Error(`its reply is not JSON: ${error.message}`), this.aborted);
         }
-        return use(parsed);
-      } finally {
+        result = use(parsed);
+      } catch (error) {
         if (!this.failed) {
-          this.run('_gb_reply_free', reply);
+          try {
+            this.run('_gb_reply_free', reply);
+          } catch {
+            // The instance has ended (run marked it), and `error` goes on.
+          }
         }
+        throw error;
       }
+      this.run('_gb_reply_free', reply);
+      return result;
     }
 
     // A request without a payload, and its reply.
@@ -476,8 +507,9 @@
         throw new TypeError('request: {tool, config, batch_id}');
       }
       onlyKeys('request', request, ['tool', 'config', 'batch_id']);
-      const { tool, config, batch_id: batchId } = request;
+      const { tool, batch_id: batchId } = request;
       requireString('tool', tool);
+      const config = jsonConfig(request.config);
       if (batchId !== undefined && !(Number.isSafeInteger(batchId) && batchId >= 0)) {
         throw new TypeError(`batch_id: an unsigned integer (got ${JSON.stringify(batchId)})`);
       }
@@ -496,7 +528,7 @@
         const instance = this.instanceFor(family, fingerprint.fingerprint);
         instance.fingerprint = fingerprint.fingerprint;
         try {
-          return this.attempt(instance, echo, () =>
+          const { reply: answer } = this.attempt(instance, echo, () =>
             instance.call({ batch: { tool, config, batch_id: batchId } }, input, (reply) => {
               if (!reply.success) {
                 return reply;
@@ -510,6 +542,7 @@
               return { ...reply, outputs };
             }),
           );
+          return answer;
         } finally {
           // Unused from the batch's end, however long it ran, and whatever
           // came of it.
@@ -577,8 +610,9 @@
         throw new TypeError('request: {tool, config}');
       }
       onlyKeys('request', request, ['tool', 'config']);
-      const { tool, config } = request;
+      const { tool } = request;
       requireString('tool', tool);
+      const config = jsonConfig(request.config);
       requireString('path', path);
       requireFunction('allocate', allocate);
       return this.serving(() => {
@@ -594,7 +628,7 @@
           return refusal(`takeFile ${path}: a file the host put; removeFile removes it`);
         }
         const unserved = refusal(
-          `takeFile ${path}: no instance serves ${tool} with this config: none ran a batch of it, or it was evicted`,
+          `takeFile ${path}: no instance serves ${tool} with this config: none ran a batch of it, or its instance was dropped`,
         );
         const fingerprint = this.fingerprint(family, tool, config, {}, false);
         if (fingerprint === null) {
@@ -714,60 +748,76 @@
       this.timer?.unref?.();
     }
 
-    // Count a use of `instance`: a batch of its own, or a file taken from
-    // it. Asking it what needs no binding (a fingerprint) is not a use.
+    // Count a use of `instance`: its start, a batch of its own, or a file
+    // taken from it. Asking it what needs no binding (a fingerprint) is not
+    // a use.
     touch(instance) {
       instance.lastUsed = Date.now();
       this.uses += 1;
       instance.recency = this.uses;
     }
 
-    // `use(instance)`. An export that throws discards the instance, and the
-    // call is answered with an error reply; so is a reply saying the
-    // instance is dead.
+    // `use(instance)`: {reply, failed}, `failed` when the instance failed
+    // rather than the request. An instance whose export threw (a
+    // ModuleFailure, or the free of a reply after the caller's allocate
+    // threw) is discarded, and so is one whose reply says it is dead: the
+    // reply is an error saying `dead`, with `echo`. A module whose memory
+    // cannot hold the request or the input is refused (the instance serves
+    // on). Anything else is rethrown.
     attempt(instance, echo, use) {
       try {
         const reply = use(instance);
         if (reply.dead === true) {
           this.discard(instance);
+          // The module's dead reply (a panic it caught) has no batch_id.
+          return { reply: { ...reply, ...echo }, failed: true };
         }
-        return reply;
+        return { reply, failed: false };
       } catch (error) {
-        if (error instanceof ModuleFailure) {
+        if (instance.failed) {
           this.discard(instance);
-          return {
+        }
+        if (error instanceof ModuleFailure) {
+          const reply = {
             success: false,
             error: `the module failed, and its instance is discarded: ${error.message}`,
             ...echo,
             dead: true,
           };
+          return { reply, failed: true };
         }
         if (error instanceof Refusal) {
-          return refusal(error.message, echo);
+          return { reply: refusal(error.message, echo), failed: true };
         }
         throw error;
       }
     }
 
-    // The module's fingerprint of `tool` with `config`, asked of an instance
-    // of `family` serving none, else of the most recently used one, else,
-    // when `spawn` allows, of a new one; null when none is alive and
-    // `spawn` does not allow one. An instance that fails as it is asked is
-    // discarded, and the next is asked: the failure is that instance's, not
-    // the asking call's, unless the one asked was new.
+    // The module's fingerprint of `tool` with `config`, asked of the
+    // family's instances in turn: one serving none, then the others, the
+    // most recently used first; then, when `spawn` allows, a new one, whose
+    // reply answers the call whatever it is. An instance that fails as it is
+    // asked (it is discarded, or its memory is full) is passed over: its
+    // failure is not the asking call's. Without `spawn`, when none is left to
+    // ask: null, or the refusal of an instance whose memory was full (it may
+    // be the one serving the fingerprint).
     fingerprint(family, tool, config, echo, spawn) {
+      const passed = new Set();
+      let refused = null;
       for (;;) {
-        const mine = this.instances.filter((instance) => instance.family === family);
-        const free = mine.find((instance) => instance.fingerprint === null);
-        const latest = mine.reduce((a, b) => (a === undefined || b.recency > a.recency ? b : a), undefined);
-        const fresh = free === undefined && latest === undefined;
-        const instance = free ?? latest ?? (spawn ? this.spawn(family) : null);
-        if (instance === null) {
-          return null;
+        const mine = this.instances.filter((instance) => instance.family === family && !passed.has(instance));
+        const old = mine.find((instance) => instance.fingerprint === null) ?? mostRecent(mine);
+        if (old === undefined && !spawn) {
+          return refused;
         }
-        const reply = this.attempt(instance, echo, () => instance.ask({ fingerprint: { tool, config } }));
-        if (reply.dead !== true || fresh) {
+        const instance = old ?? this.spawn(family);
+        const { reply, failed } = this.attempt(instance, echo, () => instance.ask({ fingerprint: { tool, config } }));
+        if (!failed || old === undefined) {
           return reply;
+        }
+        passed.add(instance);
+        if (reply.dead !== true) {
+          refused = reply;
         }
       }
     }
@@ -820,8 +870,7 @@
           throw new Refusal(`family ${family}: a new instance cannot hold ${path}: ${fsError(error)}`);
         }
       }
-      this.uses += 1;
-      instance.recency = this.uses;
+      this.touch(instance);
       this.instances.push(instance);
       return instance;
     }

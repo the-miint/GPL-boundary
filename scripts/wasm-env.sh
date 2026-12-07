@@ -21,7 +21,7 @@
 # <emsdk>/emsdk_env.sh first), node, and rustup with the Rust toolchain, its
 # rust-src component and the wasm32-unknown-emscripten target. These are the
 # pins of miint's own WebAssembly build; when miint moves one, it moves here
-# (and in CI's wasm job: tests/shell/check_build_lanes.sh).
+# (and in CI's wasm and wasm-hosts jobs: tests/shell/check_build_lanes.sh).
 
 EMSDK_VERSION=6.0.9
 RUST_TOOLCHAIN=1.96.0
@@ -29,6 +29,8 @@ NODE_MIN_MAJOR=22
 NODE_MIN_MINOR=12
 TARGET=wasm32-unknown-emscripten
 VARIANTS="prodigal fasttree bowtie2 bowtie2-threads"
+# The variant with threads; every other variant is a tool family.
+THREADS_VARIANT=bowtie2-threads
 
 die() {
     echo "${0##*/}: $*" >&2
@@ -60,7 +62,7 @@ esac
 features=$variant
 threads=
 suffix=
-if [ "$variant" = bowtie2-threads ]; then
+if [ "$variant" = "$THREADS_VARIANT" ]; then
     features=bowtie2
     threads=yes
     suffix=-threads

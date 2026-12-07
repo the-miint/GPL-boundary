@@ -1,8 +1,7 @@
 // What the inline host's tests share: the host (host.js) serving the
 // variant's module, and the checks on it. The tests run under
 // scripts/check-wasm.sh with GB_MODULE, GB_VARIANT and GB_ABI_PAYLOADS set.
-// The payloads are Arrow IPC streams the Rust tests write
-// (module::tests::test_the_javascript_tests_payloads).
+// The payloads are Arrow IPC streams the Rust unit tests write.
 
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -17,7 +16,7 @@ export const { HOST_VERSION, createInlineHost } = require('./host.js');
 export const factory = createGplBoundary;
 export const wasm = wasmBinary;
 
-// Each family: its tools; a batch of one of them with three configs (the
+// Each family: a batch of one of its tools with three configs (the
 // second's keys reordered gives the same fingerprint) and the labels of its
 // outputs; a batch that writes a file, or to stderr: either goes through
 // the instance's FS.write; and, for a family with one, a tool's file another
@@ -25,7 +24,6 @@ export const wasm = wasmBinary;
 // to put each, and the batch that `use`s them.
 const FAMILIES = {
   prodigal: {
-    tools: ['prodigal', 'prodigal-train'],
     tool: 'prodigal',
     configs: [{}, { closed_ends: true, mask_regions: false }, { mask_regions: true }],
     reordered: { mask_regions: false, closed_ends: true },
@@ -47,7 +45,6 @@ const FAMILIES = {
     },
   },
   fasttree: {
-    tools: ['fasttree'],
     tool: 'fasttree',
     configs: [
       { seq_type: 'nucleotide', bootstrap: 0 },
@@ -60,7 +57,6 @@ const FAMILIES = {
     writes: [{ tool: 'fasttree', config: { seq_type: 'nucleotide', verbose: true } }, 'alignment'],
   },
   bowtie2: {
-    tools: ['bowtie2-align', 'bowtie2-build'],
     tool: 'bowtie2-build',
     configs: [{ index_path: '/tmp/one' }, { index_path: '/tmp/two', seed: 1 }, { index_path: '/tmp/three' }],
     reordered: { seed: 1, index_path: '/tmp/two' },
@@ -82,15 +78,25 @@ export const family = FAMILIES[variant];
 assert.ok(family || threads, `GB_VARIANT: one of ${Object.keys(FAMILIES).join(' ')} bowtie2-threads`);
 export const served = { skip: threads && 'the inline host refuses a build with threads' };
 export const withOutputs = { skip: served.skip || (family.labels.length === 0 && `no ${family.tool} outputs`) };
+export const withFiles = { skip: served.skip || (!family.files && `no ${variant} tool reads another's file`) };
+
+// The fingerprint each live instance serves, in the host's order.
+export function live(gb) {
+  return gb.stats().instances.map((instance) => instance.fingerprint);
+}
+
+// `bytes` as a caller's view of them: into a larger buffer, as a view of
+// DuckDB's heap is.
+export function inLargerBuffer(bytes) {
+  const heap = new Uint8Array(bytes.length + 64);
+  heap.set(bytes, 32);
+  return heap.subarray(32, 32 + bytes.length);
+}
 
 export function payload(name) {
   const dir = process.env.GB_ABI_PAYLOADS;
   assert.ok(dir, 'GB_ABI_PAYLOADS: the directory the Rust tests write the payloads to');
-  const bytes = readFileSync(join(dir, `${name}.arrows`));
-  // A view into a larger buffer, as a view of DuckDB's heap is.
-  const heap = new Uint8Array(bytes.length + 64);
-  heap.set(bytes, 32);
-  return heap.subarray(32, 32 + bytes.length);
+  return inLargerBuffer(readFileSync(join(dir, `${name}.arrows`)));
 }
 
 // A host serving the variant's module, and the instances it made: each the
@@ -108,13 +114,19 @@ export function host(options = {}) {
 }
 
 // Count, on `module.held`, the gb_alloc blocks and the replies the host
-// holds: a payload block is the module's once passed to gb_call. A module
-// whose export threw is marked failed (the host calls it no more).
+// holds: a payload block is the module's once passed to gb_call; the calls
+// of each export (`calls`); and the calls after one threw (`afterFailure`),
+// which marks the module failed.
 export function spy(module) {
-  const held = { blocks: 0, replies: 0, failed: false };
+  const held = { blocks: 0, replies: 0, failed: false, calls: {}, afterFailure: 0 };
   const wrap = (name, count) => {
     const real = module[name];
+    held.calls[name] = 0;
     module[name] = (...args) => {
+      held.calls[name] += 1;
+      if (held.failed) {
+        held.afterFailure += 1;
+      }
       let result;
       try {
         result = real(...args);
@@ -133,13 +145,18 @@ export function spy(module) {
     held.replies += 1;
   });
   wrap('_gb_reply_free', () => (held.replies -= 1));
+  for (const name of ['_gb_abi_version', '_gb_reply_json', '_gb_reply_json_len']) {
+    wrap(name, () => {});
+  }
   module.held = held;
 }
 
-// The blocks and replies held on the instances whose exports never threw.
+// The blocks and replies held on the instances whose exports never threw;
+// asserts that no export of one that threw was called after.
 export function held(modules) {
   const total = { blocks: 0, replies: 0 };
-  for (const { held: { blocks, replies, failed } } of modules) {
+  for (const [i, { held: { blocks, replies, failed, afterFailure } }] of modules.entries()) {
+    assert.equal(afterFailure, 0, `instance ${i}: an export called after one threw`);
     if (!failed) {
       total.blocks += blocks;
       total.replies += replies;

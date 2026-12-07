@@ -14,18 +14,16 @@ import {
   family,
   fingerprint,
   host,
+  live,
   payload,
   served,
   variant,
   wasm,
+  withFiles,
 } from './fixtures.mjs';
 
 v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc');
-
-function live(gb) {
-  return gb.stats().instances.map((instance) => instance.fingerprint);
-}
 
 function run(gb, config) {
   const reply = gb.batch(batch(config), payload(family.payload), allocator().allocate);
@@ -63,6 +61,32 @@ test('an instance unused for idleMs is dropped: by the timer, or by the next cal
   run(gb, a);
   assert.equal(modules.length, count + 1);
   assert.deepEqual(live(gb), [fingerprint(a)]);
+});
+
+test('asking an instance for a fingerprint is not a use of it', served, (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { gb } = host({ idleMs: 60000 });
+  const [a, b] = family.configs;
+  run(gb, a);
+  t.mock.timers.setTime(59999);
+  // b's fingerprint is asked of a's instance, the one used last.
+  run(gb, b);
+  t.mock.timers.tick(1);
+  assert.deepEqual(live(gb), [fingerprint(b)]);
+});
+
+test('taking a file is a use of the instance it is taken from', withFiles, (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { gb } = host({ idleMs: 60000 });
+  const [request, name] = family.files.make;
+  const made = gb.batch(request, payload(name), allocator().allocate);
+  assert.equal(made.success, true, made.error);
+  const [path] = family.files.wrote(made);
+  t.mock.timers.tick(59999);
+  const taken = gb.takeFile({ tool: request.tool, config: request.config }, path, allocator().allocate);
+  assert.equal(taken.success, true, taken.error);
+  t.mock.timers.tick(1);
+  assert.deepEqual(gb.stats().instances.map((instance) => instance.unusedMs), [1]);
 });
 
 test('with idleMs Infinity an instance is kept', served, (t) => {

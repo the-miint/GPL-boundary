@@ -1,14 +1,14 @@
 // The parity cases (src/module/parity.rs) replayed through the module: run
 // by scripts/check-wasm.sh with GB_MODULE, GB_ABI_CASES (the cases the Rust
-// tests write) and GB_ABI_REPLAY (where the replays go) set. Each case is
-// replayed twice, on fresh instances; the Rust tests then check both
-// (module::parity::tests::test_replayed_outputs_pass_their_checks).
+// unit tests write) and GB_ABI_REPLAY (where the replays go) set. Each case
+// is replayed twice, on fresh instances; the unit tests then check both.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { instantiate } from './module.mjs';
+import { replay } from './replay.mjs';
 
 const cases = process.env.GB_ABI_CASES;
 const replays = process.env.GB_ABI_REPLAY;
@@ -34,37 +34,26 @@ async function fresh(from) {
   return gb;
 }
 
-// Replay the case in `dir` (steps.json, and the files and payloads it
-// names) into `out`: replies.json, the batches' replies, with each batch's
-// outputs in batch-<n>-<label>.arrows and each file read in file-<path>.
-async function replay(dir, out) {
-  const steps = JSON.parse(readFileSync(join(dir, 'steps.json'), 'utf8'));
-  rmSync(out, { recursive: true, force: true });
-  mkdirSync(out, { recursive: true });
+// Replay the case in `dir` into `out` through the module's exports, on the
+// instance's file system.
+async function replayed(dir, out) {
   let gb = await fresh();
-  const replies = [];
-  for (const step of steps) {
-    const [[kind, args]] = Object.entries(step);
-    if (kind === 'instance') {
+  await replay(dir, out, ROOT, {
+    instance: async () => {
       gb = await fresh(gb);
-    } else if (kind === 'write') {
-      gb.module.FS.writeFile(`${ROOT}/${args.path}`, readFileSync(join(dir, args.file)));
-    } else if (kind === 'batch') {
-      const request = JSON.parse(JSON.stringify(args.request).replaceAll('{root}', ROOT));
-      const reply = gb.call(request, new Uint8Array(readFileSync(join(dir, args.payload))));
-      assert.equal(reply.success, true, `${dir}: ${reply.error}`);
-      for (const output of reply.outputs) {
-        writeFileSync(join(out, `batch-${replies.length}-${output.label}.arrows`), output.bytes);
+    },
+    write: (path, bytes) => gb.module.FS.writeFile(path, bytes),
+    batch: (request, input) => {
+      const reply = gb.call(request, input);
+      const outputs = (reply.outputs ?? []).map((output) => {
+        const { bytes } = output;
         delete output.bytes;
-      }
-      replies.push(reply);
-    } else if (kind === 'read') {
-      writeFileSync(join(out, `file-${args.path}`), gb.module.FS.readFile(`${ROOT}/${args.path}`));
-    } else {
-      assert.fail(`${dir}: a step of kind ${kind}`);
-    }
-  }
-  writeFileSync(join(out, 'replies.json'), JSON.stringify(replies));
+        return { label: output.label, bytes };
+      });
+      return { reply, outputs };
+    },
+    read: (path) => gb.module.FS.readFile(path),
+  });
 }
 
 const names = readdirSync(cases).sort();
@@ -76,7 +65,7 @@ test('the Rust tests wrote the parity cases', () => {
 for (const name of names) {
   test(`parity case ${name}, replayed twice`, async () => {
     for (const run of ['1', '2']) {
-      await replay(join(cases, name), join(replays, name, run));
+      await replayed(join(cases, name), join(replays, name, run));
     }
   });
 }

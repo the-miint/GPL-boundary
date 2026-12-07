@@ -20,10 +20,8 @@
 #                            reactor, whose host calls it
 #   INVOKE_RUN=0             main is not run
 #   WASM_ASYNC_COMPILATION=0 the instance compiles and starts within the
-#                            factory call: the object a host passes is the
-#                            instance, ready when the call returns, so a host
-#                            that cannot wait (one called synchronously) uses
-#                            it then; the factory's promise resolves to it later
+#                            factory call, for a host that cannot wait
+#                            (wasm/ABI.md, "Loading")
 #   EXPORTED_RUNTIME_METHODS wasmMemory, to read module memory through, and
 #                            FS: the host writes a tool's input files into the
 #                            instance's file system (MEMFS) and reads its

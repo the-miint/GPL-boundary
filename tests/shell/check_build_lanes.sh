@@ -58,6 +58,15 @@ ci_job() {
 WASM_JOB="$(ci_job wasm)"
 HOSTS_JOB="$(ci_job wasm-hosts)"
 
+# A Makefile target's recipe: the tab-indented lines after "<name>:".
+make_recipe() {
+    awk -v target="^$1:" '
+        on && !/^	/ { exit }
+        on { print }
+        $0 ~ target { on = 1 }
+    ' "$MAKEFILE" 2> /dev/null
+}
+
 families="$(sed -n 's/^default *= *\[\(.*\)\][[:space:]]*$/\1/p' "$CARGO" | tr -d '"' | word_set)"
 make_families="$(sed -n 's/^FAMILIES :*= *//p' "$MAKEFILE" | word_set)"
 ok=0
@@ -118,11 +127,11 @@ ok=0
 [ -n "$defined" ] && [ "$exported" = "$defined" ] && [ "$checked" = "$defined" ] &&
     [ "$called" = "$defined" ] && ok=1
 report "the module exports every function exports.rs defines, the tests check each, the inline host calls each" \
-    "a function the link does not export is missing from the module, and the tests do not see it; an export the host lacks is refused at run time, in the wasm job only" \
+    "a function the link does not export is missing from the module, and the tests do not see it; a module lacking an export the host calls is refused at run time, in the wasm job only" \
     "$ok" "exports.rs: [$defined]  build-wasm.sh: [$exported]  module.mjs: [$checked]  host.js: [$called]"
 
 ok=0
-grep -q '^	scripts/check-wasm-hosts\.sh$' "$MAKEFILE" && ok=1
+make_recipe check-wasm | grep -q '^	scripts/check-wasm-hosts\.sh$' && ok=1
 report "make check-wasm checks the inline host on every family" \
     "the per-variant runs serve one family each; only this run serves them together" "$ok" \
     "the Makefile's check-wasm has no 'scripts/check-wasm-hosts.sh' line"

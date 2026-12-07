@@ -20,7 +20,8 @@ The reference integration is FastTree (`ext/fasttree/`, `build.rs`,
 | `src/tools/mod.rs` | Add `#[cfg(feature = "<family>")] pub mod <tool>;` and the tool's `describe_version` landmark |
 | `Makefile`, `scripts/wasm-env.sh`, `.github/workflows/ci.yml` | Add the family to `FAMILIES` (`make check-features`) and to the WebAssembly variants (`VARIANTS`, `WASM_VARIANTS`, the `wasm` job's matrix); `tests/shell/check_build_lanes.sh` checks they agree with `Cargo.toml` |
 | `wasm/test/tools.test.mjs` | Add the tool to `TOOLS`, under each variant that builds it: the tests check that the WebAssembly module registers exactly those |
-| `src/module/parity.rs`, `src/test_util/<family>.rs` | Add the tool's parity cases to `cases()`, under its feature: the steps a host takes (files, batches) and a check against the oracle the tool's own tests use (the CLI's output, native Linux's), kept in `test_util` so both use the same one; `make check-wasm` replays each case through the WebAssembly module and checks it |
+| `src/module/parity.rs`, `src/test_util/<family>.rs` | Add the tool's parity cases to `cases()`, under its feature: the steps a host takes (files, batches) and a check against the oracle the tool's own tests use (the CLI's output, native Linux's), kept in `test_util` so both use the same one; `make check-wasm` replays each case through the WebAssembly module and through the inline host, and checks each replay |
+| `wasm/host/inline/fixtures.mjs`, `wasm/host/inline/families.test.mjs` | A new family: its entry in `FAMILIES` (the batches the inline host's tests run on its module). A new tool: its batch in `families.test.mjs`'s `BATCHES` (the host serving every family runs one of each tool) |
 
 You do **not** need to modify `main.rs`, `daemon.rs`, `protocol.rs`, `frontend.rs`,
 `arrow_ipc.rs` or `shm.rs`, nor `Cargo.toml`'s dependencies unless the tool

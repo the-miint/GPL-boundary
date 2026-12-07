@@ -11,24 +11,28 @@ import {
   copiesDuring,
   fail,
   family,
+  fingerprint,
   held,
   host,
+  inLargerBuffer,
+  live,
   payload,
   served,
   variant,
+  withFiles,
 } from './fixtures.mjs';
-
-const withFiles = { skip: served.skip || (!family.files && `no ${variant} tool reads another's file`) };
 
 // emscripten's errno for a file opened against its mode (WASI's EACCES).
 const EACCES = 2;
 
 // `length` bytes as a caller's view of them: in a larger buffer.
 function bytes(length) {
-  const heap = new Uint8Array(length + 64);
-  const view = heap.subarray(32, 32 + length);
-  view.forEach((_, i) => (view[i] = i % 251));
-  return view;
+  return inLargerBuffer(Uint8Array.from({ length }, (_, i) => i % 251));
+}
+
+function run(gb, config) {
+  const reply = gb.batch(batch(config), payload(family.payload), allocator().allocate);
+  assert.equal(reply.success, true, reply.error);
 }
 
 function tool(request) {
@@ -46,11 +50,16 @@ test('a tool\'s file, taken out and put back, is read by another tool, also on a
   assert.ok(paths.length > 0);
   for (const path of paths) {
     const written = maker.FS.readFile(path);
+    // The file's bytes in the instance (MEMFS keeps them in its node).
+    const { contents } = maker.FS.analyzePath(path).object;
     const { targets, allocate } = allocator();
     const [taken, copies] = copiesDuring(modules, () => gb.takeFile(tool(makeRequest), path, allocate));
     assert.deepEqual(taken, { success: true, size: written.length });
     assert.equal(targets[0].label, path);
     assert.deepEqual(targets[0].bytes, written, `${path}, as the tool wrote it`);
+    const fromFile = copies.filter(({ from }) => from?.buffer === contents.buffer);
+    assert.equal(fromFile.length, 1, `${path} is copied out of the instance once`);
+    assert.equal(fromFile[0].into, targets[0].bytes, `${path}, into what allocate gave`);
     assert.equal(copies.filter(({ into }) => into === targets[0].bytes).length, 1, `${path} is copied out once`);
     assert.equal(maker.FS.analyzePath(path).exists, false, `${path} is taken out of the instance`);
     assert.deepEqual(gb.putFile(put(path), targets[0].bytes), { success: true });
@@ -170,6 +179,39 @@ test('putFile refuses a path that is not absolute and plain, or that clashes wit
   assert.deepEqual(gb.removeFile('/work/d/x'), { success: true });
   assert.deepEqual(gb.putFile('/work/d', one), { success: true });
   assert.deepEqual(modules[0].FS.readFile('/work/d'), one);
+});
+
+test('putFile refuses a path under a file, or at a directory holding one, that a tool wrote in an instance alive', served, () => {
+  const { gb, modules } = host();
+  const [module] = modules;
+  // As a tool writes them: in the instance's own file system only.
+  module.FS.writeFile('/out', new Uint8Array([1]));
+  module.FS.mkdirTree('/made/dir');
+  module.FS.writeFile('/made/dir/f', new Uint8Array([1]));
+  const one = new Uint8Array([1]);
+  assert.match(gb.putFile('/out/x', one).error, /\/out is a file in an instance/);
+  assert.match(gb.putFile('/made/dir', one).error, /\/made\/dir is a directory in an instance/);
+  assert.match(gb.putFile('/made', one).error, /\/made is a directory in an instance/);
+  assert.equal(module.FS.analyzePath('/made/dir/f').exists, true, 'the tool\'s file stays');
+  assert.deepEqual(live(gb), [null], 'the instance serves on');
+});
+
+test('an instance alive that cannot hold a put file is dropped; the others, and those made later, hold it', served, () => {
+  const { gb, modules } = host();
+  const [a, b] = family.configs;
+  run(gb, a);
+  run(gb, b);
+  const [first, second] = modules;
+  first.FS.writeFile = () => {
+    throw new first.FS.ErrnoError(28);
+  };
+  const one = new Uint8Array([1]);
+  assert.deepEqual(gb.putFile('/work/f', one), { success: true });
+  assert.deepEqual(live(gb), [fingerprint(b)]);
+  assert.deepEqual(second.FS.readFile('/work/f'), one);
+  run(gb, a);
+  assert.equal(modules.length, 3, 'a new instance for the dropped one\'s fingerprint');
+  assert.deepEqual(modules[2].FS.readFile('/work/f'), one);
 });
 
 test('takeFile refuses a fingerprint no instance serves, a path with no file, a put file and an unknown tool', served, () => {

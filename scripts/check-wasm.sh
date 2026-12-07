@@ -71,8 +71,8 @@ GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$r
 
 # Each replay, checked as the unit tests check each case in-process: the
 # module's, and the host's but in the variant with threads, which the
-# inline host refuses. A filter that matches no test passes, so the run must
-# report the check.
+# inline host refuses. A failing check ends the script (pipefail); a filter
+# that matches no test passes, so the run must also report the check.
 checker=module::parity::tests::test_replayed_outputs_pass_their_checks
 replays=("$replay")
 if [ -z "$threads" ]; then
@@ -82,5 +82,5 @@ for replayed in "${replays[@]}"; do
     GB_ABI_REPLAY=$replayed "${unit_tests[@]}" -- --ignored --exact --color never "$checker" |
         tee "$dist/checker.log"
     grep -qx "test $checker \.\.\. ok" "$dist/checker.log" ||
-        die "the replay check $checker did not pass on $replayed"
+        die "the replay check $checker did not run on $replayed (the filter matched no test)"
 done

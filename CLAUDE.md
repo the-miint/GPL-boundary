@@ -23,14 +23,10 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   the daemon (it needs POSIX shared memory and worker processes), and their
   unit tests run under node (see "WebAssembly" under "Build"). There the
   binary is a module, which a JavaScript host loads and calls through its
-  exports (`src/module/`). The inline host (`wasm/host/inline/host.js`,
-  specified by its `API.md`) is the host for a caller in the same thread
-  (miint's bridge, in the Worker that runs DuckDB): it starts the family
-  modules synchronously, keeps an instance per fingerprint (dropped least
-  recently used past `maxInstances`, or unused past `idleMs`), discards an
-  instance whose call trapped, owns the files a tool reads (put into every
-  instance, read-only, without a copy per instance), and copies once each
-  way. It runs one thread: it refuses the build with threads.
+  exports (`src/module/`). The inline host (`wasm/host/inline/host.js`) is
+  that host for a caller in the same thread, synchronously: it is for
+  miint's bridge, in the Worker that runs DuckDB. Its `API.md` specifies it
+  (routing by fingerprint, the pool, files, copies, failures).
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -241,7 +237,7 @@ in the threads variant), and the script then runs the unit test that checks
 the replays, on each. There is a
 variant per tool family, and `bowtie2-threads` (bowtie2 with WebAssembly
 threads: the `atomics` and `bulk-memory` target features). The toolchain is
-miint's: `scripts/wasm-env.sh`, which both scripts source, pins emsdk
+miint's: `scripts/wasm-env.sh`, which the WebAssembly scripts source, pins emsdk
 (`source <emsdk>/emsdk_env.sh` first), Rust (with `rust-src` and the target;
 std is rebuilt with `-Zbuild-std` under `RUSTC_BOOTSTRAP=1`, with
 WebAssembly exceptions) and node, and checks each; it refuses a `RUSTFLAGS`
@@ -320,7 +316,8 @@ tests/
   subprocess.rs      # Integration tests: subprocess-worker dispatch (bowtie2-align)
   metrics.rs         # Integration tests: the opt-in metrics object
   shell/             # Shell tests for the review tooling and the build lanes (make test-scripts)
-scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check-wasm.sh, build-wasm.sh)
+scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check-wasm.sh, build-wasm.sh,
+                     # check-wasm-hosts.sh)
 wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node

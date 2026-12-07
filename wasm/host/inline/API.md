@@ -1,11 +1,13 @@
 # The inline host
 
 `host.js` runs gpl-boundary's tools for a caller in the same thread,
-synchronously: miint, from C through `EM_JS`, in the Worker that runs DuckDB.
-It loads the family modules (`wasm/ABI.md`), keeps an instance for each
-fingerprint, evicts them, and makes the copies across the boundary. This is
-its API. The tests are `wasm/host/inline/*.test.mjs`, run by
-`scripts/check-wasm.sh`.
+synchronously: it is for miint's bridge, called from C through `EM_JS` in the
+Worker that runs DuckDB. It loads the family modules (`wasm/ABI.md`), keeps
+an instance for each fingerprint, evicts them, and makes the copies across
+the boundary. This is its API. The tests are `wasm/host/inline/*.test.mjs`:
+`scripts/check-wasm.sh` runs them on each family's module, and
+`scripts/check-wasm-hosts.sh` runs `families.test.mjs` on every family's at
+once.
 
 The host runs one thread. It refuses the module built with threads, and a
 tool's thread knobs above 1 are refused by the modules it serves
@@ -44,9 +46,9 @@ const host = createInlineHost({
   it), or a view, which the host copies. `scripts/build-wasm.sh` builds each.
 - `maxInstances`: the most instances alive at once, an integer of at least 1.
 - `idleMs`: how long an instance may go unused (see "The pool") before it is
-  dropped, in milliseconds. 0 drops each instance at the next call or tick
-  after its use; unlike the native daemon's `idle_timeout_ms`, 0 does not
-  turn the limit off: `Infinity` does.
+  dropped, in milliseconds: the native daemon's `worker_idle_ms`. 0 drops
+  each instance at the next call or tick after its use; `Infinity` turns the
+  limit off.
 
 `createInlineHost` is synchronous. It checks every family's entry, then
 starts an instance of each family and sends it `init` and a `describe` of
@@ -71,14 +73,17 @@ anything:
 - an argument of the wrong type: a `tool`, `path` or `bytes` that is not a
   string or `Uint8Array` as listed below, an `input` that is not a
   `Uint8Array`, an `allocate` that is not a function, a `batch_id` that is
-  not an unsigned integer, and an unknown key in a request or the options;
-- a call made while another runs (from inside `allocate`), and any call
-  after `close`;
+  not an unsigned integer, a `config` that `JSON.stringify` cannot write (a
+  `BigInt`, a cycle, a function), and an unknown key in a request or the
+  options;
+- a call made while another runs (from inside `allocate`), and any call but
+  `stats` after `close`;
 
 and while it runs, for an `allocate` that gives anything but a `Uint8Array`
-of the size asked for, or that throws (its exception is rethrown). A path
-that is a string but names no file the host can put or take is refused with
-a reply.
+of the size asked for, or that throws (its exception is rethrown, even when
+the instance then fails as its reply is freed: that instance is discarded).
+A path that is a string but names no file the host can put or take is
+refused with a reply.
 
 | Call | Answer |
 |---|---|
@@ -88,7 +93,7 @@ a reply.
 | `putFile(path, bytes)` | `{success}` |
 | `removeFile(path)` | `{success}` |
 | `takeFile({tool, config}, path, allocate)` | `{success, size}` |
-| `stats()` | `{instances: [{family, fingerprint, unusedMs}], copies: {in, bytesIn, out, bytesOut}}`, at any time: a snapshot (it drops nothing), with the copies counted since `createInlineHost` |
+| `stats()` | `{instances: [{family, fingerprint, unusedMs}], copies: {in, bytesIn, out, bytesOut}}`, at any time, after `close` too: a snapshot (it drops nothing); `fingerprint` is `null` for an instance serving none, and the copies are counted since `createInlineHost` |
 | `close()` | drops every instance and file; returns nothing |
 
 An unknown tool is refused, as natively: `{success:false, error:"Unknown
@@ -98,8 +103,10 @@ it was given one; the replies to other calls carry none.
 ### batch
 
 `input` is a `Uint8Array`: an Arrow IPC stream ended by its end-of-stream
-marker, or empty for no input. `config` is the tool's config (missing:
-`null`), and `batch_id`, if given, an unsigned integer that the reply echoes.
+marker, or empty for no input. `config` is the tool's config, sent as
+`JSON.stringify` writes it (`NaN` as `null`, a key whose value is
+`undefined` left out; missing: `null`), and `batch_id`, if given, an
+unsigned integer that the reply echoes.
 
 The reply is the module's (`wasm/ABI.md`, "batch"):
 `{success, schema_version, batch_id, result, outputs}`, with each output as
@@ -109,26 +116,31 @@ order: `allocate` gives a `Uint8Array` of exactly `size` bytes, and the host
 copies the output into it. A batch the module refuses gets
 `{success:false, error, batch_id}` before `allocate` is called.
 
-**What `allocate` gives is the caller's, whatever the call returns or
-throws:** on a success it holds the outputs; on an error reply or an
-exception the caller frees it. (A batch can fail after `allocate` ran: the
-module can fail as its reply is freed.)
+**What `allocate` gives is the caller's, in `batch` and `takeFile`, whatever
+the call returns or throws:** on a success it holds the outputs (or the
+file); on an error reply or an exception the caller frees it. (A batch can
+fail after `allocate` ran: the module can fail as its reply is freed, and a
+later `allocate` can throw.)
 
 A bridge whose caller lives in another module's memory allocates there and
 views it afresh, since allocating may grow that memory:
 
 ```js
 const pointers = [];
-const reply = host.batch({ tool, config, batch_id }, HEAPU8.subarray(ptr, ptr + len), (size) => {
-  const at = _malloc(size);
-  if (at === 0) {
-    throw new Error(`out of memory: ${size} bytes`);
+let reply;
+try {
+  reply = host.batch({ tool, config, batch_id }, HEAPU8.subarray(ptr, ptr + len), (size) => {
+    const at = _malloc(size);
+    if (at === 0) {
+      throw new Error(`out of memory: ${size} bytes`);
+    }
+    pointers.push(at);
+    return HEAPU8.subarray(at, at + size);
+  });
+} finally {
+  if (!reply?.success) {
+    pointers.forEach(_free);
   }
-  pointers.push(at);
-  return HEAPU8.subarray(at, at + size);
-});
-if (!reply.success) {
-  pointers.forEach(_free);
 }
 ```
 
@@ -149,10 +161,12 @@ the same worker. An instance serves the first fingerprint it is sent a
 batch of, whatever came of that batch, and no other. A batch of a new
 fingerprint goes to an instance of its family serving none, or to a new
 one, which may drop the least recently used (see "The pool"). The
-fingerprint is asked of an instance of the family (one serving none, else
-the one used last); if that instance fails as it is asked, it is discarded
-and another, or a new one, is asked, so a batch is not answered for
-another fingerprint's instance. A tool's
+fingerprint is asked of the family's instances in turn: one serving none,
+then the others, the one used last first, then (for a batch) a new one,
+whose answer is the call's whatever it is. An instance that fails as it is
+asked (it traps, and is discarded, or its memory has no room for the
+request) is passed over, so a batch is not answered for another
+fingerprint's instance. A tool's
 streaming context (a loaded index or model) is kept in its instance for the
 fingerprint's later batches; a context that did not open (its file not put
 yet) is tried again on the next batch.
@@ -183,7 +197,10 @@ absolute, with no empty, `.` or `..` segment, and not under `/dev` or
   the instance serving that tool and config: the host calls
   `allocate(size, path)`, copies the file into it, and removes it from the
   instance. Refused: a fingerprint no instance serves (none ran a batch of
-  it, or it was dropped), a path with no file, and a path the host put.
+  it, or its instance was dropped), a path with no file, and a path the host
+  put. `takeFile` starts no instance: when every instance asked for the
+  fingerprint fails as it is asked, none serves it, unless one had no room
+  for the request; that refusal is the answer then.
 
 A tool writes its files in a directory that exists in its instance: `/` and
 `/tmp` in every instance, or one a put file is in. They stay in that
@@ -211,12 +228,16 @@ memory does not shrink, so this is how it returns.
 - **A trap or an exception** in the module (a stack overflow, an allocation
   it cannot recover from, emscripten's `abort`) discards the instance, and
   so does a reply saying the instance is dead (a panic in a tool's
-  streaming context). The call is answered `{success:false, error, dead:true}`
-  (with the batch's `batch_id`), and the fingerprint's next batch runs on a
-  new instance, which holds the put files.
+  streaming context). When it is the instance the call needed (a batch's
+  own, or a new one asked for the batch's fingerprint), the call is answered
+  `{success:false, error, dead:true}` (a batch's with its `batch_id`), and
+  the fingerprint's next batch runs on a new instance, which holds the put
+  files. Another instance, failing as it is asked a fingerprint, is passed
+  over (see "Routing").
 - **An instance that does not start** (or fails as it starts, or cannot
   hold the put files), and **a module whose memory cannot hold a request or
   an input**, are refused calls: `{success:false, error}`. A module whose
-  reply is not JSON is treated as one that trapped.
+  reply is not JSON is treated as one that trapped, and that reply is not
+  freed.
 - **Memory** of an instance is its own: a batch too large for it fails that
   batch (`wasm/ABI.md`, "Failures"), not the caller's memory.

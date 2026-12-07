@@ -1,7 +1,7 @@
 // The tools through the module, on the instance's own file system (MEMFS):
 // run by scripts/check-wasm.sh with GB_MODULE, GB_VARIANT and
-// GB_ABI_PAYLOADS set. The payloads are Arrow IPC streams the Rust tests
-// write (module::tests::test_the_javascript_tests_payloads).
+// GB_ABI_PAYLOADS set. The payloads are Arrow IPC streams the Rust unit
+// tests write.
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
