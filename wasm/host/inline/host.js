@@ -102,6 +102,15 @@
     }
   }
 
+  // A file-system error, as words: emscripten's ErrnoError carries its
+  // errno and name, and no message.
+  function fsError(error) {
+    if (error?.errno !== undefined) {
+      return `${error.name ?? 'ErrnoError'} ${error.errno}`;
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+
   function tally(copies, direction, size) {
     if (direction === 'in') {
       copies.in += 1;
@@ -157,8 +166,15 @@
           `family ${family}: the module did not start${this.aborted ? `: ${this.aborted}` : ''}`,
         );
       }
-      if (typeof module._gb_abi_version !== 'function' || module._gb_abi_version() >>> 0 !== ABI_VERSION) {
-        const abi = typeof module._gb_abi_version === 'function' ? module._gb_abi_version() >>> 0 : 'none';
+      let abi = 'none';
+      if (typeof module._gb_abi_version === 'function') {
+        try {
+          abi = module._gb_abi_version() >>> 0;
+        } catch (error) {
+          throw new Refusal(`family ${family}: the module failed as it started: ${error?.message ?? error}`);
+        }
+      }
+      if (abi !== ABI_VERSION) {
         throw new Refusal(`family ${family}: the module speaks ABI ${abi}; this host speaks ${ABI_VERSION}`);
       }
       const missing = EXPORTS.filter((name) => typeof module[name] !== 'function');
@@ -221,7 +237,15 @@
       try {
         const at = this.run('_gb_reply_json', reply) >>> 0;
         const length = this.run('_gb_reply_json_len', reply) >>> 0;
-        return use(JSON.parse(decoder.decode(this.memory().subarray(at, at + length))));
+        let parsed;
+        try {
+          parsed = JSON.parse(decoder.decode(this.memory().subarray(at, at + length)));
+        } catch (error) {
+          // A module that writes no JSON is not to be trusted with a call.
+          this.failed = true;
+          throw new ModuleFailure(new Error(`its reply is not JSON: ${error.message}`), this.aborted);
+        }
+        return use(parsed);
       } finally {
         if (!this.failed) {
           this.run('_gb_reply_free', reply);
@@ -277,7 +301,8 @@
 
   // Why a file cannot be put at `path` in the instance whose file system is
   // `FS`, or null: a file where a directory of the path is, or a directory
-  // where the file would be. A file there is replaced.
+  // that holds anything where the file would be. A file there is replaced,
+  // and so is an empty directory.
   function blocker(FS, path) {
     const parts = path.slice(1).split('/');
     let prefix = '';
@@ -291,7 +316,8 @@
       if (i < parts.length - 1 && !directory) {
         return `${prefix} is a file in an instance`;
       }
-      if (i === parts.length - 1 && directory) {
+      // An empty directory (one a removed put file left) is replaced.
+      if (i === parts.length - 1 && directory && FS.readdir(prefix).length > 2) {
         return `${prefix} is a directory in an instance`;
       }
     }
@@ -307,8 +333,13 @@
     if (parent !== '') {
       FS.mkdirTree(parent);
     }
-    if (FS.analyzePath(path).exists) {
-      FS.unlink(path);
+    const found = FS.analyzePath(path);
+    if (found.exists) {
+      if (FS.isDir(found.object.mode)) {
+        FS.rmdir(path);
+      } else {
+        FS.unlink(path);
+      }
     }
     FS.writeFile(path, bytes, { canOwn: true, mode: 0o444 });
   }
@@ -464,21 +495,28 @@
         }
         const instance = this.instanceFor(family, fingerprint.fingerprint);
         instance.fingerprint = fingerprint.fingerprint;
-        this.touch(instance);
-        return this.attempt(instance, echo, () =>
-          instance.call({ batch: { tool, config, batch_id: batchId } }, input, (reply) => {
-            if (!reply.success) {
-              return reply;
-            }
-            const outputs = reply.outputs.map(({ label, ptr, size }) => {
-              const target = allocate(size, label);
-              requireTarget(target, size, label);
-              instance.copyOut(ptr, size, target);
-              return { label, size };
-            });
-            return { ...reply, outputs };
-          }),
-        );
+        try {
+          return this.attempt(instance, echo, () =>
+            instance.call({ batch: { tool, config, batch_id: batchId } }, input, (reply) => {
+              if (!reply.success) {
+                return reply;
+              }
+              const outputs = reply.outputs.map(({ label, ptr, size }) => {
+                const target = allocate(size, label);
+                requireTarget(target, size, label);
+                instance.copyOut(ptr, size, target);
+                return { label, size };
+              });
+              return { ...reply, outputs };
+            }),
+          );
+        } finally {
+          // Unused from the batch's end, however long it ran, and whatever
+          // came of it.
+          if (instance.module !== null) {
+            this.touch(instance);
+          }
+        }
       }, echo);
     }
 
@@ -499,8 +537,14 @@
         }
         const copy = bytes.slice();
         tally(this.copies, 'in', copy.length);
-        for (const instance of this.instances) {
-          mount(instance.module.FS, path, copy);
+        for (const instance of [...this.instances]) {
+          try {
+            mount(instance.module.FS, path, copy);
+          } catch {
+            // An instance that cannot hold a file the host holds no longer
+            // mirrors the host's files.
+            this.discard(instance);
+          }
         }
         this.files.set(path, copy);
         return { success: true };
@@ -708,16 +752,24 @@
     // The module's fingerprint of `tool` with `config`, asked of an instance
     // of `family` serving none, else of the most recently used one, else,
     // when `spawn` allows, of a new one; null when none is alive and
-    // `spawn` does not allow one.
+    // `spawn` does not allow one. An instance that fails as it is asked is
+    // discarded, and the next is asked: the failure is that instance's, not
+    // the asking call's, unless the one asked was new.
     fingerprint(family, tool, config, echo, spawn) {
-      const mine = this.instances.filter((instance) => instance.family === family);
-      const free = mine.find((instance) => instance.fingerprint === null);
-      const latest = mine.reduce((a, b) => (a === undefined || b.recency > a.recency ? b : a), undefined);
-      const instance = free ?? latest ?? (spawn ? this.spawn(family) : null);
-      if (instance === null) {
-        return null;
+      for (;;) {
+        const mine = this.instances.filter((instance) => instance.family === family);
+        const free = mine.find((instance) => instance.fingerprint === null);
+        const latest = mine.reduce((a, b) => (a === undefined || b.recency > a.recency ? b : a), undefined);
+        const fresh = free === undefined && latest === undefined;
+        const instance = free ?? latest ?? (spawn ? this.spawn(family) : null);
+        if (instance === null) {
+          return null;
+        }
+        const reply = this.attempt(instance, echo, () => instance.ask({ fingerprint: { tool, config } }));
+        if (reply.dead !== true || fresh) {
+          return reply;
+        }
       }
-      return this.attempt(instance, echo, () => instance.ask({ fingerprint: { tool, config } }));
     }
 
     // The instance serving `fingerprint`: the one it is bound to, else one
@@ -762,7 +814,11 @@
       }
       const instance = new Instance(family, this.families.get(family), this.copies);
       for (const [path, bytes] of this.files) {
-        mount(instance.module.FS, path, bytes);
+        try {
+          mount(instance.module.FS, path, bytes);
+        } catch (error) {
+          throw new Refusal(`family ${family}: a new instance cannot hold ${path}: ${fsError(error)}`);
+        }
       }
       this.uses += 1;
       instance.recency = this.uses;

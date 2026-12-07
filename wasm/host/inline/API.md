@@ -148,7 +148,11 @@ batches share an instance exactly when the native daemon would run them in
 the same worker. An instance serves the first fingerprint it is sent a
 batch of, whatever came of that batch, and no other. A batch of a new
 fingerprint goes to an instance of its family serving none, or to a new
-one, which may drop the least recently used (see "The pool"). A tool's
+one, which may drop the least recently used (see "The pool"). The
+fingerprint is asked of an instance of the family (one serving none, else
+the one used last); if that instance fails as it is asked, it is discarded
+and another, or a new one, is asked, so a batch is not answered for
+another fingerprint's instance. A tool's
 streaming context (a loaded index or model) is kept in its instance for the
 fingerprint's later batches; a context that did not open (its file not put
 yet) is tried again on the next batch.
@@ -166,10 +170,12 @@ absolute, with no empty, `.` or `..` segment, and not under `/dev` or
   file in its own instance by renaming another file over it (prodigal-train
   writes its model so), and that instance then holds the tool's file at the
   path, until `removeFile` or the instance is dropped. A file put before at
-  `path` is replaced, and so is one a tool wrote there. Refused: a path a
-  directory is at in the host's files, in every instance (`/tmp`) or in an
-  instance alive, and a path under a file. Put files survive the dropping
-  of instances.
+  `path` is replaced, and so is one a tool wrote there, and an empty
+  directory (one a removed put file left). Refused: a path a directory is
+  at in the host's files, in every instance (`/tmp`) or, holding anything,
+  in an instance alive, and a path under a file. An instance alive that
+  cannot hold the file all the same is dropped, and a new instance that
+  cannot is a refused call. Put files survive the dropping of instances.
 - `removeFile(path)` removes a put file from the host, and what is at the
   path from every instance (a tool's file renamed over it too). A path the
   host did not put is refused.
@@ -188,9 +194,10 @@ then prodigal.
 
 ## The pool
 
-An instance is used when it starts, when it runs a batch of its own
-fingerprint, and when it gives up a file (`takeFile`); asking it for a
-fingerprint, or `describe`, is not a use. At most `maxInstances` instances are alive: starting one more drops the
+An instance is used when it starts, when a batch of its own fingerprint
+ends (however long it ran, and whatever came of it), and when it gives up a
+file (`takeFile`); asking it for a fingerprint, or `describe`, is not a
+use. At most `maxInstances` instances are alive: starting one more drops the
 one used least recently. An instance unused for `idleMs` is dropped by a
 timer, or, when the thread was busy and the timer could not run, at the
 start of the next call. A dropped instance is unreachable from the host, so
@@ -207,7 +214,9 @@ memory does not shrink, so this is how it returns.
   streaming context). The call is answered `{success:false, error, dead:true}`
   (with the batch's `batch_id`), and the fingerprint's next batch runs on a
   new instance, which holds the put files.
-- **An instance that does not start**, and **a module whose memory cannot
-  hold a request or an input**, are refused calls: `{success:false, error}`.
+- **An instance that does not start** (or fails as it starts, or cannot
+  hold the put files), and **a module whose memory cannot hold a request or
+  an input**, are refused calls: `{success:false, error}`. A module whose
+  reply is not JSON is treated as one that trapped.
 - **Memory** of an instance is its own: a batch too large for it fails that
   batch (`wasm/ABI.md`, "Failures"), not the caller's memory.

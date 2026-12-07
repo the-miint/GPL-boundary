@@ -165,6 +165,11 @@ test('putFile refuses a path that is not absolute and plain, or that clashes wit
   assert.match(gb.putFile('/tmp', one).error, /\/tmp is a directory/);
   assert.deepEqual(gb.putFile('/work/a', new Uint8Array([2])), { success: true }, 'a put file is replaced');
   assert.deepEqual(modules[0].FS.readFile('/work/a'), new Uint8Array([2]));
+  // The directory a removed put file leaves is empty, and replaced.
+  assert.deepEqual(gb.putFile('/work/d/x', one), { success: true });
+  assert.deepEqual(gb.removeFile('/work/d/x'), { success: true });
+  assert.deepEqual(gb.putFile('/work/d', one), { success: true });
+  assert.deepEqual(modules[0].FS.readFile('/work/d'), one);
 });
 
 test('takeFile refuses a fingerprint no instance serves, a path with no file, a put file and an unknown tool', served, () => {

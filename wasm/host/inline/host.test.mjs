@@ -346,3 +346,69 @@ test('arguments of the wrong type throw, and so does any call after close', serv
   assert.throws(() => gb.batch(batch(family.configs[0]), input, ok), /the host is closed/);
   assert.throws(() => gb.close(), /the host is closed/);
 });
+
+test('an instance is unused from the end of its batch, however long the batch ran', withOutputs, (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { gb, modules } = host({ idleMs: 60000 });
+  const input = payload(family.payload);
+  // The batch runs past idleMs: the clock moves on while it runs.
+  const { allocate } = allocator();
+  const reply = gb.batch(batch(family.configs[0]), input, (size, label) => {
+    t.mock.timers.setTime(Date.now() + 60001);
+    return allocate(size, label);
+  });
+  assert.equal(reply.success, true, reply.error);
+  const count = modules.length;
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  assert.equal(modules.length, count, 'the next batch runs on the same instance');
+});
+
+test('an instance failing as it is asked a fingerprint is discarded, and the batch runs on another', served, () => {
+  const { gb, modules } = host();
+  const input = payload(family.payload);
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  // The instance serving the first fingerprint is the one asked for the
+  // second's; it traps.
+  const [module] = modules;
+  const call = module._gb_call;
+  module._gb_call = () => {
+    module._gb_call = call;
+    throw new Error('a latent fault');
+  };
+  const reply = gb.batch(batch(family.configs[1], 2), input, allocator().allocate);
+  assert.equal(reply.success, true, reply.error);
+  assert.equal(modules.length, 2, 'a new instance');
+  assert.deepEqual(gb.stats().instances.map((instance) => instance.fingerprint), [fingerprint(family.configs[1])]);
+});
+
+test('a new instance that fails as it starts, or cannot hold the put files, is a refused call', served, () => {
+  let made = 0;
+  let fault;
+  const gb = hostWith((module) => {
+    made += 1;
+    const started = factory(module);
+    if (made > 1) {
+      fault(module);
+    }
+    return started;
+  });
+  const input = payload(family.payload);
+  assert.equal(gb.batch(batch(family.configs[0]), input, allocator().allocate).success, true);
+  fault = (module) => {
+    module._gb_abi_version = () => {
+      throw new Error('a trap');
+    };
+  };
+  const failed = gb.batch(batch(family.configs[1], 3), input, fail);
+  assert.equal(failed.batch_id, 3);
+  assert.match(failed.error, new RegExp(`family ${variant}: the module failed as it started: a trap`));
+  assert.deepEqual(gb.putFile('/work/held.bin', new Uint8Array([1, 2, 3])), { success: true });
+  fault = (module) => {
+    module.FS.writeFile = () => {
+      throw new module.FS.ErrnoError(28);
+    };
+  };
+  const full = gb.batch(batch(family.configs[1], 4), input, fail);
+  assert.equal(full.batch_id, 4);
+  assert.match(full.error, /a new instance cannot hold \/work\/held\.bin: ErrnoError 28/);
+});

@@ -35,7 +35,11 @@ object passed as `options` is the instance, ready, though the promise the
 factory returns resolves to it only later. A host that cannot wait (one
 called synchronously) uses `options` at once. A host must not pass
 `instantiateWasm`: the loader would take the promise it then makes for the
-instance as the instance's exports. The instance has:
+instance as the instance's exports. The start compiles the module
+synchronously; emscripten's settings (`WASM_ASYNC_COMPILATION`) note that
+Chrome requires asynchronous compilation for all but the smallest modules.
+A browser host loads the module in a Worker, as the inline host is: a page's
+main thread is not a place this build supports. The instance has:
 
 - the exports, each under its name with a leading `_` (`_gb_call`);
 - `wasmMemory`, the instance's `WebAssembly.Memory`;

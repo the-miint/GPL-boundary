@@ -49,10 +49,10 @@ script_value() {
 
 # A CI job: the lines from "  <name>:" to the next job.
 ci_job() {
-    awk -v job="  $1:" '
+    awk -v job="^  $1:[[:space:]]*\$" '
         on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit }
         on { print }
-        $0 == job { on = 1 }
+        $0 ~ job { on = 1 }
     ' "$CI" 2> /dev/null
 }
 WASM_JOB="$(ci_job wasm)"
