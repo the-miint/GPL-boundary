@@ -106,6 +106,35 @@ jobs:
             . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}
             . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-module-threads' || 'target/wasm-module' }}
       - run: scripts/check-wasm.sh ${{ matrix.variant }}
+      # The variant's module and the payloads beside it, for wasm-hosts.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-dist-${{ matrix.variant }}
+          path: |
+            target/wasm-dist/${{ matrix.variant }}/gpl-boundary.js
+            target/wasm-dist/${{ matrix.variant }}/gpl_boundary.wasm
+            target/wasm-dist/${{ matrix.variant }}/payloads
+          if-no-files-found: error
+
+  # The inline host serving every family's module at once
+  # (scripts/check-wasm-hosts.sh), on the modules the wasm job's legs built
+  # and uploaded: no leg has more than one family. It needs only node.
+  wasm-hosts:
+    needs: wasm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wasm-dist-*
+          path: target/wasm-dist
+      # Each artifact lands in a directory named after it: wasm-dist-<variant>.
+      - run: for dir in target/wasm-dist/wasm-dist-*; do mv "$dir" "target/wasm-dist/${dir#target/wasm-dist/wasm-dist-}"; done
+      - run: scripts/check-wasm-hosts.sh
 
   fmt:
     runs-on: ubuntu-latest

@@ -6,7 +6,11 @@
 # (make check-wasm) and CI's wasm job. These checks catch a family or variant
 # one of them lacks, or CI building with a toolchain other than the pins. So
 # are the module's exports: src/module/exports.rs defines them,
-# scripts/build-wasm.sh exports them, and wasm/test/module.mjs checks them.
+# scripts/build-wasm.sh exports them, wasm/test/module.mjs checks them, and
+# the inline host (wasm/host/inline/host.js) calls them. And the inline
+# host's check on every family at once (scripts/check-wasm-hosts.sh) runs in
+# make check-wasm and in CI's wasm-hosts job, on the modules the wasm job
+# uploads.
 #
 # Usage: bash tests/shell/check_build_lanes.sh
 
@@ -43,12 +47,16 @@ script_value() {
     sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "${2:-$WASM_ENV}" | head -n 1
 }
 
-# CI's wasm job: the lines from "  wasm:" to the next job.
-WASM_JOB="$(awk '
-    on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit }
-    on { print }
-    /^  wasm:[[:space:]]*$/ { on = 1 }
-' "$CI" 2> /dev/null)"
+# A CI job: the lines from "  <name>:" to the next job.
+ci_job() {
+    awk -v job="  $1:" '
+        on && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { exit }
+        on { print }
+        $0 == job { on = 1 }
+    ' "$CI" 2> /dev/null
+}
+WASM_JOB="$(ci_job wasm)"
+HOSTS_JOB="$(ci_job wasm-hosts)"
 
 families="$(sed -n 's/^default *= *\[\(.*\)\][[:space:]]*$/\1/p' "$CARGO" | tr -d '"' | word_set)"
 make_families="$(sed -n 's/^FAMILIES :*= *//p' "$MAKEFILE" | word_set)"
@@ -105,11 +113,30 @@ defined="$(sed -n 's/^pub \(unsafe \)\{0,1\}extern "C" fn \(gb_[a-z_]*\).*/_\2/p
     "$ROOT/src/module/exports.rs" 2> /dev/null | word_set)"
 exported="$(script_value EXPORTS "$BUILD" | word_set)"
 checked="$(sed -n "s/^  '\(_gb_[a-z_]*\)',\$/\1/p" "$ROOT/wasm/test/module.mjs" 2> /dev/null | word_set)"
+called="$(sed -n "s/^    '\(_gb_[a-z_]*\)',\$/\1/p" "$ROOT/wasm/host/inline/host.js" 2> /dev/null | word_set)"
 ok=0
-[ -n "$defined" ] && [ "$exported" = "$defined" ] && [ "$checked" = "$defined" ] && ok=1
-report "the module exports every function exports.rs defines, and the tests check each" \
-    "a function the link does not export is missing from the module, and the tests do not see it" \
-    "$ok" "exports.rs: [$defined]  build-wasm.sh: [$exported]  module.mjs: [$checked]"
+[ -n "$defined" ] && [ "$exported" = "$defined" ] && [ "$checked" = "$defined" ] &&
+    [ "$called" = "$defined" ] && ok=1
+report "the module exports every function exports.rs defines, the tests check each, the inline host calls each" \
+    "a function the link does not export is missing from the module, and the tests do not see it; an export the host lacks is refused at run time, in the wasm job only" \
+    "$ok" "exports.rs: [$defined]  build-wasm.sh: [$exported]  module.mjs: [$checked]  host.js: [$called]"
+
+ok=0
+grep -q '^	scripts/check-wasm-hosts\.sh$' "$MAKEFILE" && ok=1
+report "make check-wasm checks the inline host on every family" \
+    "the per-variant runs serve one family each; only this run serves them together" "$ok" \
+    "the Makefile's check-wasm has no 'scripts/check-wasm-hosts.sh' line"
+
+hosts_node="$(printf '%s\n' "$HOSTS_JOB" | sed -n 's/^[[:space:]]*node-version:[[:space:]]*\([0-9]*\)[[:space:]]*$/\1/p' | head -n 1)"
+ok=0
+printf '%s\n' "$WASM_JOB" | grep -q 'name: wasm-dist-\${{ matrix\.variant }}' &&
+    printf '%s\n' "$HOSTS_JOB" | grep -q '^    needs: wasm$' &&
+    printf '%s\n' "$HOSTS_JOB" | grep -q 'pattern: wasm-dist-\*' &&
+    printf '%s\n' "$HOSTS_JOB" | grep -q 'run: scripts/check-wasm-hosts\.sh$' &&
+    [ -n "$node" ] && [ "$hosts_node" = "$node" ] && ok=1
+report "CI's wasm-hosts job checks the inline host on the modules the wasm job uploads" \
+    "without it CI never serves several families from one host, as miint does" "$ok" \
+    "the wasm job must upload wasm-dist-\${{ matrix.variant }}; wasm-hosts must need wasm, download wasm-dist-*, use node $node (has ${hosts_node:-none}) and run scripts/check-wasm-hosts.sh"
 
 echo ""
 if [ $FAILED -eq 0 ]; then

@@ -2,6 +2,7 @@
 # scripts/check-wasm.sh (the tests) and scripts/build-wasm.sh (the module):
 #
 #   . scripts/wasm-env.sh <variant>
+#   . scripts/wasm-env.sh --node    (node alone: scripts/check-wasm-hosts.sh)
 #
 # It checks the toolchain against the pins below, refuses an unknown variant,
 # and sets, for the variant:
@@ -33,6 +34,23 @@ die() {
     echo "${0##*/}: $*" >&2
     exit 1
 }
+
+check_node() {
+    command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
+    node_version=$(node -p 'process.versions.node')
+    node_major=${node_version%%.*}
+    node_minor=${node_version#*.}
+    node_minor=${node_minor%%.*}
+    if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
+        { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
+        die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
+    fi
+}
+
+if [ "${1:-}" = --node ]; then
+    check_node
+    return 0
+fi
 
 variant=${1:-}
 case " $VARIANTS " in
@@ -71,15 +89,7 @@ printf '%s\n' "$components" | grep -qx 'rust-src' ||
 targets=$(rustup +"$RUST_TOOLCHAIN" target list --installed)
 printf '%s\n' "$targets" | grep -qx "$TARGET" ||
     die "$TARGET missing: rustup +$RUST_TOOLCHAIN target add $TARGET"
-command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
-node_version=$(node -p 'process.versions.node')
-node_major=${node_version%%.*}
-node_minor=${node_version#*.}
-node_minor=${node_minor%%.*}
-if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
-    { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
-    die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
-fi
+check_node
 
 export RUSTC_BOOTSTRAP=1
 wasm_rustflags="-Zemscripten-wasm-eh -Dwarnings"
