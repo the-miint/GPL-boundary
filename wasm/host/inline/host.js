@@ -758,12 +758,12 @@
     }
 
     // `use(instance)`: {reply, failed}, `failed` when the instance failed
-    // rather than the request. An instance whose export threw (a
-    // ModuleFailure, or the free of a reply after the caller's allocate
-    // threw) is discarded, and so is one whose reply says it is dead: the
-    // reply is an error saying `dead`, with `echo`. A module whose memory
-    // cannot hold the request or the input is refused (the instance serves
-    // on). Anything else is rethrown.
+    // rather than the request. An instance whose export threw is discarded,
+    // and so is one whose reply says it is dead: the reply is an error
+    // saying `dead`, with `echo`. A module whose memory cannot hold the
+    // request or the input is refused (the instance serves on). Anything
+    // else is rethrown (the caller's allocate threw), after discarding the
+    // instance if an export threw meanwhile (the reply's free).
     attempt(instance, echo, use) {
       try {
         const reply = use(instance);

@@ -82,7 +82,7 @@ test('bowtie2-build writes its index on the instance; after close, bowtie2-align
   assert.equal(again.outputs[0].size, aligned.outputs[0].size);
 });
 
-test('bowtie2-align on two threads aligns as on one', { skip: variant !== 'bowtie2-threads' && 'a variant without threads' }, async () => {
+test('bowtie2-align on two threads aligns as on one', { skip: process.env.GB_THREADS !== 'yes' && 'a variant without threads' }, async () => {
   const replies = [];
   for (const nthreads of [1, 2]) {
     const gb = await instantiate();

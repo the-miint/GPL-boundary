@@ -16,6 +16,7 @@ import {
   host,
   live,
   payload,
+  run,
   served,
   variant,
   wasm,
@@ -24,11 +25,6 @@ import {
 
 v8.setFlagsFromString('--expose-gc');
 const gc = vm.runInNewContext('gc');
-
-function run(gb, config) {
-  const reply = gb.batch(batch(config), payload(family.payload), allocator().allocate);
-  assert.equal(reply.success, true, reply.error);
-}
 
 test('a new instance past maxInstances evicts the least recently used', served, () => {
   const { gb } = host({ maxInstances: 2 });

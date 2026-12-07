@@ -17,6 +17,7 @@ import {
   inLargerBuffer,
   live,
   payload,
+  run,
   served,
   variant,
   withFiles,
@@ -30,10 +31,6 @@ function bytes(length) {
   return inLargerBuffer(Uint8Array.from({ length }, (_, i) => i % 251));
 }
 
-function run(gb, config) {
-  const reply = gb.batch(batch(config), payload(family.payload), allocator().allocate);
-  assert.equal(reply.success, true, reply.error);
-}
 
 function tool(request) {
   return { tool: request.tool, config: request.config };

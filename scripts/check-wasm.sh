@@ -23,15 +23,13 @@
 # so a pool's limits are not testable here.
 set -euo pipefail
 
-TIMEOUT_SECONDS=600
-
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/wasm-env.sh" "${1:-}"
 
 target_dir=target/wasm$suffix
 runner=node
 if [ -n "$threads" ]; then
-    command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
+    check_timeout
     runner="timeout $TIMEOUT_SECONDS node"
 fi
 export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER="$runner"
@@ -67,7 +65,7 @@ GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
 GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$replay \
     GB_ABI_REPLAY_HOST=$replay_host \
-    GB_VARIANT=$variant $runner --test wasm/test/*.test.mjs wasm/host/inline/*.test.mjs
+    GB_VARIANT=$variant GB_THREADS=$threads $runner --test wasm/test/*.test.mjs wasm/host/inline/*.test.mjs
 
 # Each replay, checked as the unit tests check each case in-process: the
 # module's, and the host's but in the variant with threads, which the

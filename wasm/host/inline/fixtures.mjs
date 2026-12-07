@@ -73,12 +73,19 @@ const FAMILIES = {
 };
 
 export const variant = process.env.GB_VARIANT;
-export const threads = variant === 'bowtie2-threads';
+// GB_THREADS is "yes" for the variant with threads (scripts/wasm-env.sh).
+export const threads = process.env.GB_THREADS === 'yes';
 export const family = FAMILIES[variant];
-assert.ok(family || threads, `GB_VARIANT: one of ${Object.keys(FAMILIES).join(' ')} bowtie2-threads`);
+assert.ok(family || threads, `GB_VARIANT: one of ${Object.keys(FAMILIES).join(' ')}, or the variant with threads`);
 export const served = { skip: threads && 'the inline host refuses a build with threads' };
 export const withOutputs = { skip: served.skip || (family.labels.length === 0 && `no ${family.tool} outputs`) };
 export const withFiles = { skip: served.skip || (!family.files && `no ${variant} tool reads another's file`) };
+
+// Run a batch of the family's tool with `config`, which must succeed.
+export function run(gb, config) {
+  const reply = gb.batch(batch(config), payload(family.payload), allocator().allocate);
+  assert.equal(reply.success, true, reply.error);
+}
 
 // The fingerprint each live instance serves, in the host's order.
 export function live(gb) {

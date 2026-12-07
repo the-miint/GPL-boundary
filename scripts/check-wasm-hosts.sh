@@ -5,20 +5,18 @@
 # The modules are the ones scripts/build-wasm.sh writes to
 # target/wasm-dist/<variant>/, each beside the payloads scripts/check-wasm.sh
 # has the unit tests write: run scripts/check-wasm.sh on every variant first
-# (make check-wasm does, then this). Needs only node, which
-# scripts/wasm-env.sh checks against its pin: CI runs this on the modules
-# its wasm job's legs built and uploaded.
+# (make check-wasm does, then this). Needs node, which scripts/wasm-env.sh
+# checks against its pin, and timeout, but no build toolchain: CI runs this
+# on the modules its wasm job's legs built and uploaded.
 #
 # Usage: scripts/check-wasm-hosts.sh [dist]
 #   dist: the directory holding each variant's module (default
 #         target/wasm-dist)
 set -euo pipefail
 
-TIMEOUT_SECONDS=600
-
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/wasm-env.sh" --node
-command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
+check_timeout
 
 dist=$(cd "${1:-$root/target/wasm-dist}" && pwd)
 for variant in $VARIANTS; do

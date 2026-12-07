@@ -118,7 +118,8 @@ jobs:
 
   # The inline host serving every family's module at once
   # (scripts/check-wasm-hosts.sh), on the modules the wasm job's legs built
-  # and uploaded: no leg has more than one family. It needs only node.
+  # and uploaded: no leg has more than one family. It needs node (and
+  # coreutils' timeout), no build toolchain.
   wasm-hosts:
     needs: wasm
     runs-on: ubuntu-latest

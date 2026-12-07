@@ -105,8 +105,8 @@ it was given one; the replies to other calls carry none.
 `input` is a `Uint8Array`: an Arrow IPC stream ended by its end-of-stream
 marker, or empty for no input. `config` is the tool's config, sent as
 `JSON.stringify` writes it (`NaN` as `null`, a key whose value is
-`undefined` left out; missing: `null`), and `batch_id`, if given, an
-unsigned integer that the reply echoes.
+`undefined`, a function or a symbol left out; missing: `null`), and
+`batch_id`, if given, an unsigned integer that the reply echoes.
 
 The reply is the module's (`wasm/ABI.md`, "batch"):
 `{success, schema_version, batch_id, result, outputs}`, with each output as
@@ -228,15 +228,17 @@ memory does not shrink, so this is how it returns.
 - **A trap or an exception** in the module (a stack overflow, an allocation
   it cannot recover from, emscripten's `abort`) discards the instance, and
   so does a reply saying the instance is dead (a panic in a tool's
-  streaming context). When it is the instance the call needed (a batch's
-  own, or a new one asked for the batch's fingerprint), the call is answered
-  `{success:false, error, dead:true}` (a batch's with its `batch_id`), and
-  the fingerprint's next batch runs on a new instance, which holds the put
-  files. Another instance, failing as it is asked a fingerprint, is passed
-  over (see "Routing").
+  streaming context). When it is the instance the batch was sent to, or a
+  new one asked for the batch's fingerprint, the batch is answered
+  `{success:false, error, dead:true}` with its `batch_id`, and the
+  fingerprint's next batch runs on a new instance, which holds the put
+  files. An instance that fails as it is asked a fingerprint, but for a new
+  one, is passed over instead (see "Routing"), and `takeFile` is never
+  answered `dead`.
 - **An instance that does not start** (or fails as it starts, or cannot
   hold the put files), and **a module whose memory cannot hold a request or
-  an input**, are refused calls: `{success:false, error}`. A module whose
+  an input**, are refused calls: `{success:false, error}` (an instance with
+  no room to be asked a fingerprint is passed over instead: "Routing"). A module whose
   reply is not JSON is treated as one that trapped, and that reply is not
   freed.
 - **Memory** of an instance is its own: a batch too large for it fails that

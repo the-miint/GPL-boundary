@@ -4,6 +4,9 @@
 #   . scripts/wasm-env.sh <variant>
 #   . scripts/wasm-env.sh --node    (node alone: scripts/check-wasm-hosts.sh)
 #
+# check_timeout, for a script that runs a test under `timeout`
+# $TIMEOUT_SECONDS, checks that it is on PATH.
+#
 # It checks the toolchain against the pins below, refuses an unknown variant,
 # and sets, for the variant:
 #   features      the cargo feature (the tool family) the variant builds
@@ -29,6 +32,8 @@ NODE_MIN_MAJOR=22
 NODE_MIN_MINOR=12
 TARGET=wasm32-unknown-emscripten
 VARIANTS="prodigal fasttree bowtie2 bowtie2-threads"
+# How long a test run under `timeout` may take (a hang fails it).
+TIMEOUT_SECONDS=600
 # The variant with threads; every other variant is a tool family.
 THREADS_VARIANT=bowtie2-threads
 
@@ -47,6 +52,10 @@ check_node() {
         { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
         die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
     fi
+}
+
+check_timeout() {
+    command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
 }
 
 if [ "${1:-}" = --node ]; then

@@ -50,7 +50,7 @@ const keys = (reply) => Object.keys(reply).sort();
 const REFUSED = ['batch_id', 'error', 'success'];
 
 test('the host refuses a build with threads, naming its family', { skip: !threads && 'a variant without threads' }, () => {
-  assert.throws(() => host(), /family bowtie2-threads: a build with threads/);
+  assert.throws(() => host(), new RegExp(`family ${variant}: a build with threads`));
 });
 
 test('host.js sets globalThis.GplBoundaryInlineHost where there is no CommonJS module', () => {
@@ -89,14 +89,18 @@ test('describe gives the module\'s description, starting no instance; an unknown
 
 test('an empty input is sent as none, and the reply is the module\'s', served, async () => {
   const { gb, modules } = host();
-  const before = gb.stats().copies;
+  const input = new Uint8Array();
   const { targets, allocate } = allocator();
-  const reply = gb.batch(batch(family.configs[0], 3), new Uint8Array(), allocate);
+  const [reply, copies] = copiesDuring(modules, () => gb.batch(batch(family.configs[0], 3), input, allocate));
   const module = await direct({ batch: batch(family.configs[0], 3) });
   const outputs = module.outputs?.map(({ label, size }) => ({ label, size }));
   assert.deepEqual(reply, outputs ? { ...module, outputs } : module);
   assert.deepEqual(targets.map(({ bytes }) => bytes), module.outputs?.map(({ bytes }) => bytes) ?? []);
-  assert.equal(gb.stats().copies.in, before.in, 'nothing copied in');
+  assert.deepEqual(
+    copies.filter(({ from }) => from?.buffer === input.buffer),
+    [],
+    'nothing copied in',
+  );
   assert.deepEqual(held(modules), NONE_HELD);
 });
 
@@ -340,7 +344,9 @@ test('an instance that does not start is a refused call, under the batch\'s batc
 });
 
 test('arguments of the wrong type throw before the call does anything, and so does any call after close but stats', served, () => {
-  const { gb, modules } = host();
+  // With idleMs 0, a call that got as far as its sweep would drop the
+  // instance init ran on.
+  const { gb, modules } = host({ idleMs: 0 });
   const input = payload(family.payload);
   const ok = allocator().allocate;
   const cyclic = {};
@@ -368,6 +374,7 @@ test('arguments of the wrong type throw before the call does anything, and so do
     assert.throws(call, TypeError, String(call));
   }
   assert.equal(modules.length, 1, 'no instance started');
+  assert.equal(gb.stats().instances.length, 1, 'no instance swept');
   assert.deepEqual(calls(), before, 'no export called');
   gb.close();
   assert.deepEqual(gb.stats().instances, [], 'stats answers after close');

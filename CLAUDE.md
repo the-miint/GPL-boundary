@@ -225,7 +225,7 @@ in `default`): a build with one compiles and registers only that family.
 runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it,
 under node; `make check-wasm` runs every variant, then
 `scripts/check-wasm-hosts.sh`, the inline host serving every family's module
-at once (it needs only node). CI's `wasm` job runs each variant and uploads
+at once (it needs node and `timeout`, no build toolchain). CI's `wasm` job runs each variant and uploads
 its module; its `wasm-hosts` job runs the hosts script on them.
 `wasm/ABI.md` specifies the module's ABI, and `wasm/host/inline/API.md` the
 inline host's. The parity cases (`src/module/parity.rs`) are each tool
