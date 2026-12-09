@@ -2,6 +2,10 @@
 # scripts/check-wasm.sh (the tests) and scripts/build-wasm.sh (the module):
 #
 #   . scripts/wasm-env.sh <variant>
+#   . scripts/wasm-env.sh --node    (node alone: scripts/check-wasm-hosts.sh)
+#
+# check_timeout, for a script that runs a test under `timeout`
+# $TIMEOUT_SECONDS, checks that it is on PATH.
 #
 # It checks the toolchain against the pins below, refuses an unknown variant,
 # and sets, for the variant:
@@ -20,7 +24,7 @@
 # <emsdk>/emsdk_env.sh first), node, and rustup with the Rust toolchain, its
 # rust-src component and the wasm32-unknown-emscripten target. These are the
 # pins of miint's own WebAssembly build; when miint moves one, it moves here
-# (and in CI's wasm job: tests/shell/check_build_lanes.sh).
+# (and in CI's wasm and wasm-hosts jobs: tests/shell/check_build_lanes.sh).
 
 EMSDK_VERSION=6.0.9
 RUST_TOOLCHAIN=1.96.0
@@ -28,11 +32,36 @@ NODE_MIN_MAJOR=22
 NODE_MIN_MINOR=12
 TARGET=wasm32-unknown-emscripten
 VARIANTS="prodigal fasttree bowtie2 bowtie2-threads"
+# How long a test run under `timeout` may take (a hang fails it).
+TIMEOUT_SECONDS=600
+# The variant with threads; every other variant is a tool family.
+THREADS_VARIANT=bowtie2-threads
 
 die() {
     echo "${0##*/}: $*" >&2
     exit 1
 }
+
+check_node() {
+    command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
+    node_version=$(node -p 'process.versions.node')
+    node_major=${node_version%%.*}
+    node_minor=${node_version#*.}
+    node_minor=${node_minor%%.*}
+    if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
+        { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
+        die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
+    fi
+}
+
+check_timeout() {
+    command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
+}
+
+if [ "${1:-}" = --node ]; then
+    check_node
+    return 0
+fi
 
 variant=${1:-}
 case " $VARIANTS " in
@@ -42,7 +71,7 @@ esac
 features=$variant
 threads=
 suffix=
-if [ "$variant" = bowtie2-threads ]; then
+if [ "$variant" = "$THREADS_VARIANT" ]; then
     features=bowtie2
     threads=yes
     suffix=-threads
@@ -71,15 +100,7 @@ printf '%s\n' "$components" | grep -qx 'rust-src' ||
 targets=$(rustup +"$RUST_TOOLCHAIN" target list --installed)
 printf '%s\n' "$targets" | grep -qx "$TARGET" ||
     die "$TARGET missing: rustup +$RUST_TOOLCHAIN target add $TARGET"
-command -v node >/dev/null || die "node not on PATH (need $NODE_MIN_MAJOR.$NODE_MIN_MINOR or later)"
-node_version=$(node -p 'process.versions.node')
-node_major=${node_version%%.*}
-node_minor=${node_version#*.}
-node_minor=${node_minor%%.*}
-if [ "$node_major" -lt "$NODE_MIN_MAJOR" ] ||
-    { [ "$node_major" -eq "$NODE_MIN_MAJOR" ] && [ "$node_minor" -lt "$NODE_MIN_MINOR" ]; }; then
-    die "node $node_version is older than $NODE_MIN_MAJOR.$NODE_MIN_MINOR"
-fi
+check_node
 
 export RUSTC_BOOTSTRAP=1
 wasm_rustflags="-Zemscripten-wasm-eh -Dwarnings"

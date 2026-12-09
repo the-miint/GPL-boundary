@@ -35,8 +35,9 @@ check-features:
 	done
 
 # Each variant's unit tests built for wasm32-unknown-emscripten and run under
-# node, then its module built and called from node. Needs emsdk's emcc on
-# PATH, node and the pinned Rust toolchain (see scripts/wasm-env.sh).
+# node, then its module built and called from node; then the inline host
+# serving every family at once. Needs emsdk's emcc on PATH, node and the
+# pinned Rust toolchain (see scripts/wasm-env.sh).
 WASM_VARIANTS := prodigal fasttree bowtie2 bowtie2-threads
 
 check-wasm:
@@ -44,6 +45,8 @@ check-wasm:
 		echo "== $$v"; \
 		scripts/check-wasm.sh $$v || exit 1; \
 	done
+	@echo "== the inline host, every family"
+	scripts/check-wasm-hosts.sh
 
 clean:
 	cargo clean

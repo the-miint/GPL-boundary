@@ -1,7 +1,7 @@
 // The tools through the module, on the instance's own file system (MEMFS):
 // run by scripts/check-wasm.sh with GB_MODULE, GB_VARIANT and
-// GB_ABI_PAYLOADS set. The payloads are Arrow IPC streams the Rust tests
-// write (module::tests::test_the_javascript_tests_payloads).
+// GB_ABI_PAYLOADS set. The payloads are Arrow IPC streams the Rust unit
+// tests write.
 
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -82,7 +82,7 @@ test('bowtie2-build writes its index on the instance; after close, bowtie2-align
   assert.equal(again.outputs[0].size, aligned.outputs[0].size);
 });
 
-test('bowtie2-align on two threads aligns as on one', { skip: variant !== 'bowtie2-threads' && 'a variant without threads' }, async () => {
+test('bowtie2-align on two threads aligns as on one', { skip: process.env.GB_THREADS !== 'yes' && 'a variant without threads' }, async () => {
   const replies = [];
   for (const nthreads of [1, 2]) {
     const gb = await instantiate();

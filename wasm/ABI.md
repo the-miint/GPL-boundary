@@ -4,14 +4,16 @@ On `wasm32-unknown-emscripten`, gpl-boundary is a module that a JavaScript
 host loads and calls through its exports. This is its ABI: what a host
 may call, what it owns, and what each request gets back. The code is
 `src/module/`, and the tests are `src/module/` (Rust) and `wasm/test/`
-(through the exports, under node).
+(through the exports, under node). The inline host
+(`wasm/host/inline/API.md`) is a host built on it.
 
 ## Versions
 
 `abi_version` is 1. `gb_abi_version()` returns it, and so does `init`. It is
 bumped on any change to an export's signature or meaning, to a request kind,
 or to a field of a request or reply (one added, renamed, removed or given
-another type); `module::tests::test_abi_version_landmark` pins it. The
+another type); `module::tests::test_abi_version_landmark` pins it. It does
+not cover "Loading": a host reads it only from an instance that started. The
 fields a tool fills are the tool's: a description's contents, and a batch's
 `result` and outputs, change with the tool's `describe_version` and
 `schema_version`, as natively.
@@ -23,12 +25,21 @@ fields a tool fills are the tool's: a description's contents, and a batch's
 `gpl_boundary.wasm`. The variants are `VARIANTS` in `scripts/wasm-env.sh`:
 one per tool family, and one with WebAssembly threads.
 
-The loader is a CommonJS module that exports one async factory,
+The loader is a CommonJS module that exports one factory,
 `createGplBoundary(options)`; each call makes an instance, with its own
-memory and file system. A host that makes many instances compiles the
-`.wasm` once and passes `instantiateWasm` (`wasm/test/module.mjs` does). The
-module has no `main`: the instance is ready when the factory resolves. It
-has:
+memory and file system. A host passes the `.wasm`'s bytes as
+`options.wasmBinary`, an `ArrayBuffer` (the loader copies a typed array for
+each instance), and each instance compiles them. The module compiles and
+starts within the call, and has no `main`: when the factory returns, the
+object passed as `options` is the instance, ready, though the promise the
+factory returns resolves to it only later. A host that cannot wait (one
+called synchronously) uses `options` at once. A host must not pass
+`instantiateWasm`: the loader would take the promise it then makes for the
+instance as the instance's exports. The start compiles the module
+synchronously; emscripten's settings (`WASM_ASYNC_COMPILATION`) note that
+Chrome requires asynchronous compilation for all but the smallest modules.
+A browser host loads the module in a Worker, as the inline host is: a page's
+main thread is not a place this build supports. The instance has:
 
 - the exports, each under its name with a leading `_` (`_gb_call`);
 - `wasmMemory`, the instance's `WebAssembly.Memory`;
@@ -171,8 +182,10 @@ instance's own file system, in memory (emscripten's MEMFS): paths in a
 config (`index_path`, `training_path`) name files there. A host writes input
 files with `FS.mkdirTree` and `FS.writeFile`, and reads output files with
 `FS.readFile`; a file is kept until the host removes it (`FS.unlink`) or
-discards the instance. An index another instance built is copied into each
-instance that aligns against it. Temporary files go to `/tmp`.
+discards the instance. An index another instance built is written into each
+instance that aligns against it; `FS.writeFile` with `canOwn` keeps the
+host's bytes there rather than copying them, as the inline host does with
+the files it puts. Temporary files go to `/tmp`.
 
 ## Failures
 
