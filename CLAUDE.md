@@ -224,9 +224,14 @@ in `default`): a build with one compiles and registers only that family.
 (`scripts/build-wasm.sh <variant>`, into `target/wasm-dist/<variant>/`) and
 runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it,
 under node; `make check-wasm` runs every variant, then
-`scripts/check-wasm-hosts.sh`, the inline host serving every family's module
-at once (it needs node and `timeout`, no build toolchain). CI's `wasm` job runs each variant and uploads
-its module; its `wasm-hosts` job runs the hosts script on them.
+`scripts/check-wasm-hosts.sh`: the inline host serving every family's module
+at once, and the probes of what a Worker host rests on
+(`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's, on a
+page served cross-origin isolated (`wasm/host/worker/browser/`: a COOP/COEP
+server and a DevTools-protocol driver over a pipe). It needs node, `timeout`
+and Chrome (`$CHROME` or on PATH), no build toolchain. CI's `wasm` job runs
+each variant and uploads its module; its `wasm-hosts` job runs the hosts
+script on them.
 `wasm/ABI.md` specifies the module's ABI, and `wasm/host/inline/API.md` the
 inline host's. The parity cases (`src/module/parity.rs`) are each tool
 through the module, checked against the oracles its own tests use (the
@@ -321,6 +326,7 @@ scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check
 wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node
+wasm/host/worker/    # The Worker host's tests: probes (test/) in node and Chrome (browser/: server, driver)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
   agents/gpl-boundary-reviewer.md  # The reviewer's rules
