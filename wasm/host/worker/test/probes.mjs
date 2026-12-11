@@ -2,92 +2,26 @@
 // in a browser (a cross-origin isolated page): each starts Workers running
 // probe-worker.js and returns what they saw, as plain data (JSON), for
 // probes.test.mjs to check the same way in both. `run(name, options)` runs
-// one. In a browser the modules are served under /dist/; under node they
-// are under GB_DIST.
+// one.
 
-const node = typeof process === 'object' && typeof process.versions?.node === 'string';
-const threads = node ? await import('node:worker_threads') : null;
-const fs = node ? await import('node:fs/promises') : null;
-const path = node ? await import('node:path') : null;
-const url = node ? await import('node:url') : null;
-
-if (!node && !globalThis.crossOriginIsolated) {
-  throw new Error('the page is not cross-origin isolated (COOP and COEP)');
-}
+import { asset, bytes, comparable, delay, now, payload, start as startWorker } from './workers.mjs';
 
 const SCRIPT = new URL('./probe-worker.js', import.meta.url);
 // How long a probe's thread stays blocked before it gives up: a failure
 // rather than a hang.
 const BLOCK_TIMEOUT_MS = 20_000;
 
-// A probe Worker: `post` to it, `next` gives its next message (rejecting
-// for an error it reports, or its own error event), `terminate` ends it.
-function start() {
-  const worker = node ? new threads.Worker(SCRIPT) : new Worker(SCRIPT);
-  const queue = [];
-  const waiting = [];
-  const deliver = (item) => (waiting.length > 0 ? waiting.shift()(item) : queue.push(item));
-  if (node) {
-    worker.on('message', (data) => deliver({ data }));
-    worker.on('error', (error) => deliver({ error }));
-  } else {
-    worker.onmessage = (event) => deliver({ data: event.data });
-    worker.onerror = (event) => {
-      event.preventDefault();
-      deliver({ error: new Error(`${event.message} (${event.filename}:${event.lineno})`) });
-    };
-  }
-  return {
-    post: (message) => worker.postMessage(message),
-    async next() {
-      const { data, error } = queue.length > 0 ? queue.shift() : await new Promise((r) => waiting.push(r));
-      if (error) {
-        throw error;
-      }
-      if (data.error !== undefined) {
-        throw new Error(`probe Worker: ${data.error}`);
-      }
-      return data;
-    },
-    terminate: () => worker.terminate(),
-  };
-}
+const start = () => startWorker(SCRIPT);
 
 // Post `message` to a new probe Worker and return its first reply; the
 // Worker is then terminated.
 async function once(message) {
   const worker = start();
   try {
-    worker.post(message);
-    return await worker.next();
+    return await worker.ask(message);
   } finally {
     await worker.terminate();
   }
-}
-
-// A time comparable across threads: ms since the epoch, high resolution.
-const now = () => performance.timeOrigin + performance.now();
-
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-// A file the build wrote, `<variant>/<name>`: its URL (a file: URL under
-// node), and its bytes (an ArrayBuffer).
-function asset(name) {
-  return node
-    ? url.pathToFileURL(path.join(process.env.GB_DIST, name)).href
-    : new URL(`/dist/${name}`, location.href).href;
-}
-
-async function bytes(name) {
-  if (node) {
-    const read = await fs.readFile(path.join(process.env.GB_DIST, name));
-    return read.buffer.slice(read.byteOffset, read.byteOffset + read.byteLength);
-  }
-  const response = await fetch(asset(name));
-  if (!response.ok) {
-    throw new Error(`${name}: HTTP ${response.status}`);
-  }
-  return response.arrayBuffer();
 }
 
 // What a probe Worker loads to instantiate the variant's module.
@@ -120,27 +54,6 @@ const FILES = {
 };
 
 const put = (file) => file.replace('/tmp/', '/work/');
-
-// FNV-1a of `bytes`, as 8 hex digits.
-function digest(bytes) {
-  let hash = 0x811c9dc5;
-  for (const byte of bytes) {
-    hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
-  }
-  return hash.toString(16).padStart(8, '0');
-}
-
-// A batch's reply as JSON to compare with another's: each output's bytes
-// as their size and digest, and the result without its timing.
-function comparable(reply) {
-  const outputs = (reply.outputs ?? []).map(({ label, bytes: out }) => ({
-    label,
-    size: out.length,
-    digest: digest(out),
-  }));
-  const { elapsed_ms: _, ...result } = reply.result ?? {};
-  return { ...reply, result, outputs };
-}
 
 const PROBES = {
   // Whether the page and a Worker it starts are cross-origin isolated.
@@ -256,29 +169,21 @@ const PROBES = {
       }
       await Promise.all(workers.map((worker) => worker.next()));
       const [maker, oracle, ...users] = workers;
-      const ask = async (worker, message) => {
-        worker.post(message);
-        return worker.next();
-      };
-      const { reply: made } = await ask(maker, {
+      const { reply: made } = await maker.ask({
         role: 'batch',
         request: files.make,
-        payload: await bytes(`${variant}/payloads/${files.makes}.arrows`),
+        payload: await payload(variant, files.makes),
       });
       if (!made.success) {
         throw new Error(`${files.make.tool}: ${made.error}`);
       }
       const paths = files.wrote(made);
-      const { taken } = await ask(maker, { role: 'take', paths });
-      const use = {
-        role: 'batch',
-        request: files.use(made),
-        payload: await bytes(`${variant}/payloads/${files.uses}.arrows`),
-      };
+      const { taken } = await maker.ask({ role: 'take', paths });
+      const use = { role: 'batch', request: files.use(made), payload: await payload(variant, files.uses) };
       for (const [i, file] of paths.entries()) {
-        await ask(oracle, { role: 'put', path: put(file), bytes: taken[i], own: false });
+        await oracle.ask({ role: 'put', path: put(file), bytes: taken[i], own: false });
       }
-      const expected = comparable((await ask(oracle, use)).reply);
+      const expected = comparable((await oracle.ask(use)).reply);
       const shared = taken.map((file) => {
         const view = new Uint8Array(new SharedArrayBuffer(file.length));
         view.set(file);
@@ -288,9 +193,9 @@ const PROBES = {
       const replies = [];
       for (const user of users) {
         for (const [i, file] of paths.entries()) {
-          owned.push((await ask(user, { role: 'put', path: put(file), bytes: shared[i], own: true })).owned);
+          owned.push((await user.ask({ role: 'put', path: put(file), bytes: shared[i], own: true })).owned);
         }
-        replies.push(comparable((await ask(user, use)).reply));
+        replies.push(comparable((await user.ask(use)).reply));
       }
       return { files: paths.length, owned, expected, replies };
     } finally {

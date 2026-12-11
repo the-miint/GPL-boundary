@@ -8,30 +8,12 @@
 // and CHROME (the browser) set.
 
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { after, before, describe, test } from 'node:test';
-import { launchChrome } from './browser/cdp.mjs';
-import { serve } from './browser/server.mjs';
-import { run } from './test/probes.mjs';
+import { test } from 'node:test';
+import { families, inNodeAndChrome, modules } from './test/both.mjs';
+import * as probes from './test/probes.mjs';
 
-const root = fileURLToPath(new URL('../../..', import.meta.url));
-const chrome = process.env.CHROME;
-const dist = process.env.GB_DIST;
-const families = dist ? process.env.GB_FAMILIES.split(' ') : [];
-// A probe of the modules: skipped without them.
-const modules = !dist && 'GB_DIST unset: scripts/check-wasm-hosts.sh sets it';
 // The smallest module, for a probe that needs one but not a tool.
 const smallest = ['fasttree', 'bowtie2', 'prodigal'].find((name) => families.includes(name));
-
-const PAGE = '/wasm/host/worker/browser/index.html';
-const PROBES = '/wasm/host/worker/test/probes.mjs';
-
-// Call `name` of the probes module in `page` with `args`, and return what it
-// returns.
-function inPage(page, name, ...args) {
-  const list = args.map((arg) => JSON.stringify(arg)).join(', ');
-  return page.evaluate(`import(${JSON.stringify(PROBES)}).then((probes) => probes.${name}(${list}))`);
-}
 
 // Each probe: where it runs, the options it is run with, and the check of
 // what it returned.
@@ -152,60 +134,31 @@ const CHECKS = [
   },
 ];
 
-for (const { name, title, where, skip, options = {}, check } of CHECKS) {
-  if (where.includes('node')) {
-    test(`node: ${title}`, { skip }, async (t) => check(await run(name, options), 'node', t));
-  }
-}
-
-describe('chrome', { skip: !chrome && 'CHROME unset: scripts/check-wasm-hosts.sh sets it' }, () => {
-  let server;
-  let browser;
-
-  before(async () => {
-    server = await serve({ '/wasm/': `${root}/wasm`, ...(dist && { '/dist/': dist }) });
-    browser = await launchChrome({ chrome, scratch: `${root}/target/scratch` });
-  });
-
-  after(async () => {
-    await browser?.close();
-    await server?.close();
-  });
-
-  for (const { name, title, where, skip, options = {}, check } of CHECKS) {
-    if (!where.includes('chrome')) {
-      continue;
-    }
-    test(title, { skip }, async (t) => {
-      const page = await browser.open(`${server.origin}${PAGE}`);
+inNodeAndChrome({
+  module: probes,
+  path: '/wasm/host/worker/test/probes.mjs',
+  checks: CHECKS,
+  // In Chrome, also by its targets: a terminated Worker's nested Worker is
+  // gone from the browser's targets.
+  more({ open, call, timeout }) {
+    test('terminating a Worker stops the Workers it started', { timeout }, async () => {
+      const page = await open();
+      const probeWorkers = async () =>
+        (await page.targets('worker')).filter((target) => target.url.endsWith('/probe-worker.js')).length;
       try {
-        check(await inPage(page, 'run', name, options), 'chrome', t);
+        assert.deepEqual(await call(page, 'nestedStart'), { counting: true });
+        assert.equal(await probeWorkers(), 2, 'the Worker and the one it started');
+        assert.deepEqual(await call(page, 'nestedStop'), { counting: false });
+        let left = await probeWorkers();
+        for (let tries = 0; left > 0 && tries < 50; tries++) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          left = await probeWorkers();
+        }
+        assert.equal(left, 0, 'no Worker left');
         assert.deepEqual(page.errors, [], 'no uncaught exception in the page or a Worker');
       } finally {
         await page.close();
       }
     });
-  }
-
-  // In Chrome, also by its targets: a terminated Worker's nested Worker is
-  // gone from the browser's targets.
-  test('terminating a Worker stops the Workers it started', async () => {
-    const page = await browser.open(`${server.origin}${PAGE}`);
-    const probeWorkers = async () =>
-      (await page.targets('worker')).filter((target) => target.url.endsWith('/probe-worker.js')).length;
-    try {
-      assert.deepEqual(await inPage(page, 'nestedStart'), { counting: true });
-      assert.equal(await probeWorkers(), 2, 'the Worker and the one it started');
-      assert.deepEqual(await inPage(page, 'nestedStop'), { counting: false });
-      let left = await probeWorkers();
-      for (let tries = 0; left > 0 && tries < 50; tries++) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        left = await probeWorkers();
-      }
-      assert.equal(left, 0, 'no Worker left');
-      assert.deepEqual(page.errors, [], 'no uncaught exception in the page or a Worker');
-    } finally {
-      await page.close();
-    }
-  });
+  },
 });
