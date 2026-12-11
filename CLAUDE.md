@@ -251,7 +251,7 @@ target's flags (`. scripts/wasm-env.sh --node` checks node alone, for the
 hosts script). `tests/shell/check_build_lanes.sh` holds `make
 check-features`, `make check-wasm` and CI's matrix and pins to the families
 and `wasm-env.sh`; the exports `build-wasm.sh` links, `wasm/test/module.mjs`
-checks and `wasm/host/inline/host.js` calls to those `src/module/exports.rs`
+checks and the hosts call (`wasm/host/instance.js`) to those `src/module/exports.rs`
 defines; and the hosts run to `make check-wasm` and CI's `wasm-hosts` job.
 
 - Flags every emscripten link of this crate needs live in `build.rs`
@@ -325,6 +325,7 @@ scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check
                      # check-wasm-hosts.sh)
 wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
+wasm/host/instance.js # What both hosts share: an instance of a module, the calls into it, file helpers
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node
 wasm/host/worker/    # The Worker host's tests: probes (test/) in node and Chrome (browser/: server, driver)
 .claude/

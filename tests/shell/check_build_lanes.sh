@@ -7,7 +7,7 @@
 # one of them lacks, or CI building with a toolchain other than the pins. So
 # are the module's exports: src/module/exports.rs defines them,
 # scripts/build-wasm.sh exports them, wasm/test/module.mjs checks them, and
-# the inline host (wasm/host/inline/host.js) calls them. And the inline
+# the hosts call them (wasm/host/instance.js, which both hosts use). And the inline
 # host's check on every family at once (scripts/check-wasm-hosts.sh) runs in
 # make check-wasm and in CI's wasm-hosts job, on the modules the wasm job
 # uploads.
@@ -122,13 +122,13 @@ defined="$(sed -n 's/^pub \(unsafe \)\{0,1\}extern "C" fn \(gb_[a-z_]*\).*/_\2/p
     "$ROOT/src/module/exports.rs" 2> /dev/null | word_set)"
 exported="$(script_value EXPORTS "$BUILD" | word_set)"
 checked="$(sed -n "s/^  '\(_gb_[a-z_]*\)',\$/\1/p" "$ROOT/wasm/test/module.mjs" 2> /dev/null | word_set)"
-called="$(sed -n "s/^    '\(_gb_[a-z_]*\)',\$/\1/p" "$ROOT/wasm/host/inline/host.js" 2> /dev/null | word_set)"
+called="$(sed -n "s/^    '\(_gb_[a-z_]*\)',\$/\1/p" "$ROOT/wasm/host/instance.js" 2> /dev/null | word_set)"
 ok=0
 [ -n "$defined" ] && [ "$exported" = "$defined" ] && [ "$checked" = "$defined" ] &&
     [ "$called" = "$defined" ] && ok=1
-report "the module exports every function exports.rs defines, the tests check each, the inline host calls each" \
+report "the module exports every function exports.rs defines, the tests check each, the hosts call each" \
     "a function the link does not export is missing from the module, and the tests do not see it; a module lacking an export the host calls is refused at run time, in the wasm job only" \
-    "$ok" "exports.rs: [$defined]  build-wasm.sh: [$exported]  module.mjs: [$checked]  host.js: [$called]"
+    "$ok" "exports.rs: [$defined]  build-wasm.sh: [$exported]  module.mjs: [$checked]  instance.js: [$called]"
 
 ok=0
 make_recipe check-wasm | grep -q '^	scripts/check-wasm-hosts\.sh$' && ok=1

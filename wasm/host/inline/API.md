@@ -24,9 +24,14 @@ versioned by its `describe_version` and `schema_version`.
 
 ## Loading
 
-`host.js` is a plain script. Under CommonJS it is the module's exports;
-otherwise it sets `globalThis.GplBoundaryInlineHost`. Either way it holds
-`HOST_VERSION` and `createInlineHost`.
+`host.js` is a plain script, and so is `../instance.js` (what both hosts
+share: the instance of a module and the calls into it). Under CommonJS,
+`host.js` is the module's exports and requires `../instance.js` itself.
+Otherwise `../instance.js` is loaded first (it sets
+`globalThis.GplBoundaryInstance`), then `host.js`, which sets
+`globalThis.GplBoundaryInlineHost`; loaded alone, `host.js` throws, naming
+`instance.js`. Either way the host holds `HOST_VERSION` and
+`createInlineHost`.
 
 ```js
 const host = createInlineHost({

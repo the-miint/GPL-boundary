@@ -53,10 +53,12 @@ test('the host refuses a build with threads, naming its family', { skip: !thread
   assert.throws(() => host(), new RegExp(`family ${variant}: a build with threads`));
 });
 
-test('host.js sets globalThis.GplBoundaryInlineHost where there is no CommonJS module', () => {
-  const source = readFileSync(require.resolve('./host.js'), 'utf8');
+test('host.js sets globalThis.GplBoundaryInlineHost where there is no CommonJS module, after instance.js', () => {
+  const read = (path) => readFileSync(require.resolve(path), 'utf8');
   const context = vm.createContext({ TextEncoder, TextDecoder });
-  vm.runInContext(source, context);
+  assert.throws(() => vm.runInContext(read('./host.js'), context), /load wasm\/host\/instance\.js first/);
+  vm.runInContext(read('../instance.js'), context);
+  vm.runInContext(read('./host.js'), context);
   assert.equal(vm.runInContext('GplBoundaryInlineHost.HOST_VERSION', context), HOST_VERSION);
   assert.equal(vm.runInContext('typeof GplBoundaryInlineHost.createInlineHost', context), 'function');
 });
