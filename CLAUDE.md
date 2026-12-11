@@ -225,7 +225,9 @@ in `default`): a build with one compiles and registers only that family.
 runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it,
 under node; `make check-wasm` runs every variant, then
 `scripts/check-wasm-hosts.sh`: the inline host serving every family's module
-at once, and the probes of what a Worker host rests on
+at once, and the Worker host's instance Worker
+(`wasm/host/worker/instance.test.mjs`, with the module built with threads)
+and the probes of what a Worker host rests on
 (`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's, on a
 page served cross-origin isolated (`wasm/host/worker/browser/`: a COOP/COEP
 server and a DevTools-protocol driver over a pipe). It needs node, `timeout`
@@ -260,8 +262,10 @@ defines; and the hosts run to `make check-wasm` and CI's `wasm-hosts` job.
   below static data, where an overflow traps, a heap that grows to 2 GiB,
   `-pthread` with `atomics`). The module's own link flags (a factory, its exports, no
   `main`, `wasmMemory` and `FS` for the host, and a start within the factory
-  call, `WASM_ASYNC_COMPILATION=0`, for a host that cannot wait) are in
-  `build-wasm.sh`;
+  call, `WASM_ASYNC_COMPILATION=0`, for a host that cannot wait; with
+  threads, a pool of Workers for pthreads that the host sizes,
+  `gbPoolSize`, loaded after the start, and a thread past it refused:
+  `wasm/ABI.md`, "Loading") are in `build-wasm.sh`;
   test-only flags (NODERAWFS, EXIT_RUNTIME, the `timeout` runner) in
   `check-wasm.sh`.
 - The native front end (`daemon.rs`, `frontend.rs`, `registry.rs`,
@@ -327,7 +331,8 @@ wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, request
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 wasm/host/instance.js # What both hosts share: an instance of a module, the calls into it, file helpers
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node
-wasm/host/worker/    # The Worker host's tests: probes (test/) in node and Chrome (browser/: server, driver)
+wasm/host/worker/    # The Worker host: its instance Worker (instance-worker.js); tests in node and Chrome
+                     # (test/: probes, instance Workers; browser/: server, driver)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
   agents/gpl-boundary-reviewer.md  # The reviewer's rules

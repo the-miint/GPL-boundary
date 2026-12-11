@@ -123,8 +123,21 @@
   }
 
   // One instance of a family's module, with its own memory and file system.
+  // `threads` is null for a host that runs the instance on one thread, which
+  // refuses the module built with threads; or {poolSize}, for a host that
+  // runs it on a thread of its own, which can block: the module built with
+  // threads (its memory is shared) is then started with a pool of
+  // `poolSize` Workers for its pthreads, and is `ready` once they have
+  // loaded it. A thread past the pool fails to start (in a browser; node
+  // starts a Worker for it).
   class Instance {
-    constructor(family, entry, copies) {
+    constructor(family, entry, copies, threads = null) {
+      // The module counts the pool down to 0 as it starts: a fraction or a
+      // negative number would never get there.
+      if (threads !== null && (!Number.isSafeInteger(threads.poolSize) || threads.poolSize < 0)) {
+        const got = JSON.stringify(threads.poolSize) ?? String(threads.poolSize);
+        throw new TypeError(`family ${family}: poolSize: a non-negative integer (got ${got})`);
+      }
       this.family = family;
       // The fingerprint of the first batch sent to it, whatever came of
       // the batch; it is sent no other.
@@ -148,6 +161,11 @@
           this.aborted = what;
         },
       };
+      if (threads !== null) {
+        // Read by the module built with threads as it starts
+        // (-sPTHREAD_POOL_SIZE=Module.gbPoolSize); others ignore it.
+        module.gbPoolSize = threads.poolSize;
+      }
       // The module starts within this call (a build with synchronous
       // compilation): its runtime is initialized, and the object passed is
       // the instance, when the call returns, or the start failed. The
@@ -157,7 +175,8 @@
       });
       // The memory exists once the module is compiled, before its runtime
       // starts.
-      if (module.wasmMemory !== undefined && !(module.wasmMemory.buffer instanceof ArrayBuffer)) {
+      this.shared = module.wasmMemory !== undefined && !(module.wasmMemory.buffer instanceof ArrayBuffer);
+      if (this.shared && threads === null) {
         throw new Refusal(
           `family ${family}: a build with threads (its memory is shared); this host runs one thread`,
         );
@@ -186,6 +205,9 @@
         throw new Refusal(`family ${family}: the module lacks ${missing.join(', ')}`);
       }
       this.module = module;
+      // Settled once the pool's Workers have loaded the module (they start
+      // only when this thread's event loop turns); at once without a pool.
+      this.ready = Promise.resolve(module.pthreadPoolReady);
     }
 
     // The instance's memory, viewed afresh: growing it replaces its buffer.
@@ -242,7 +264,9 @@
         const length = this.run('_gb_reply_json_len', reply) >>> 0;
         let parsed;
         try {
-          parsed = JSON.parse(decoder.decode(this.memory().subarray(at, at + length)));
+          // A browser's TextDecoder refuses a view of shared memory.
+          const json = this.shared ? this.memory().slice(at, at + length) : this.memory().subarray(at, at + length);
+          parsed = JSON.parse(decoder.decode(json));
         } catch (error) {
           // A reply that is not JSON says the module's memory is not as the
           // ABI has it: its reply is not freed, since freeing it could

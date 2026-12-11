@@ -45,6 +45,24 @@ main thread is not a place this build supports. The instance has:
 - `wasmMemory`, the instance's `WebAssembly.Memory`;
 - `FS`, the instance's file system (see "Files").
 
+The module built with threads (its memory is shared) runs a tool's threads
+as pthreads, each on a Worker from a pool it starts as it starts:
+`options.gbPoolSize` Workers (none if it is unset), read once, during the
+factory call. It must be a non-negative integer: the module counts it down
+to 0, and a fraction or a negative number never gets there. The module
+still starts within the call; the pool's Workers load it after, and
+`options.pthreadPoolReady` is a promise that settles once they have. In a
+browser, a Worker starts only when the thread that started it returns to
+its event loop, and a thread started past the pool fails to start (EAGAIN,
+which the tool reports as an error); under node, emscripten starts a Worker
+for it. So a host whose thread blocks while a call runs gives the instance a
+pool for every thread the call starts and waits for `pthreadPoolReady`
+before the first call. In a browser each pool Worker runs the script of the
+Worker the instance runs in (that Worker's URL), named `em-pthread`, and
+that script, so named, must load the module's loader and do nothing else:
+the loader then runs the pthread (`wasm/host/worker/instance-worker.js` is
+such a script). Under node they run the loader itself.
+
 ## Memory
 
 A pointer is an offset into the instance's memory: unsigned and 32 bits
