@@ -15,8 +15,10 @@
 // file.
 //
 // Messages, each answered by one message (a failure the handler did not
-// expect by {error}). `region` is the host's shared WebAssembly.Memory
-// (PROTOCOL.md): a payload is read from it, and outputs written into it.
+// expect by {error}), which carries `copies`: the copies this Worker has made
+// between the region and its instance, {in, bytesIn, out, bytesOut}.
+// `region` is the host's shared WebAssembly.Memory (PROTOCOL.md): a payload
+// is read from it, and outputs written into it.
 //   {load: {family, wasm, poolSize, region}}
 //       → {loaded: {shared}}
 //   {call: {request, payload}}: payload {offset, length} in the region, or
@@ -177,9 +179,9 @@
       if (handler === undefined || more.length > 0) {
         throw new Error(`not a message: ${JSON.stringify(Object.keys(message ?? {}))}`);
       }
-      post(await handler(message[kind]));
+      post({ ...(await handler(message[kind])), copies: { ...copies } });
     } catch (error) {
-      post({ error: error?.message ?? String(error) });
+      post({ error: error?.message ?? String(error), copies: { ...copies } });
     }
   }
 

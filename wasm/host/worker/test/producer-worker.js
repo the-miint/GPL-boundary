@@ -15,9 +15,10 @@
 // A classic script, run as a browser Worker or a node worker_threads Worker.
 //
 // Messages, each answered by {results} or {error}:
-//   {run: {producer, families, coordinator, cWasm, waitReady, steps}}: start a
-//     host, wait for READY (unless `waitReady` is false), and run the steps:
-//     one result each
+//   {run: {producer, families, coordinator, host, cWasm, waitReady, steps}}:
+//     start a host (`host`: more of its options, maxInstances and idleMs),
+//     wait for READY (unless `waitReady` is false), and run the steps: one
+//     result each
 //   {refusals: {families, coordinator}}: what startWorkerHost throws for each
 //     of a list of options it refuses
 // Steps:
@@ -30,6 +31,7 @@
 //   {header: {waitMs}}: the header, then its state and heartbeat waitMs later
 //   {grow: {bytes}}: grow the region; later jobs' mailboxes lie past its
 //     size before
+//   {wait: {ms}}: let ms pass
 //   {oracle: {loader, wasm, request, payload}}: the module's reply to the
 //     request, on an instance in this Worker
 // A job: {request (an object; text, or an ArrayBuffer of bytes, sent as it
@@ -587,6 +589,10 @@
       ['a region whose memory is not shared', { families, coordinator, region: { memory: unshared, base: 0 } }],
       ['a base that is not a multiple of 64', { families, coordinator, region: { memory: shared, base: 32 } }],
       ['a base whose header is past the memory', { families, coordinator, region: { memory: shared, base: 65536 } }],
+      ['maxInstances 0', { families, coordinator, maxInstances: 0 }],
+      ['maxInstances that is not an integer', { families, coordinator, maxInstances: 1.5 }],
+      ['a negative idleMs', { families, coordinator, idleMs: -1 }],
+      ['an idleMs that is not a number', { families, coordinator, idleMs: '300' }],
     ];
     if (!node) {
       cases.push(['no coordinator, in a browser', { families }]);
@@ -601,7 +607,7 @@
     });
   }
 
-  async function run({ producer, families, coordinator, cWasm, waitReady = true, steps }) {
+  async function run({ producer, families, coordinator, host: options = {}, cWasm, waitReady = true, steps }) {
     let c = null;
     let host;
     if (producer === 'c') {
@@ -609,9 +615,9 @@
       const module = await createProducer({ wasmBinary: cWasm });
       const header = module._gbp_header();
       c = new CProducer(module, header);
-      host = startWorkerHost({ families, coordinator, region: { memory: module.wasmMemory, base: header } });
+      host = startWorkerHost({ ...options, families, coordinator, region: { memory: module.wasmMemory, base: header } });
     } else {
-      host = startWorkerHost({ families, coordinator });
+      host = startWorkerHost({ ...options, families, coordinator });
     }
     if (waitReady) {
       await ready(host.memory, host.base);
@@ -654,6 +660,9 @@
           region.top = before;
         }
         results.push({ before, after: host.memory.buffer.byteLength });
+      } else if (step.wait) {
+        await new Promise((resolve) => setTimeout(resolve, step.wait.ms));
+        results.push(null);
       } else if (step.settled) {
         results.push(await settled(host.memory, host.base));
       } else if (step.terminate) {

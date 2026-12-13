@@ -4,7 +4,8 @@
 #     under node and `timeout`: it starts the module with threads, to see it
 #     refused), as miint's bridge will;
 #   - the Worker host (wasm/host/worker/host.test.mjs), driven by its two test
-#     producers, its instance Worker (wasm/host/worker/instance.test.mjs),
+#     producers, its pool policy (wasm/host/worker/pool.test.mjs, in one
+#     thread), its instance Worker (wasm/host/worker/instance.test.mjs),
 #     with the module built with threads, and what the Worker host rests on
 #     (wasm/host/worker/probes.test.mjs), each in node's Workers and in
 #     Chrome's, on a page served cross-origin isolated and driven over the
@@ -63,6 +64,6 @@ done
 cd "$root"
 export GB_DIST=$dist GB_FAMILIES="${families# }" GB_THREADS_VARIANT=$THREADS_VARIANT CHROME
 timeout "$TIMEOUT_SECONDS" node --test wasm/host/inline/families.test.mjs wasm/host/worker/instance.test.mjs \
-    wasm/host/worker/host.test.mjs
+    wasm/host/worker/pool.test.mjs wasm/host/worker/host.test.mjs
 # Apart from the other tests: the probes time how fast Workers wake.
 timeout "$TIMEOUT_SECONDS" node --test wasm/host/worker/probes.test.mjs

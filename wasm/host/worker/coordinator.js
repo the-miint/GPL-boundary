@@ -2,10 +2,11 @@
 // (host.js). It loads every family's module and keeps an instance of each
 // (with no pool of threads) to answer init, describe and fingerprints; it
 // takes the mailboxes producers post, and runs each batch on the instance
-// Worker of its key (instance-worker.js): one at a time per key, in the
-// order they were posted, distinct keys at once. Its first message is
-// {start: {families, memory, base}}; any other message is a fault of its
-// host's, and fails it.
+// Worker of its key (instance-worker.js), as the pool's policy has it
+// (pool.js): one at a time per key, in the order they were posted, distinct
+// keys at once, at most maxInstances Workers. Its first message is {start:
+// {families, memory, base, maxInstances, idleMs}}; any other message is a
+// fault of its host's, and fails it.
 //
 // A classic script, run as a browser Worker or a node worker_threads Worker.
 
@@ -16,12 +17,13 @@
   const threads = node ? require('node:worker_threads') : null;
   const here = (name) => (node ? require('node:path').join(__dirname, name) : new URL(name, self.location.href).href);
   if (!node) {
-    importScripts(here('../instance.js'), here('host.js'));
+    importScripts(here('../instance.js'), here('host.js'), here('pool.js'));
   }
   const { ABI_VERSION, Instance, Refusal, refusal, unknownTool, copyOf, loadFactory, moduleBytes } = node
     ? require('../instance.js')
     : self.GplBoundaryInstance;
   const { LAYOUT, HOST_VERSION } = node ? require('./host.js') : self.GplBoundaryWorkerHost;
+  const { Pool } = node ? require('./pool.js') : self.GplBoundaryWorkerPool;
   const { HEADER, HOST, HOST_FAILURE, MAILBOX, STATE, FAILURE } = LAYOUT;
   const INSTANCE_WORKER = here('instance-worker.js');
   // How long the fallback wait (without Atomics.waitAsync) blocks before it
@@ -93,13 +95,17 @@
   const descriptions = new Map();
   let initReply = null;
   const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+  // The copies made by instance Workers that have ended; a live one's are
+  // its slot's, as it last reported them.
+  const retired = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
   // The requests the host holds, by mailbox offset, until DONE or FAILED.
-  // A request's phase: taken, queued (on its key's Worker), running (a call
-  // in its Worker), sized (the producer allocates), giving (its Worker
-  // copies the outputs).
+  // A request's phase: taken, queued (on its key's Worker, or its key
+  // waiting for one), running (a call in its Worker), sized (the producer
+  // allocates), giving (its Worker copies the outputs).
   const held = new Map();
-  // The instance Worker of each key.
-  const keys = new Map();
+  // The instance Workers, a slot each (pool.js), once the host has
+  // started.
+  let pool = null;
   // The close request, once taken.
   let closing = null;
 
@@ -132,9 +138,10 @@
         held.delete(entry.at);
       }
     }
-    for (const worker of [...keys.values()]) {
-      if (!(worker.busy?.phase === 'running' || worker.busy?.phase === 'giving')) {
-        end(worker, false);
+    pool?.halt();
+    for (const slot of pool?.instances() ?? []) {
+      if (!(slot.running?.phase === 'running' || slot.running?.phase === 'giving')) {
+        pool.end(slot, false);
       }
     }
     Atomics.notify(words, headerWord('state'));
@@ -209,6 +216,7 @@
     init: {},
     describe: { tool: 'string!' },
     batch: { tool: 'string!', config: 'json', batch_id: 'uint', session: 'uint' },
+    stats: {},
     close: {},
   };
 
@@ -275,7 +283,7 @@
       failMailbox(at, FAILURE.REGION);
       return;
     }
-    const entry = { at, phase: 'taken', echo: {}, worker: null, heldOutputs: false, failing: null };
+    const entry = { at, phase: 'taken', echo: {}, slot: null, heldOutputs: false, failing: null };
     held.set(at, entry);
     const read = readRequest(bytes.slice(request, request + requestLength), payloadLength > 0);
     if (read.error !== undefined) {
@@ -291,6 +299,8 @@
     } else if (kind === 'batch') {
       entry.echo = fields.batch_id === undefined ? {} : { batch_id: fields.batch_id };
       route(entry, fields, payloadLength > 0 ? { offset: payload, length: payloadLength } : null);
+    } else if (kind === 'stats') {
+      answer(entry, stats());
     } else {
       closing = entry;
       drained();
@@ -343,22 +353,22 @@
       return;
     }
     entry.phase = 'giving';
-    const worker = entry.worker;
-    worker.channel.ask({ give: { offsets } }).then(
+    const slot = entry.slot;
+    slot.channel.ask({ give: { offsets } }).then(
       (given) => {
         entry.heldOutputs = false;
         if (entry.failing !== null) {
-          end(worker, false);
+          pool.end(slot, false);
           settle(entry, entry.failing);
         } else if (given.given === undefined) {
           // The instance failed as it freed its reply.
-          end(worker, true);
+          pool.end(slot, true);
           settle(entry, FAILURE.INSTANCE);
         } else {
           complete(entry);
         }
       },
-      (error) => crashed(worker, error),
+      (error) => crashed(slot, error),
     );
   }
 
@@ -386,10 +396,9 @@
   // The host is done with the request: its key's next runs.
   function finish(entry) {
     held.delete(entry.at);
-    const worker = entry.worker;
-    if (worker !== null && worker.busy === entry) {
-      worker.busy = null;
-      pump(worker);
+    const slot = entry.slot;
+    if (slot !== null && slot.running === entry) {
+      pool.finished(slot);
     }
     drained();
   }
@@ -400,14 +409,14 @@
       return Promise.resolve();
     }
     entry.heldOutputs = false;
-    const worker = entry.worker;
-    return worker.channel.ask({ free: {} }).then(
+    const slot = entry.slot;
+    return slot.channel.ask({ free: {} }).then(
       (freed) => {
         if (freed.freed === undefined) {
-          end(worker, true);
+          pool.end(slot, true);
         }
       },
-      () => end(worker, true),
+      () => pool.end(slot, true),
     );
   }
 
@@ -456,19 +465,50 @@
       return;
     }
     const key = JSON.stringify([session, fingerprint.fingerprint]);
-    const worker = keys.get(key) ?? startInstance(key, family);
-    entry.worker = worker;
     entry.call = { request: { batch: { tool, config, batch_id: batchId } }, payload };
     entry.phase = 'queued';
-    worker.queue.push(entry);
-    pump(worker);
+    pool.submit(key, { family, session, fingerprint: fingerprint.fingerprint }, entry);
   }
 
-  // A Worker's messages, as answers to what was posted to it, in order.
-  function channel(worker) {
+  // The stats reply: the instance Workers and the keys waiting for one, and
+  // the copies made between the region and the instances.
+  function stats() {
+    const now = performance.now();
+    const total = { ...retired };
+    for (const slot of pool.instances()) {
+      tallyInto(total, slot.copies);
+    }
+    const about = ({ family, session, fingerprint }) => ({ family, session, fingerprint });
+    return {
+      success: true,
+      instances: pool.instances().map((slot) => ({
+        ...about(slot.meta),
+        running: slot.running !== null,
+        queued: slot.queue.length,
+        unusedMs: Math.floor(now - slot.lastUsed),
+      })),
+      waiting: pool.waiters().map(({ meta, queue }) => ({ ...about(meta), queued: queue.length })),
+      copies: total,
+    };
+  }
+
+  function tallyInto(total, counts) {
+    for (const name of Object.keys(total)) {
+      total[name] += counts[name];
+    }
+  }
+
+  // A Worker's messages, as answers to what was posted to it, in order;
+  // the copies each reports are its slot's.
+  function channel(worker, slot) {
     const waiting = [];
     let ended = null;
-    const deliver = (data) => waiting.shift()?.resolve(data);
+    const deliver = (data) => {
+      if (data?.copies !== undefined) {
+        slot.copies = data.copies;
+      }
+      waiting.shift()?.resolve(data);
+    };
     const fail = (error) => {
       ended ??= error;
       for (const next of waiting.splice(0)) {
@@ -510,75 +550,54 @@
     return new Worker(`${INSTANCE_WORKER}?loader=${encodeURIComponent(loader)}`);
   }
 
-  // A key's instance Worker, loading its family's module.
-  function startInstance(key, name) {
+  // Start a slot's instance Worker, loading its family's module (the pool's
+  // spawn).
+  function startInstance(slot) {
+    const name = slot.meta.family;
     const family = families.get(name);
-    const worker = { key, family: name, queue: [], busy: null, ended: false, loading: true };
-    worker.channel = channel(spawn(family.loader));
-    keys.set(key, worker);
+    slot.channel = channel(spawn(family.loader), slot);
+    slot.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
     // Every batch queued is answered with why the instance did not start;
     // the key's next batch starts another.
     const failed = (error) => {
-      end(worker, false);
-      for (const entry of worker.queue.splice(0)) {
+      for (const entry of pool.end(slot, false)) {
         entry.phase = 'taken';
-        entry.worker = null;
         answer(entry, refusal(`family ${name}: an instance did not start: ${error.message}`, entry.echo));
       }
     };
-    worker.channel.ask({ load: { family: name, wasm: family.wasm, poolSize: 0, region: memory } }).then((loaded) => {
+    slot.channel.ask({ load: { family: name, wasm: family.wasm, poolSize: 0, region: memory } }).then((loaded) => {
       if (loaded.loaded === undefined) {
         failed(new Error(loaded.error));
         return;
       }
-      worker.loading = false;
-      pump(worker);
+      pool.loaded(slot);
     }, failed);
-    return worker;
   }
 
-  // End a key's Worker; with `requeue`, its queued requests go on, in
-  // order, on a new one.
-  function end(worker, requeue) {
-    if (worker.ended) {
-      return;
-    }
-    worker.ended = true;
-    worker.channel.terminate();
-    if (keys.get(worker.key) === worker) {
-      keys.delete(worker.key);
-    }
-    if (requeue && worker.queue.length > 0 && hostState === HOST.READY) {
-      const next = startInstance(worker.key, worker.family);
-      for (const entry of worker.queue.splice(0)) {
-        entry.worker = next;
-        next.queue.push(entry);
-      }
-    }
+  // End a slot's Worker (the pool's terminate): its copies are kept.
+  function stopInstance(slot) {
+    slot.channel.terminate();
+    tallyInto(retired, slot.copies);
+    slot.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
   }
 
-  // Run the key's next request, if its Worker is free.
-  function pump(worker) {
-    if (worker.ended || worker.loading || worker.busy !== null || hostState === HOST.FAILED) {
-      return;
+  // Run a request on its slot's Worker (the pool's dispatch); one cancelled
+  // while it was queued is failed instead, and not run.
+  function dispatch(slot, entry) {
+    if (stateOf(entry.at) === STATE.CANCELLED) {
+      entry.phase = 'taken';
+      failMailbox(entry.at, FAILURE.CANCELLED);
+      held.delete(entry.at);
+      drained();
+      return false;
     }
-    while (worker.queue.length > 0) {
-      const entry = worker.queue.shift();
-      if (stateOf(entry.at) === STATE.CANCELLED) {
-        entry.phase = 'taken';
-        failMailbox(entry.at, FAILURE.CANCELLED);
-        held.delete(entry.at);
-        continue;
-      }
-      worker.busy = entry;
-      entry.phase = 'running';
-      worker.channel.ask({ call: entry.call }).then(
-        (answered) => called(entry, answered),
-        (error) => crashed(worker, error),
-      );
-      return;
-    }
-    drained();
+    entry.slot = slot;
+    entry.phase = 'running';
+    slot.channel.ask({ call: entry.call }).then(
+      (answered) => called(entry, answered),
+      (error) => crashed(slot, error),
+    );
+    return true;
   }
 
   function dead(entry, error) {
@@ -587,15 +606,15 @@
 
   // A key's Worker answered a call.
   function called(entry, answered) {
-    const worker = entry.worker;
+    const slot = entry.slot;
     entry.heldOutputs = answered.held === true;
     if (entry.failing !== null) {
-      end(worker, false);
+      pool.end(slot, false);
       settle(entry, entry.failing);
       return;
     }
     if (answered.failed !== undefined || answered.error !== undefined) {
-      end(worker, true);
+      pool.end(slot, true);
       const why = answered.failed ?? `the instance Worker failed: ${answered.error}`;
       dead(entry, `the module failed, and its instance is discarded: ${why}`);
       return;
@@ -613,7 +632,7 @@
     if (reply.dead === true) {
       // A panic the module caught (it has no batch_id): the instance is
       // discarded.
-      end(worker, true);
+      pool.end(slot, true);
       answer(entry, { ...reply, ...entry.echo });
       return;
     }
@@ -627,9 +646,9 @@
 
   // A key's Worker failed (its error event, or it exited) with a request
   // in it.
-  function crashed(worker, error) {
-    const entry = worker.busy;
-    end(worker, true);
+  function crashed(slot, error) {
+    const entry = slot.running;
+    pool.end(slot, true);
     if (entry === null || !held.has(entry.at)) {
       return;
     }
@@ -649,8 +668,9 @@
     if (closing === null || closing.phase !== 'taken' || held.size > 1) {
       return;
     }
-    for (const worker of [...keys.values()]) {
-      end(worker, false);
+    pool.halt();
+    for (const slot of pool.instances()) {
+      pool.end(slot, false);
     }
     answer(closing, { success: true });
   }
@@ -712,11 +732,19 @@
     return new Instance(name, { factory: family.factory, wasm: family.wasm }, copies, { poolSize: 0 });
   }
 
-  async function start({ families: entries, memory: given, base: at }) {
+  async function start({ families: entries, memory: given, base: at, maxInstances, idleMs }) {
     memory = given;
     base = at;
     refresh();
     try {
+      pool = new Pool({
+        maxInstances,
+        idleMs,
+        clock: { now: () => performance.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (handle) => clearTimeout(handle) },
+        spawn: startInstance,
+        dispatch,
+        terminate: stopInstance,
+      });
       const tools = [];
       let version;
       for (const [name, { loader, wasm }] of Object.entries(entries)) {

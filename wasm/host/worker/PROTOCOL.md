@@ -43,6 +43,8 @@ const { memory, base, worker } = startWorkerHost({
   },
   coordinator: 'https://…/wasm/host/worker/coordinator.js',
   region: { memory, base },   // optional
+  maxInstances: 4,            // default 4
+  idleMs: 300000,             // default 300000; Infinity keeps instance Workers
 });
 ```
 
@@ -61,12 +63,18 @@ const { memory, base, worker } = startWorkerHost({
   producer passes its own memory and a block it allocated). Without it the
   host creates a shared memory of one page that can grow to 65536, with the
   header at offset 0; the rest of it is the producer's.
+- `maxInstances`: the most instance Workers alive at once, an integer of at
+  least 1 (see "The pool").
+- `idleMs`: how long an instance Worker may go unused before it is ended, in
+  milliseconds, at least 0: the native daemon's `worker_idle_ms`. `Infinity`
+  turns the limit off.
 
 `startWorkerHost` is synchronous. It checks the options, and throws a
 `TypeError` for an option of the wrong type or with an unknown key, no
 families, a `wasm` that is neither a URL nor bytes, a `memory` that is not
-shared, and a `base` that is not a multiple of 64 or whose header is past
-the memory's end. Then it writes the header, with the state STARTING,
+shared, a `base` that is not a multiple of 64 or whose header is past the
+memory's end, a `maxInstances` that is not an integer of at least 1, and an
+`idleMs` that is not a number of at least 0. Then it writes the header, with the state STARTING,
 starts the coordinator, and returns the memory, the header's offset in it
 and the coordinator's `Worker`. (A coordinator that cannot be started sets
 the header FAILED with `failure` 4, and the call throws.) Terminating that
@@ -193,9 +201,11 @@ fails or ends may leave a mailbox unanswered and its `state` unnotified.
   pushes the mailbox; from POSTED it does not (the mailbox may still be on
   the list), and the host sees the cancel when it next looks at the
   mailbox. The host frees what it holds for the request, writes nothing more
-  to its buffers, and sets FAILED with `failure` 4. A request already
-  running in an instance runs on, and the host sets FAILED when it ends: a
-  cancel releases a mailbox, it does not stop a run.
+  to its buffers, and sets FAILED with `failure` 4. A request still queued
+  (behind its key's running one, or its key waiting for an instance Worker)
+  is not run. A request already running in an instance runs on, and the host
+  sets FAILED when it ends: a cancel releases a mailbox, it does not stop a
+  run.
 
 ### Posting
 
@@ -279,6 +289,7 @@ kind it is refused.
 | `{"init":{}}` | `{"success":true,"host_version":1,"abi_version":N,"gpl_boundary_version":"…","tools":[{"name":…,"schema_version":…},…]}`: every family's tools, sorted by name |
 | `{"describe":{"tool":"<name>"}}` | `{"success":true,"description":{…}}`, the tool's `--describe` in this build |
 | `{"batch":{"tool":"<name>","config":{…},"batch_id":N,"session":S}}`, with the input as the payload | the batch's reply (below) |
+| `{"stats":{}}` | `{"success":true,"instances":[…],"waiting":[…],"copies":{"in":…,"bytesIn":…,"out":…,"bytesOut":…}}` (below) |
 | `{"close":{}}` | `{"success":true}`, once every request posted before it is answered |
 
 An unknown tool is refused, as natively: `{"success":false,"error":"Unknown
@@ -308,6 +319,23 @@ that fails as it is asked is discarded and a new one asked, whose answer is
 the batch's whatever it is, as the inline host's: if it fails too, the batch
 is answered dead.
 
+### stats
+
+A snapshot of the pool, answered as the coordinator takes the request (it
+waits behind no batch):
+
+- `instances`: the live instance Workers, in the order they started, each
+  `{"family":…,"session":S,"fingerprint":"…","running":B,"queued":N,"unusedMs":M}`:
+  its family and its key; whether a request of its key is running in it
+  (from its call until the host is done with it, DONE or FAILED); how many
+  of its key's requests wait behind that one (or for its module to load);
+  and the milliseconds since its last use (see "The pool").
+- `waiting`: the keys waiting for an instance Worker, in the order they
+  came, each `{"family":…,"session":S,"fingerprint":"…","queued":N}`.
+- `copies`: the copies made between the region and the instances (see
+  "Copies") since the host started, by every instance Worker, ended ones
+  included: `in` and `out`, and their bytes.
+
 ### close
 
 The coordinator answers every request posted before `close` (a sized one
@@ -325,14 +353,32 @@ A batch's **key** is its `session` and its fingerprint: the module's
 fingerprint of its tool and config (`wasm/ABI.md`, "fingerprint"), so two
 batches of one session share an instance exactly when the native daemon
 would run them in the same worker. Each key has an instance Worker of its
-own, started for its first batch, holding an instance of the tool's family:
-a tool's streaming context (a loaded index or model) is kept there for the
-key's later batches. A key's batches run one at a time, in the order they
+own, started for its first batch (see "The pool"), holding an instance of
+the tool's family: a tool's streaming context (a loaded index or model) is
+kept there for the key's later batches, until the Worker is ended. A key's batches run one at a time, in the order they
 were posted; distinct keys' run at once, each on its Worker. A session is
 the caller's to choose: a caller that runs one fingerprint on several
 threads at once gives each thread its own session, so each runs on an
 instance of its own, as miint's sharded aligner opens a native session per
 thread.
+
+## The pool
+
+At most `maxInstances` instance Workers are alive at once (the
+coordinator's own instances, which answer `init`, `describe` and
+fingerprints, are not among them). An instance Worker is used when it has
+loaded its module and when a request of its key ends, however it ended. It
+is idle when it has loaded and runs nothing.
+
+A key's first request starts an instance Worker when there is room: fewer
+than `maxInstances` Workers, or an idle one to end, the one used least
+recently. When there is none, the key waits, with its requests, behind the
+keys already waiting; a Worker that goes idle while keys wait is ended, and
+the first waiting key starts one in its place. A key whose Worker always
+has another request keeps it. A Worker idle for `idleMs` since its last use
+is ended. A Worker that is loading or running a request is never ended for
+room or for idleness. Ending a Worker ends its instance, and a loaded index
+or model with it; the key's next request starts a new one.
 
 ## Copies
 
@@ -342,4 +388,5 @@ gave: one copy each way between the region and an instance. A producer
 whose own memory is the region (a C or C++ client) makes no other; one
 whose memory is not (a JavaScript bridge in DuckDB's Worker) copies its
 input into the region and its outputs out of it. The coordinator copies the
-request and the reply, which are JSON.
+request and the reply, which are JSON. `stats` counts the instance Workers'
+copies.

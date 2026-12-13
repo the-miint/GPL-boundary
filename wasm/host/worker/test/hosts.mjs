@@ -4,20 +4,24 @@
 // JSON, for host.test.mjs to check. `options.producer` is js or c (the C
 // producer is built beside the module with threads, `options.threads`).
 
-import { asset, assetPath, bytes, comparable, node, payload, start } from './workers.mjs';
+import { asset, assetPath, bytes, comparable, delay, node, now, payload, start } from './workers.mjs';
 
 const { fileURLToPath } = node ? await import('node:url') : {};
 
 const SCRIPT = new URL('./producer-worker.js', import.meta.url);
-const TRAP_LOADER = new URL('./trap-loader.js', import.meta.url);
+const FASTTREE_LOADER = new URL('./fasttree-loader.js', import.meta.url);
 const COORDINATOR = new URL('../coordinator.js', import.meta.url);
 // A coordinator without Atomics.waitAsync, and one whose second instance
 // Worker cannot start (node only).
 const FALLBACK = new URL('./fallback-coordinator.js', import.meta.url);
 const THROWING = new URL('./throwing-coordinator.js', import.meta.url);
-// The batch_id, and the config seed, an instance started by the trap loader
-// traps on (as a batch, as a fingerprint).
+// The batch_id, and the config seed, an instance started by the fasttree
+// loader traps on (as a batch, as a fingerprint); the first batch_id it
+// holds for a second before running the batch; the channel it posts each
+// batch's run on.
 export const TRAP = 0xdead;
+const SLOW = 0x5100;
+const EVENTS = 'gpl-boundary-test-events';
 
 const file = (url) => (node ? fileURLToPath(url) : url.href);
 
@@ -34,15 +38,15 @@ function startProducer(producer, threads) {
     : start(`${SCRIPT.href}?loader=${encodeURIComponent(asset(loader))}`);
 }
 
-// The families a case's host serves: fasttree's loader is the trap loader,
-// its module named by URL (a path under node); prodigal's module is given as
-// bytes.
+// The families a case's host serves: fasttree's loader is the test loader
+// (fasttree-loader.js), its module named by URL (a path under node);
+// prodigal's module is given as bytes.
 async function families(names) {
   const entries = {};
   for (const name of names) {
     entries[name] =
       name === 'fasttree'
-        ? { loader: file(TRAP_LOADER), wasm: node ? assetPath('fasttree/gpl_boundary.wasm') : asset('fasttree/gpl_boundary.wasm') }
+        ? { loader: file(FASTTREE_LOADER), wasm: node ? assetPath('fasttree/gpl_boundary.wasm') : asset('fasttree/gpl_boundary.wasm') }
         : { loader: node ? assetPath(`${name}/gpl-boundary.js`) : asset(`${name}/gpl-boundary.js`), wasm: await bytes(`${name}/gpl_boundary.wasm`) };
   }
   return entries;
@@ -61,18 +65,42 @@ function oracle(family, request, input) {
   };
 }
 
+// The runs of the batches `ids` the fasttree loader posts while `body` runs:
+// [{batch_id, start, end}], in the order of `ids`, and what `body` returned.
+async function timed(ids, body) {
+  const channel = new BroadcastChannel(EVENTS);
+  const events = new Map();
+  channel.onmessage = ({ data }) => {
+    if (ids.includes(data.batch_id)) {
+      events.set(data.batch_id, data);
+    }
+  };
+  try {
+    const result = await body();
+    // The last runs' posts may still be on their way.
+    const deadline = now() + 5000;
+    while (events.size < ids.length && now() < deadline) {
+      await delay(10);
+    }
+    return { result, runs: ids.map((id) => events.get(id) ?? { batch_id: id, missing: true }) };
+  } finally {
+    channel.close();
+  }
+}
+
 // Run `steps` in a producer Worker whose host serves `names` (or the
-// families `entries`); each step's results. With `waitReady` false the steps
-// start while the host is STARTING.
+// families `entries`), with `host` its further options; each step's
+// results. With `waitReady` false the steps start while the host is
+// STARTING.
 async function drive(
   { producer, threads },
   names,
   steps,
-  { coordinator = COORDINATOR, entries = null, waitReady = true } = {},
+  { coordinator = COORDINATOR, entries = null, waitReady = true, host = {} } = {},
 ) {
   const worker = startProducer(producer, threads);
   try {
-    const run = { producer, families: entries ?? (await families(names)), steps, waitReady };
+    const run = { producer, families: entries ?? (await families(names)), steps, waitReady, host };
     if (!node || coordinator !== COORDINATOR) {
       run.coordinator = file(coordinator);
     }
@@ -110,6 +138,14 @@ const TREE = { seq_type: 'nucleotide', bootstrap: 0 };
 function fasttreeBatch(batchId, config = TREE) {
   return { batch: { tool: 'fasttree', config, batch_id: batchId } };
 }
+
+// A fasttree batch the test loader holds for a second, `i` above SLOW, in
+// `session`.
+function slowBatch(i, config, session = 0) {
+  return { batch: { tool: 'fasttree', config, batch_id: SLOW + i, session } };
+}
+
+const STATS = { request: { stats: {} } };
 
 const CASES = {
   // The header as the host wrote it, READY, and its heartbeat counted up
@@ -280,6 +316,24 @@ const CASES = {
     return ended.map((result) => seen(result));
   },
 
+  // A batch whose instance traps, a batch of its key queued behind it (so
+  // requeued on a new Worker) and cancelled as the first is answered, and a
+  // close after them.
+  async requeued(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(TRAP), payload: input },
+          { request: fasttreeBatch(2), payload: input, mode: 'cancel-queued', after: 0 },
+          { request: { close: {} }, after: 1 },
+        ],
+        threads: 3,
+      },
+    ]);
+    return ended.map((result) => seen(result));
+  },
+
   // A batch whose instance traps, then the fingerprint's next batch.
   async trap(options) {
     const input = await payload('fasttree', 'alignment');
@@ -296,10 +350,10 @@ const CASES = {
   },
 
   // Cancelled as posted, as sized, and while queued behind a batch of its
-  // key, then a batch of the same fingerprint.
+  // key, then a batch of the same fingerprint; then stats.
   async cancel(options) {
     const input = await payload('fasttree', 'alignment');
-    const [ended, expected] = await drive(options, ['fasttree'], [
+    const [ended, expected, [stats]] = await drive(options, ['fasttree'], [
       {
         jobs: [
           { request: fasttreeBatch(1), payload: input, mode: 'cancel-posted' },
@@ -311,8 +365,80 @@ const CASES = {
         threads: 3,
       },
       oracle('fasttree', fasttreeBatch(5), input),
+      { jobs: [STATS] },
     ]);
-    return { seen: ended.map((result) => seen(result)), expected: fromOracle(expected) };
+    return {
+      seen: ended.map((result) => seen(result)),
+      expected: fromOracle(expected),
+      stats: seen(stats),
+      inputBytes: input.byteLength,
+    };
+  },
+
+  // Batches of three keys, each held a second in its instance: one
+  // fingerprint (A) in sessions 0 and 1, another (B) in session 0, and A's
+  // second batch in session 0, posted after its first; then stats. Each
+  // batch's run, as its instance reported it.
+  async routing(options) {
+    const input = await payload('fasttree', 'alignment');
+    const A = { ...TREE, seed: 1 };
+    const B = { ...TREE, seed: 2 };
+    const jobs = [
+      { request: slowBatch(0, A, 0), payload: input },
+      { request: slowBatch(1, A, 0), payload: input, after: 0 },
+      { request: slowBatch(2, A, 1), payload: input },
+      { request: slowBatch(3, B, 0), payload: input },
+    ];
+    const ids = jobs.map((job) => job.request.batch.batch_id);
+    const { result, runs } = await timed(ids, () =>
+      drive(options, ['fasttree'], [{ jobs, threads: 4 }, { jobs: [STATS] }]),
+    );
+    const [ended, [stats]] = result;
+    return { seen: ended.map((r) => seen(r)), stats: seen(stats), runs, inputBytes: input.byteLength };
+  },
+
+  // A host of one instance Worker: a batch of key A, so its Worker is
+  // loaded; then, as one list, a batch of A's held a second, another of A's,
+  // one of key B and stats; then stats once they have ended. Each held
+  // batch's run.
+  async waiting(options) {
+    const input = await payload('fasttree', 'alignment');
+    const A = { ...TREE, seed: 1 };
+    const jobs = [
+      { request: slowBatch(0, A), payload: input },
+      { request: fasttreeBatch(1, A), payload: input, after: 0 },
+      { request: slowBatch(1, { ...TREE, seed: 2 }), payload: input, after: 1 },
+      { ...STATS, after: 2 },
+    ];
+    const { result, runs } = await timed([SLOW, SLOW + 1], () =>
+      drive(
+        options,
+        ['fasttree'],
+        [{ jobs: [{ request: fasttreeBatch(0, A), payload: input }] }, { jobs, threads: 4, chain: true }, { jobs: [STATS] }],
+        { host: { maxInstances: 1 } },
+      ),
+    );
+    const [[warm], ended, [after]] = result;
+    return {
+      warm: seen(warm),
+      seen: ended.map((r) => seen(r)),
+      after: seen(after),
+      runs,
+      inputBytes: input.byteLength,
+    };
+  },
+
+  // A host whose instance Workers are ended 300 ms unused: a batch, stats,
+  // a second passes, stats.
+  async idle(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [[done], [first], , [later]] = await drive(
+      options,
+      ['fasttree'],
+      [{ jobs: [{ request: fasttreeBatch(1), payload: input }] }, { jobs: [STATS] }, { wait: { ms: 1000 } }, { jobs: [STATS] }],
+      { host: { idleMs: 300 } },
+    );
+    return { done: seen(done), first: seen(first), later: seen(later) };
   },
 
   // A mailbox pushed with a `next` that names no mailbox (`next`: outside,

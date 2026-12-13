@@ -28,10 +28,11 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   miint's bridge, in the Worker that runs DuckDB. Its `API.md` specifies it
   (routing by fingerprint, the pool, files, copies, failures). The Worker
   host (`wasm/host/worker/host.js`) is for cross-origin-isolated pages: a
-  coordinator Worker and an instance Worker per (session, fingerprint), to
-  which producers on any thread that can block post requests through
-  mailboxes in shared memory. Its `PROTOCOL.md` specifies the layout, the
-  states and the requests, for miint to implement its producers from.
+  coordinator Worker and an instance Worker per (session, fingerprint), at
+  most `maxInstances` of them (as the inline host's pool), to which
+  producers on any thread that can block post requests through mailboxes in
+  shared memory. Its `PROTOCOL.md` specifies the layout, the states, the
+  requests and the pool, for miint to implement its producers from.
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -233,8 +234,9 @@ under node; `make check-wasm` runs every variant, then
 at once, and the Worker host driven by its two test producers
 (`wasm/host/worker/host.test.mjs`: a JavaScript one, and a C one on pthreads,
 `test/producer.c`, which `check-wasm.sh` builds beside the module with
-threads), its instance Worker (`wasm/host/worker/instance.test.mjs`, with the
-module built with threads) and the probes of what a Worker host rests on
+threads), its pool policy (`wasm/host/worker/pool.test.mjs`, in one thread
+with a test clock), its instance Worker (`wasm/host/worker/instance.test.mjs`,
+with the module built with threads) and the probes of what a Worker host rests on
 (`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's, on a
 page served cross-origin isolated (`wasm/host/worker/browser/`: a COOP/COEP
 server and a DevTools-protocol driver over a pipe). It needs node, `timeout`
@@ -338,9 +340,9 @@ wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, request
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
 wasm/host/instance.js # What both hosts share: an instance of a module, the calls into it, file helpers
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node
-wasm/host/worker/    # The Worker host: host.js starts it, coordinator.js routes, instance-worker.js runs an
-                     # instance; its spec (PROTOCOL.md); tests in node and Chrome (test/: the producers,
-                     # probes, instance Workers; browser/: server, driver)
+wasm/host/worker/    # The Worker host: host.js starts it, coordinator.js routes, pool.js its routing and pool
+                     # policy, instance-worker.js runs an instance; its spec (PROTOCOL.md); tests in node and
+                     # Chrome (test/: the producers, probes, instance Workers; browser/: server, driver)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
   agents/gpl-boundary-reviewer.md  # The reviewer's rules

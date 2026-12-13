@@ -179,12 +179,23 @@
     return worker;
   }
 
+  // The pool's options (PROTOCOL.md, "The pool"), their defaults filled in.
+  function poolOptions({ maxInstances = 4, idleMs = 300000 }) {
+    if (!Number.isInteger(maxInstances) || maxInstances < 1) {
+      throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
+    }
+    if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
+      throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
+    }
+    return { maxInstances, idleMs };
+  }
+
   // Start a Worker host (PROTOCOL.md, "Starting"): {memory, base, worker}.
   function startWorkerHost(options) {
     if (typeof options !== 'object' || options === null) {
-      throw new TypeError('options: {families, coordinator, region}');
+      throw new TypeError('options: {families, coordinator, region, maxInstances, idleMs}');
     }
-    onlyKeys('options', options, ['families', 'coordinator', 'region']);
+    onlyKeys('options', options, ['families', 'coordinator', 'region', 'maxInstances', 'idleMs']);
     const families = familyEntries(options.families);
     let { coordinator } = options;
     if (coordinator === undefined && node) {
@@ -192,6 +203,7 @@
     }
     const script = resolve('coordinator', coordinator);
     const { memory, base } = regionOf(options.region);
+    const { maxInstances, idleMs } = poolOptions(options);
     writeHeader(memory, base);
     const fail = () => failFromOutside(memory, base);
     let worker;
@@ -201,7 +213,7 @@
       fail();
       throw error;
     }
-    worker.postMessage({ start: { families, memory, base } });
+    worker.postMessage({ start: { families, memory, base, maxInstances, idleMs } });
     return { memory, base, worker };
   }
 

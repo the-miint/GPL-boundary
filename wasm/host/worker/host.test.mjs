@@ -63,6 +63,28 @@ function matchesOracle(result, expected, what) {
   assert.deepEqual(reply, expected, what);
 }
 
+// A stats reply, its fields checked: each instance's unusedMs left out.
+function statsOf(result, what) {
+  const reply = done(result, what);
+  assert.deepEqual(Object.keys(reply).sort(), ['copies', 'instances', 'success', 'waiting'], what);
+  assert.equal(reply.success, true, what);
+  for (const instance of reply.instances) {
+    assert.deepEqual(Object.keys(instance).sort(), ['family', 'fingerprint', 'queued', 'running', 'session', 'unusedMs'], what);
+    assert.ok(Number.isFinite(instance.unusedMs) && instance.unusedMs >= 0, `${what}: unusedMs ${instance.unusedMs}`);
+    assert.equal(typeof instance.fingerprint, 'string', what);
+  }
+  for (const key of reply.waiting) {
+    assert.deepEqual(Object.keys(key).sort(), ['family', 'fingerprint', 'queued', 'session'], what);
+  }
+  return { ...reply, instances: reply.instances.map(({ unusedMs: _, ...instance }) => instance) };
+}
+
+// The bytes of every output of the batches `results`.
+const outputBytes = (results) =>
+  results.reduce((sum, result) => sum + result.reply.outputs.reduce((total, output) => total + output.size, 0), 0);
+
+const overlap = (a, b) => a.start < b.end && b.start < a.end;
+
 const CHECKS = [
   // The header is written before startWorkerHost returns, and the
   // coordinator counts its heartbeat up at least every 100 ms.
@@ -209,13 +231,26 @@ const CHECKS = [
     matchesOracle(next, expected, 'the next batch');
   }),
 
+  // A batch requeued on a new Worker after its key's instance trapped, and
+  // cancelled before that Worker has loaded, is dropped as it loads; a close
+  // waiting on it is then answered.
+  ...each('requeued', 'a batch requeued on a new Worker and cancelled there is dropped, and a close waiting on it answered', (seen) => {
+    const [trapped, cancelled, close] = seen;
+    assert.equal(done(trapped, 'trapped').dead, true);
+    failed(cancelled, CANCELLED, 'requeued, then cancelled');
+    assert.equal(cancelled.cancelledAt, 'POSTED');
+    assert.deepEqual(done(close, 'close'), { success: true });
+  }),
+
   // A cancel releases the mailbox: the host frees what it holds (a reply
   // held in the instance, a place in its key's queue), and the
-  // fingerprint's next batch runs.
+  // fingerprint's next batch runs. A batch cancelled before it runs is not
+  // run: its input is not copied. Each batch run copies its input in once,
+  // and each output given out once.
   ...each(
     'cancel',
-    'a batch cancelled as posted, as sized or while queued fails cancelled, and the next batch runs',
-    ({ seen, expected }) => {
+    'a batch cancelled as posted, as sized or while queued fails cancelled, is copied only if it ran, and the next batch runs',
+    ({ seen, expected, stats, inputBytes }) => {
       const [posted, sized, between, queued, next] = seen;
       failed(posted, CANCELLED, 'cancelled as posted');
       assert.equal(posted.cancelledAt, 'POSTED');
@@ -225,8 +260,95 @@ const CHECKS = [
       failed(queued, CANCELLED, 'cancelled while queued');
       assert.equal(queued.cancelledAt, 'POSTED');
       matchesOracle(next, expected, 'the next batch');
+      const reply = statsOf(stats, 'stats');
+      // In: the batch cancelled as sized, the one between, the next.
+      assert.deepEqual(reply.copies, { in: 3, bytesIn: 3 * inputBytes, out: 2, bytesOut: outputBytes([between, next]) });
+      assert.deepEqual(reply.instances, [
+        { family: 'fasttree', session: 0, fingerprint: reply.instances[0]?.fingerprint, running: false, queued: 0 },
+      ]);
+      assert.deepEqual(reply.waiting, []);
     },
   ),
+
+  // A key is a session and a fingerprint: each key's batches run one at a
+  // time, in order, on its own Worker; distinct keys' run at once, the same
+  // fingerprint in two sessions included.
+  ...each(
+    'routing',
+    "one key's batches run in turn; distinct keys' (another session, another fingerprint) at once, each on its own Worker",
+    ({ seen, stats, runs, inputBytes }) => {
+      seen.forEach((result, i) => assert.equal(done(result, `batch ${i}`).success, true, `batch ${i}`));
+      for (const run of runs) {
+        assert.ok(!run.missing, `no run reported for batch ${run.batch_id}`);
+      }
+      const [first, second, otherSession, otherFingerprint] = runs;
+      assert.ok(second.start >= first.end, `one key's batches ran at once: ${JSON.stringify([first, second])}`);
+      for (const [a, b] of [
+        [first, otherSession],
+        [first, otherFingerprint],
+        [otherSession, otherFingerprint],
+      ]) {
+        assert.ok(overlap(a, b), `distinct keys' batches ran in turn: ${JSON.stringify([a, b])}`);
+      }
+      const reply = statsOf(stats, 'stats');
+      assert.equal(reply.instances.length, 3, JSON.stringify(reply.instances));
+      for (const instance of reply.instances) {
+        assert.deepEqual({ ...instance, session: 0, fingerprint: '' }, { family: 'fasttree', session: 0, fingerprint: '', running: false, queued: 0 });
+      }
+      const inSession = (session) => reply.instances.filter((instance) => instance.session === session).map((instance) => instance.fingerprint);
+      const [one, two] = inSession(0);
+      assert.notEqual(one, two, 'two fingerprints in session 0');
+      assert.equal(inSession(1).length, 1);
+      assert.ok([one, two].includes(inSession(1)[0]), "session 1's fingerprint is one of session 0's");
+      assert.deepEqual(reply.waiting, []);
+      assert.deepEqual(reply.copies, { in: 4, bytesIn: 4 * inputBytes, out: 4, bytesOut: outputBytes(seen) });
+    },
+  ),
+
+  // At maxInstances, a new key waits until a Worker goes idle; that Worker
+  // is ended for it.
+  ...each(
+    'waiting',
+    "with one instance Worker, a second key waits while the first's batches run, then runs on a Worker of its own",
+    ({ warm, seen, after, runs, inputBytes }) => {
+      const [held, next, b, stats] = seen;
+      for (const [result, what] of [
+        [warm, 'A to load'],
+        [held, 'A held'],
+        [next, "A's next"],
+        [b, 'B'],
+      ]) {
+        assert.equal(done(result, what).success, true, what);
+      }
+      const during = statsOf(stats, "stats while A's first runs");
+      assert.equal(during.instances.length, 1, JSON.stringify(during));
+      assert.equal(during.waiting.length, 1, JSON.stringify(during));
+      const [ofA] = during.instances;
+      const [ofB] = during.waiting;
+      assert.deepEqual(ofA, { family: 'fasttree', session: 0, fingerprint: ofA.fingerprint, running: true, queued: 1 });
+      assert.deepEqual(ofB, { family: 'fasttree', session: 0, fingerprint: ofB.fingerprint, queued: 1 });
+      assert.notEqual(ofA.fingerprint, ofB.fingerprint);
+      const unused = done(after, 'stats after').instances?.[0]?.unusedMs;
+      assert.ok(unused < 1000, `B's Worker, just used, unused for ${unused} ms`);
+      const later = statsOf(after, 'stats after');
+      assert.deepEqual(later.instances, [{ ...ofB, running: false, queued: 0 }]);
+      assert.deepEqual(later.waiting, []);
+      // The copies of A's Worker, ended, still count.
+      assert.deepEqual(later.copies, { in: 4, bytesIn: 4 * inputBytes, out: 4, bytesOut: outputBytes([warm, held, next, b]) });
+      const [ranA, ranB] = runs;
+      assert.ok(!ranA.missing && !ranB.missing, JSON.stringify(runs));
+      assert.ok(ranB.start >= ranA.end, `B ran while A did: ${JSON.stringify(runs)}`);
+    },
+  ),
+
+  // idleMs, in real time, across Workers.
+  ...each('idle', 'an instance Worker unused for idleMs is ended', ({ done: batch, first, later }) => {
+    assert.equal(done(batch, 'the batch').success, true);
+    const before = done(first, 'stats after the batch');
+    assert.equal(before.instances?.length, 1, JSON.stringify(before));
+    assert.ok(before.instances[0].unusedMs < 300, JSON.stringify(before));
+    assert.deepEqual(statsOf(later, 'stats a second later').instances, []);
+  }),
 
   // A `next` the coordinator cannot follow fails the host rather than lose
   // the mailboxes after it, or loop.
@@ -329,7 +451,7 @@ const CHECKS = [
     skip: skipFor(['fasttree']),
     check(seen, where) {
       const expected = [
-        /^TypeError: options: \{families, coordinator, region\}/,
+        /^TypeError: options: \{families, coordinator, region, maxInstances, idleMs\}/,
         /^TypeError: options: unknown key "extra"/,
         /^TypeError: families: an object naming each family module/,
         /^TypeError: family fasttree: unknown key "factory"/,
@@ -339,6 +461,10 @@ const CHECKS = [
         /^TypeError: region: memory: a shared WebAssembly.Memory/,
         /^TypeError: region: base: a multiple of 64/,
         /^TypeError: region: base: the header's 64 bytes at 65536 are past the memory's end/,
+        /^TypeError: maxInstances: an integer of at least 1 \(got 0\)/,
+        /^TypeError: maxInstances: an integer of at least 1 \(got 1.5\)/,
+        /^TypeError: idleMs: a number of milliseconds, at least 0, or Infinity \(got -1\)/,
+        /^TypeError: idleMs: a number of milliseconds, at least 0, or Infinity \(got 300\)/,
         ...(where === 'chrome' ? [/^TypeError: coordinator: a URL/] : []),
       ];
       assert.equal(seen.length, expected.length, JSON.stringify(seen));
