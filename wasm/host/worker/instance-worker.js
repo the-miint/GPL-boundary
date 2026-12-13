@@ -14,13 +14,28 @@
 // which runs the pthread. Under node the loader starts them from its own
 // file.
 //
-// Messages, each answered by one message, or by {error}:
-//   {load: {family, wasm, poolSize}}  → {loaded: {shared}}
-//   {call: {request, payload}}        → {reply, outputs}: the reply, and
-//                                       each output's bytes, copied out
-//   {put: {path, bytes}}              → {put: path}: mounted read-only, not
-//                                       copied (canOwn)
-//   {take: {path}}                    → {bytes}: the file, copied out
+// Messages, each answered by one message (a failure the handler did not
+// expect by {error}). `region` is the host's shared WebAssembly.Memory
+// (PROTOCOL.md): a payload is read from it, and outputs written into it.
+//   {load: {family, wasm, poolSize, region}}
+//       → {loaded: {shared}}
+//   {call: {request, payload}}: payload {offset, length} in the region, or
+//   null; the input's one copy is from there into the instance
+//       → {reply, held}: the reply, parsed; `held` if it has outputs, which
+//         stay in the instance until give or free
+//       → {refused: message}: the module's memory has no room for the
+//         request or the input; the instance serves on
+//       → {failed: message}: a trap or an exception: the instance is
+//         unusable
+//   {give: {offsets}}: copy each held output into the region at its
+//   offset (one offset for each), then free the reply
+//       → {given: count} (0 when none is held), or {failed: message} if
+//         the free fails
+//   {free: {}}: free the held reply
+//       → {freed: count} (0 when none is held), or {failed: message}
+//   {put: {path, bytes}} → {put: path}: mounted read-only, not copied
+//                          (canOwn)
+//   {take: {path}}       → {bytes}: the file, copied out
 
 'use strict';
 
@@ -33,7 +48,7 @@
   }
 
   const threads = node ? require('node:worker_threads') : null;
-  const { EMPTY, Instance, mount } = node
+  const { EMPTY, Instance, ModuleFailure, Refusal, mount } = node
     ? require('../instance.js')
     : (importScripts(new URL('../instance.js', self.location.href).href), self.GplBoundaryInstance);
   const loader = node ? threads.workerData?.loader : new URL(self.location.href).searchParams.get('loader');
@@ -53,6 +68,10 @@
   }
 
   let instance = null;
+  let region = null;
+  // The reply of the last call, while its outputs are held: {handle,
+  // outputs}.
+  let held = null;
   const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
 
   function loaded() {
@@ -62,11 +81,36 @@
     return instance;
   }
 
+  // `length` bytes of the region at `offset`, viewed afresh (it may have
+  // grown).
+  const inRegion = (offset, length) => new Uint8Array(region.buffer, offset, length);
+
+  // Run `body` on the instance: a refusal or a failure of the module is an
+  // answer, anything else a fault.
+  function guarded(body) {
+    try {
+      return body();
+    } catch (error) {
+      if (error instanceof Refusal) {
+        return { refused: error.message };
+      }
+      if (error instanceof ModuleFailure) {
+        held = null;
+        return { failed: error.message };
+      }
+      throw error;
+    }
+  }
+
   const HANDLERS = {
-    async load({ family, wasm, poolSize }) {
+    async load({ family, wasm, poolSize, region: memory }) {
       if (instance !== null) {
         throw new Error(`loaded already (family ${instance.family})`);
       }
+      if (!(memory instanceof WebAssembly.Memory)) {
+        throw new Error('load: region: the host\'s WebAssembly.Memory');
+      }
+      region = memory;
       instance = new Instance(family, { factory: factory(), wasm }, copies, { poolSize });
       await instance.ready;
       return { loaded: { shared: instance.shared } };
@@ -74,13 +118,49 @@
 
     call({ request, payload }) {
       const into = loaded();
-      return into.call(request, payload ? new Uint8Array(payload) : EMPTY, (reply) => {
-        const outputs = (reply.outputs ?? []).map(({ ptr, size }) => {
-          const bytes = new Uint8Array(size);
-          into.copyOut(ptr, size, bytes);
-          return bytes;
-        });
-        return { reply, outputs };
+      if (held !== null) {
+        throw new Error('call: the last reply is still held: give or free it first');
+      }
+      return guarded(() => {
+        const input = payload ? inRegion(payload.offset, payload.length) : EMPTY;
+        const { reply, handle } = into.send(request, input);
+        const outputs = reply.success ? (reply.outputs ?? []) : [];
+        if (outputs.length === 0) {
+          into.release(handle);
+          return { reply, held: false };
+        }
+        held = { handle, outputs };
+        return { reply, held: true };
+      });
+    },
+
+    give({ offsets }) {
+      const into = loaded();
+      if (held === null) {
+        return { given: 0 };
+      }
+      if (!Array.isArray(offsets) || offsets.length !== held.outputs.length) {
+        throw new Error(`give: ${offsets?.length} offsets for ${held.outputs.length} outputs`);
+      }
+      return guarded(() => {
+        const { handle, outputs } = held;
+        held = null;
+        outputs.forEach(({ ptr, size }, i) => into.copyOut(ptr, size, inRegion(offsets[i], size)));
+        into.release(handle);
+        return { given: outputs.length };
+      });
+    },
+
+    free() {
+      const into = loaded();
+      if (held === null) {
+        return { freed: 0 };
+      }
+      return guarded(() => {
+        const { handle, outputs } = held;
+        held = null;
+        into.release(handle);
+        return { freed: outputs.length };
       });
     },
 

@@ -6,6 +6,38 @@
 import { asset, assetPath, bytes, comparable, node, payload, start } from './workers.mjs';
 
 const SCRIPT = new URL('../instance-worker.js', import.meta.url);
+// Room for each output of a call posted before its answer (see posted).
+const SLOT = 1 << 20;
+
+// A region as a host's: a shared memory, allocated in from the start.
+class Region {
+  constructor() {
+    this.memory = new WebAssembly.Memory({ initial: 1, maximum: 65536, shared: true });
+    this.top = 64;
+  }
+
+  alloc(size) {
+    const at = Math.ceil(this.top / 64) * 64;
+    const end = at + Math.max(size, 1);
+    const have = this.memory.buffer.byteLength;
+    if (end > have) {
+      this.memory.grow(Math.ceil((end - have) / 65536));
+    }
+    this.top = end;
+    return at;
+  }
+
+  // `bytes` (an ArrayBuffer) copied in, as a call's payload.
+  payload(bytes) {
+    const at = this.alloc(bytes.byteLength);
+    new Uint8Array(this.memory.buffer).set(new Uint8Array(bytes), at);
+    return { offset: at, length: bytes.byteLength };
+  }
+
+  read(offset, size) {
+    return new Uint8Array(this.memory.buffer).slice(offset, offset + size);
+  }
+}
 
 // An instance Worker for `variant`'s module: the loader is named by the
 // Worker's URL in a browser (a pthread it starts runs that URL too) and by
@@ -17,15 +49,19 @@ function startInstance(variant) {
     : start(`${SCRIPT.href}?loader=${encodeURIComponent(asset(loader))}`);
 }
 
+async function loadMessage(variant, poolSize, region) {
+  return { load: { family: variant, wasm: await bytes(`${variant}/gpl_boundary.wasm`), poolSize, region: region.memory } };
+}
+
 // Start an instance Worker and have it load `variant`'s module with a pool
-// of `poolSize` thread Workers. Returns the Worker and its answer.
+// of `poolSize` thread Workers. Returns the Worker, its region and its
+// answer.
 async function load(variant, poolSize) {
   const worker = startInstance(variant);
+  const region = new Region();
   try {
-    const { loaded } = await worker.ask({
-      load: { family: variant, wasm: await bytes(`${variant}/gpl_boundary.wasm`), poolSize },
-    });
-    return { worker, loaded };
+    const { loaded } = await worker.ask(await loadMessage(variant, poolSize, region));
+    return { worker, region, loaded };
   } catch (error) {
     await worker.terminate();
     throw error;
@@ -34,6 +70,21 @@ async function load(variant, poolSize) {
 
 function batch(tool, config, batchId) {
   return { batch: { tool, config, batch_id: batchId } };
+}
+
+// Post a call, and give its outputs room in the region: its reply, and each
+// output's bytes.
+async function call(worker, region, request, input) {
+  const answered = await worker.ask({ call: { request, payload: input ? region.payload(input) : null } });
+  if (answered.reply === undefined) {
+    throw new Error(`call: ${JSON.stringify(answered)}`);
+  }
+  const outputs = answered.held ? answered.reply.outputs : [];
+  const offsets = outputs.map(({ size }) => region.alloc(size));
+  if (answered.held) {
+    await worker.ask({ give: { offsets } });
+  }
+  return { reply: answered.reply, outputs: outputs.map(({ size }, i) => region.read(offsets[i], size)) };
 }
 
 const TESTS = {
@@ -72,7 +123,8 @@ const TESTS = {
       [1, 0],
     ]) {
       const config = { index_path: '/work/sim', nthreads: threads, reorder: true };
-      replies.push(...(await posted(variant, pool, index, [{ request: batch('bowtie2-align', config, 2), payload: reads }])));
+      const request = batch('bowtie2-align', config, 2);
+      replies.push(...(await posted(variant, pool, index, [{ request, payload: reads, outputs: 1 }])));
     }
     return { threads: replies[0], one: replies[1] };
   },
@@ -87,8 +139,9 @@ const TESTS = {
     const config = align
       ? { index_path: '/work/sim', nthreads, reorder: true }
       : { index_path: '/tmp/again', nthreads };
-    const call = { request: batch(tool, config, 2), payload: await payload(variant, align ? 'reads' : 'reference') };
-    return posted(variant, poolSize, index, Array(times).fill(call));
+    const request = batch(tool, config, 2);
+    const run = { request, payload: await payload(variant, align ? 'reads' : 'reference'), outputs: align ? 1 : 0 };
+    return posted(variant, poolSize, index, Array(times).fill(run));
   },
 };
 
@@ -99,7 +152,7 @@ async function buildIndex(variant) {
   const index = [];
   try {
     const request = batch('bowtie2-build', { index_path: '/tmp/sim' }, 1);
-    const { reply } = await builder.worker.ask({ call: { request, payload: await payload(variant, 'reference') } });
+    const { reply } = await call(builder.worker, builder.region, request, await payload(variant, 'reference'));
     if (!reply.success) {
       throw new Error(`bowtie2-build: ${reply.error}`);
     }
@@ -115,17 +168,23 @@ async function buildIndex(variant) {
 
 // Start an instance Worker for `variant` and post it, together, its load
 // (a pool of `poolSize`), the files of `index` and `calls` ({request,
-// payload}): it runs them back to back, its event loop not turning
-// between, so the pool must be ready by the time `load` is answered, and a
-// call's threads back in it before the next call starts its own. Each
-// call's reply, comparable.
+// payload, outputs}: the number of outputs its tool gives), each call with
+// a give of room for its outputs: it runs them back to back, its event loop
+// not turning between, so the pool must be ready by the time `load` is
+// answered, and a call's threads back in it before the next call starts
+// its own. Each call's reply, comparable.
 async function posted(variant, poolSize, index, calls) {
   const worker = startInstance(variant);
+  const region = new Region();
   try {
+    const slots = calls.map(({ outputs }) => Array.from({ length: outputs }, () => region.alloc(SLOT)));
     const messages = [
-      { load: { family: variant, wasm: await bytes(`${variant}/gpl_boundary.wasm`), poolSize } },
+      await loadMessage(variant, poolSize, region),
       ...index.map((file) => ({ put: file })),
-      ...calls.map((call) => ({ call })),
+      ...calls.flatMap(({ request, payload: input }, i) => [
+        { call: { request, payload: region.payload(input) } },
+        { give: { offsets: slots[i] } },
+      ]),
     ];
     for (const message of messages) {
       worker.post(message);
@@ -135,8 +194,15 @@ async function posted(variant, poolSize, index, calls) {
     }
     const replies = [];
     for (let i = 0; i < calls.length; i++) {
-      const { reply, outputs } = await worker.next();
-      replies.push(comparable(reply, outputs));
+      const { reply, held } = await worker.next();
+      await worker.next();
+      const outputs = held ? reply.outputs : [];
+      for (const { size } of outputs) {
+        if (size > SLOT) {
+          throw new Error(`an output of ${size} bytes: more than its room, ${SLOT}`);
+        }
+      }
+      replies.push(comparable(reply, outputs.map(({ size }, k) => region.read(slots[i][k], size))));
     }
     return replies;
   } finally {

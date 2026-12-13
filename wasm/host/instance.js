@@ -240,6 +240,29 @@
     // returns or throws. Returns what `use` returns. What `use` throws goes
     // on even if the reply's free then fails (which ends the instance).
     call(request, payload, use) {
+      const { reply, handle } = this.send(request, payload);
+      let result;
+      try {
+        result = use(reply);
+      } catch (error) {
+        if (!this.failed) {
+          try {
+            this.release(handle);
+          } catch {
+            // The instance has ended (run marked it), and `error` goes on.
+          }
+        }
+        throw error;
+      }
+      this.release(handle);
+      return result;
+    }
+
+    // Send `request` with `payload` (copied in: the input's one copy) and
+    // return the reply, parsed, held: it and its outputs stay in the
+    // instance's memory until `release(handle)`. A reply that is not JSON
+    // ends the instance, and is not freed.
+    send(request, payload) {
       const json = encoder.encode(JSON.stringify(request));
       const requestBlock = this.write(json);
       if (requestBlock === 0) {
@@ -258,35 +281,28 @@
       // does.
       const reply = this.run('_gb_call', requestBlock, json.length, payloadBlock, payload.length) >>> 0;
       this.run('_gb_dealloc', requestBlock, json.length);
-      let result;
+      // A failing export ends the instance (run marks it): the reply is not
+      // freed.
+      const at = this.run('_gb_reply_json', reply) >>> 0;
+      const length = this.run('_gb_reply_json_len', reply) >>> 0;
+      let parsed;
       try {
-        const at = this.run('_gb_reply_json', reply) >>> 0;
-        const length = this.run('_gb_reply_json_len', reply) >>> 0;
-        let parsed;
-        try {
-          // A browser's TextDecoder refuses a view of shared memory.
-          const json = this.shared ? this.memory().slice(at, at + length) : this.memory().subarray(at, at + length);
-          parsed = JSON.parse(decoder.decode(json));
-        } catch (error) {
-          // A reply that is not JSON says the module's memory is not as the
-          // ABI has it: its reply is not freed, since freeing it could
-          // corrupt that memory further, and the instance ends.
-          this.failed = true;
-          throw new ModuleFailure(new Error(`its reply is not JSON: ${error.message}`), this.aborted);
-        }
-        result = use(parsed);
+        // A browser's TextDecoder refuses a view of shared memory.
+        const text = this.shared ? this.memory().slice(at, at + length) : this.memory().subarray(at, at + length);
+        parsed = JSON.parse(decoder.decode(text));
       } catch (error) {
-        if (!this.failed) {
-          try {
-            this.run('_gb_reply_free', reply);
-          } catch {
-            // The instance has ended (run marked it), and `error` goes on.
-          }
-        }
-        throw error;
+        // A reply that is not JSON says the module's memory is not as the
+        // ABI has it: its reply is not freed, since freeing it could
+        // corrupt that memory further, and the instance ends.
+        this.failed = true;
+        throw new ModuleFailure(new Error(`its reply is not JSON: ${error.message}`), this.aborted);
       }
-      this.run('_gb_reply_free', reply);
-      return result;
+      return { reply: parsed, handle: reply };
+    }
+
+    // Free a reply `send` returned (its outputs with it).
+    release(handle) {
+      this.run('_gb_reply_free', handle);
     }
 
     // A request without a payload, and its reply.

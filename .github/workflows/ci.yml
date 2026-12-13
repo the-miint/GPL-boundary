@@ -106,7 +106,8 @@ jobs:
             . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}
             . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-module-threads' || 'target/wasm-module' }}
       - run: scripts/check-wasm.sh ${{ matrix.variant }}
-      # The variant's module and the payloads beside it, for wasm-hosts.
+      # The variant's module and the payloads beside it, for wasm-hosts, and
+      # the Worker host's C test producer (the threads leg builds it).
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-dist-${{ matrix.variant }}
@@ -114,6 +115,7 @@ jobs:
             target/wasm-dist/${{ matrix.variant }}/gpl-boundary.js
             target/wasm-dist/${{ matrix.variant }}/gpl_boundary.wasm
             target/wasm-dist/${{ matrix.variant }}/payloads
+            target/wasm-dist/${{ matrix.variant }}/producer
           if-no-files-found: error
 
   # The inline host serving every family's module at once

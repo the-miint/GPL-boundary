@@ -1,0 +1,325 @@
+// The Worker host (../host.js) driven by a test producer, in node and in a
+// browser alike: `run(name, options)` runs one of the cases below in a
+// producer Worker (producer-worker.js) and returns what its producer saw, as
+// JSON, for host.test.mjs to check. `options.producer` is js or c (the C
+// producer is built beside the module with threads, `options.threads`).
+
+import { asset, assetPath, bytes, comparable, node, payload, start } from './workers.mjs';
+
+const { fileURLToPath } = node ? await import('node:url') : {};
+
+const SCRIPT = new URL('./producer-worker.js', import.meta.url);
+const TRAP_LOADER = new URL('./trap-loader.js', import.meta.url);
+const COORDINATOR = new URL('../coordinator.js', import.meta.url);
+// A coordinator without Atomics.waitAsync (node only).
+const FALLBACK = new URL('./fallback-coordinator.js', import.meta.url);
+// The batch_id an instance started by the trap loader traps on.
+export const TRAP_BATCH_ID = 0xdead;
+
+const file = (url) => (node ? fileURLToPath(url) : url.href);
+
+// A producer Worker for `producer`: the C producer's loader is named by
+// the Worker's URL in a browser (its pthreads run that URL too) and by its
+// workerData under node.
+function startProducer(producer, threads) {
+  if (producer !== 'c') {
+    return start(SCRIPT);
+  }
+  const loader = `${threads}/producer/producer.js`;
+  return node
+    ? start(SCRIPT, { workerData: { loader: assetPath(loader) } })
+    : start(`${SCRIPT.href}?loader=${encodeURIComponent(asset(loader))}`);
+}
+
+// The families a case's host serves: fasttree's loader is the trap loader,
+// its module named by URL (a path under node); prodigal's module is given as
+// bytes.
+async function families(names) {
+  const entries = {};
+  for (const name of names) {
+    entries[name] =
+      name === 'fasttree'
+        ? { loader: file(TRAP_LOADER), wasm: node ? assetPath('fasttree/gpl_boundary.wasm') : asset('fasttree/gpl_boundary.wasm') }
+        : { loader: node ? assetPath(`${name}/gpl-boundary.js`) : asset(`${name}/gpl-boundary.js`), wasm: await bytes(`${name}/gpl_boundary.wasm`) };
+  }
+  return entries;
+}
+
+// The module's reply to a request, as the oracle step asks for it.
+function oracle(family, request, input) {
+  const loader = `${family}/gpl-boundary.js`;
+  return {
+    oracle: {
+      loader: node ? assetPath(loader) : asset(loader),
+      wasm: node ? assetPath(`${family}/gpl_boundary.wasm`) : asset(`${family}/gpl_boundary.wasm`),
+      request,
+      payload: input,
+    },
+  };
+}
+
+// Run `steps` in a producer Worker whose host serves `names`; each step's
+// results.
+async function drive({ producer, threads }, names, steps, { coordinator = COORDINATOR } = {}) {
+  const worker = startProducer(producer, threads);
+  try {
+    const run = { producer, families: await families(names), steps };
+    if (!node || coordinator !== COORDINATOR) {
+      run.coordinator = file(coordinator);
+    }
+    if (producer === 'c') {
+      run.cWasm = await bytes(`${threads}/producer/producer.wasm`);
+    }
+    const { results } = await worker.ask({ run });
+    return results;
+  } finally {
+    await worker.terminate();
+  }
+}
+
+// A job's result as JSON to check: a reply with outputs made comparable
+// (each output as its size and digest), the mailbox's offset left out unless
+// `keepMailbox`, and the state a cancel was made from only if one was.
+function seen(result, keepMailbox = false) {
+  const { outputs, mailbox, cancelledAt, ...rest } = result;
+  const out = keepMailbox ? { ...rest, mailbox } : rest;
+  if (cancelledAt) {
+    out.cancelledAt = cancelledAt;
+  }
+  if (Array.isArray(out.reply?.outputs)) {
+    out.reply = comparable(out.reply, outputs.map((buffer) => new Uint8Array(buffer)));
+  }
+  return out;
+}
+
+function fromOracle({ reply, outputs }) {
+  return comparable(reply, outputs.map((buffer) => new Uint8Array(buffer)));
+}
+
+const TREE = { seq_type: 'nucleotide', bootstrap: 0 };
+
+function fasttreeBatch(batchId, config = TREE) {
+  return { batch: { tool: 'fasttree', config, batch_id: batchId } };
+}
+
+const CASES = {
+  // The header as the host wrote it, READY, and its heartbeat counted up
+  // while the host idles.
+  async header(options) {
+    const [header] = await drive(options, ['fasttree'], [{ header: { waitMs: 500 } }]);
+    return header;
+  },
+
+  // init and describe, answered by the coordinator.
+  async calls(options) {
+    const [[init, fasttree, unknown]] = await drive(options, ['fasttree', 'prodigal'], [
+      {
+        jobs: [
+          { request: { init: {} } },
+          { request: { describe: { tool: 'fasttree' } } },
+          { request: { describe: { tool: 'nope' } } },
+        ],
+      },
+    ]);
+    return { init: seen(init), fasttree: seen(fasttree), unknown: seen(unknown) };
+  },
+
+  // A batch through both phases, against the module's reply on an instance
+  // of its own: fasttree's one output, or prodigal's two.
+  async batch({ family, ...options }) {
+    const input = await payload(family, family === 'fasttree' ? 'alignment' : 'anthus');
+    const request =
+      family === 'fasttree' ? fasttreeBatch(3) : { batch: { tool: 'prodigal', config: {}, batch_id: 3 } };
+    const [[done], expected] = await drive(options, [family], [
+      { jobs: [{ request, payload: input }] },
+      oracle(family, request, input),
+    ]);
+    return { seen: seen(done), expected: fromOracle(expected) };
+  },
+
+  // Batches of four fingerprints (seeds), two each, and describes, posted at
+  // once (the c producer from four pthreads): each reply in its own mailbox.
+  async matched(options) {
+    const input = await payload('fasttree', 'alignment');
+    const seeds = [1, 2, 3, 4];
+    const jobs = [];
+    for (const seed of seeds) {
+      for (const k of [0, 1]) {
+        jobs.push({ request: fasttreeBatch(seed * 10 + k, { ...TREE, seed }), payload: input });
+      }
+      jobs.push({ request: { describe: { tool: seed % 2 ? 'fasttree' : 'prodigal' } } });
+    }
+    const steps = [{ jobs, threads: 4 }];
+    for (const seed of seeds) {
+      steps.push(oracle('fasttree', fasttreeBatch(0, { ...TREE, seed }), input));
+    }
+    const [ended, ...expected] = await drive(options, ['fasttree', 'prodigal'], steps);
+    return {
+      jobs: jobs.map((job) => job.request),
+      seen: ended.map((result) => seen(result)),
+      expected: expected.map(fromOracle),
+    };
+  },
+
+  // Batches of one fingerprint, each posted as soon as the one before it is
+  // (the js producer posts them back to back, so several are on the list the
+  // coordinator takes at once; the c producer from four pthreads): the
+  // order they are done in.
+  async order(options) {
+    const input = await payload('fasttree', 'alignment');
+    const jobs = Array.from({ length: 12 }, (_, i) => ({
+      request: fasttreeBatch(i),
+      payload: input,
+      ...(i > 0 && { after: i - 1 }),
+    }));
+    const [ended] = await drive(options, ['fasttree'], [{ jobs, threads: 4 }]);
+    return ended.map(({ outcome, order }) => ({ outcome, order }));
+  },
+
+  // A request, a reply and an output named outside the region, then a batch
+  // of the same fingerprint, one after another.
+  async outside(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, expected] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(1), payload: input, mode: 'request-outside' },
+          { request: fasttreeBatch(2), payload: input, mode: 'reply-outside', after: 0 },
+          { request: fasttreeBatch(3), payload: input, mode: 'output-outside', after: 1 },
+          { request: fasttreeBatch(4), payload: input, after: 2 },
+        ],
+      },
+      oracle('fasttree', fasttreeBatch(4), input),
+    ]);
+    return { seen: ended.map((result) => seen(result)), expected: fromOracle(expected) };
+  },
+
+  // Requests the host cannot read, and a batch of an unknown tool.
+  async refused(options) {
+    const [ended] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: '{not json' },
+          { request: new Uint8Array([0x7b, 0xff, 0x7d]).buffer },
+          { request: { init: {}, describe: { tool: 'fasttree' } } },
+          { request: { stop: {} } },
+          { request: { init: { verbose: true } } },
+          { request: { describe: {} } },
+          { request: { batch: { tool: 'fasttree', batch_id: -1 } } },
+          { request: { init: {} }, payload: new Uint8Array([1, 2, 3]).buffer },
+          { request: { batch: { tool: 'nope', batch_id: 7 } } },
+        ],
+      },
+    ]);
+    return ended.map((result) => seen(result));
+  },
+
+  // A batch whose instance traps, then the fingerprint's next batch.
+  async trap(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, expected] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(TRAP_BATCH_ID), payload: input },
+          { request: fasttreeBatch(5), payload: input, after: 0 },
+        ],
+      },
+      oracle('fasttree', fasttreeBatch(5), input),
+    ]);
+    return { seen: ended.map((result) => seen(result)), expected: fromOracle(expected) };
+  },
+
+  // Cancelled as posted, as sized, and while queued behind a batch of its
+  // key, then a batch of the same fingerprint.
+  async cancel(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, expected] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(1), payload: input, mode: 'cancel-posted' },
+          { request: fasttreeBatch(2), payload: input, mode: 'cancel-sized', after: 0 },
+          { request: fasttreeBatch(3), payload: input, after: 1 },
+          { request: fasttreeBatch(4), payload: input, mode: 'cancel-queued', after: 2 },
+          { request: fasttreeBatch(5), payload: input, after: 3 },
+        ],
+        threads: 3,
+      },
+      oracle('fasttree', fasttreeBatch(5), input),
+    ]);
+    return { seen: ended.map((result) => seen(result)), expected: fromOracle(expected) };
+  },
+
+  // A mailbox pushed with a `next` that names no mailbox (`next`: outside,
+  // unaligned or self); the header after; a request after.
+  async list({ next, ...options }) {
+    const input = await payload('fasttree', 'alignment');
+    const [[pushed], header, [after]] = await drive(options, ['fasttree'], [
+      { jobs: [{ request: fasttreeBatch(1), payload: input, mode: `next-${next}` }] },
+      { header: { waitMs: 0 } },
+      { jobs: [{ request: { init: {} } }] },
+    ]);
+    return { pushed: seen(pushed), header, after: seen(after) };
+  },
+
+  // A batch held once sized while the coordinator fails (it is sent a
+  // message it does not know); the header after; a request after.
+  async failure(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [[held], header, [after]] = await drive(options, ['fasttree'], [
+      { jobs: [{ request: fasttreeBatch(1), payload: input, mode: 'hold', then: 'fail' }] },
+      { header: { waitMs: 0 } },
+      { jobs: [{ request: { init: {} } }] },
+    ]);
+    return { held: seen(held), header, after: seen(after) };
+  },
+
+  // A batch, and a close posted after it; the header after; a request after.
+  async close(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, header, [after]] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(1), payload: input },
+          { request: { close: {} }, after: 0 },
+        ],
+        threads: 2,
+      },
+      { header: { waitMs: 0 } },
+      { jobs: [{ request: { init: {} } }] },
+    ]);
+    return { seen: ended.map((result) => seen(result)), header, after: seen(after) };
+  },
+
+  // The region grown after the host started, and a batch whose mailbox lies
+  // past its size before.
+  async grown(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [growth, [done], expected] = await drive(options, ['fasttree'], [
+      { grow: { bytes: 32 * 1024 * 1024 } },
+      { jobs: [{ request: fasttreeBatch(6), payload: input }] },
+      oracle('fasttree', fasttreeBatch(6), input),
+    ]);
+    return { growth, seen: seen(done, true), expected: fromOracle(expected) };
+  },
+
+  // A coordinator without Atomics.waitAsync (it waits in a timed
+  // Atomics.wait, and yields): its heartbeat, and a batch.
+  async fallback(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [header, [done], expected] = await drive(
+      options,
+      ['fasttree'],
+      [{ header: { waitMs: 500 } }, { jobs: [{ request: fasttreeBatch(8), payload: input }] }, oracle('fasttree', fasttreeBatch(8), input)],
+      { coordinator: FALLBACK },
+    );
+    return { header, seen: seen(done), expected: fromOracle(expected) };
+  },
+};
+
+export async function run(name, options = {}) {
+  const test = CASES[name];
+  if (test === undefined) {
+    throw new Error(`no case ${JSON.stringify(name)}`);
+  }
+  return test(options);
+}

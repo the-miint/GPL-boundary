@@ -4,7 +4,9 @@
 # (scripts/build-wasm.sh), loaded and called by the JavaScript tests in
 # wasm/test/ and served by the inline host's tests in wasm/host/inline/,
 # under node, both of which replay the parity cases the unit tests write
-# (src/module/parity.rs); then the unit tests' check of the replays.
+# (src/module/parity.rs); then the unit tests' check of the replays. For the
+# variant with threads it also builds the Worker host's C test producer,
+# which scripts/check-wasm-hosts.sh runs.
 #
 # Usage: scripts/check-wasm.sh <variant>
 #   variant: one of the VARIANTS in scripts/wasm-env.sh: a tool family (the
@@ -63,6 +65,32 @@ GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
 # exports and through the inline host; the JavaScript tests replay the
 # parity cases into $replay (the module) and $replay_host (the host).
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
+# Beside the module with threads, the Worker host's C test producer
+# (wasm/host/worker/test/producer.c), which scripts/check-wasm-hosts.sh runs:
+#   -pthread, PTHREAD_POOL_SIZE=8
+#                            its pthreads, on a pool of Workers loaded as it
+#                            starts (a test starts at most four at once)
+#   MODULARIZE, EXPORT_NAME  a factory, createProducer
+#   EXPORTED_FUNCTIONS       what wasm/host/worker/test/producer-worker.js
+#                            calls
+#   EXPORTED_RUNTIME_METHODS wasmMemory: its memory is the host's region
+#   INCOMING_MODULE_JS_API=wasmBinary
+#                            its bytes come from the caller (a loader run in
+#                            a Worker looks for them beside the Worker's
+#                            script)
+#   ALLOW_MEMORY_GROWTH, MAXIMUM_MEMORY
+#                            the region grows while the host runs; growing
+#                            shared memory is slower for JavaScript to read
+#                            (pthreads-mem-growth), which the tests accept
+if [ -n "$threads" ]; then
+    mkdir -p "$dist/producer"
+    emcc -O2 -Wall -Wextra -Werror -pthread -sPTHREAD_POOL_SIZE=8 \
+        -sMODULARIZE=1 -sEXPORT_NAME=createProducer \
+        -sEXPORTED_FUNCTIONS=_malloc,_free,_gbp_header,_gbp_run,_gbp_grow,_gbp_memory_size \
+        -sEXPORTED_RUNTIME_METHODS=wasmMemory -sINCOMING_MODULE_JS_API=wasmBinary \
+        -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=1GB -Wno-pthreads-mem-growth \
+        -o "$dist/producer/producer.js" wasm/host/worker/test/producer.c
+fi
 GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$replay \
     GB_ABI_REPLAY_HOST=$replay_host \
     GB_VARIANT=$variant GB_THREADS=$threads $runner --test wasm/test/*.test.mjs wasm/host/inline/*.test.mjs
