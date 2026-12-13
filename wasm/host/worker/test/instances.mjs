@@ -62,57 +62,87 @@ const TESTS = {
 
   // Build an index from the variant's reference, then align its reads
   // (reordered) against it with `nthreads` on a pool of `poolSize`, and
-  // with one thread on none, each in a Worker posted its load, the index
-  // and the batch at once: each reply, comparable.
+  // with one thread on none: each reply, comparable.
   async align({ variant, poolSize, nthreads }) {
-    const builder = await load(variant, 0);
-    const index = [];
-    try {
-      const request = batch('bowtie2-build', { index_path: '/tmp/sim' }, 1);
-      const { reply } = await builder.worker.ask({ call: { request, payload: await payload(variant, 'reference') } });
-      if (!reply.success) {
-        throw new Error(`bowtie2-build: ${reply.error}`);
-      }
-      for (const path of reply.result.index_files) {
-        const { bytes: file } = await builder.worker.ask({ take: { path } });
-        index.push({ path: path.replace('/tmp/', '/work/'), bytes: file });
-      }
-    } finally {
-      await builder.worker.terminate();
-    }
+    const index = await buildIndex(variant);
     const reads = await payload(variant, 'reads');
-    const wasm = await bytes(`${variant}/gpl_boundary.wasm`);
     const replies = [];
     for (const [threads, pool] of [
       [nthreads, poolSize],
       [1, 0],
     ]) {
-      // Posted together: the Worker runs the call right after the load
-      // (without its event loop turning between), so the pool must be
-      // ready by the time `load` is answered.
-      const worker = startInstance(variant);
-      try {
-        const config = { index_path: '/work/sim', nthreads: threads, reorder: true };
-        const messages = [
-          { load: { family: variant, wasm, poolSize: pool } },
-          ...index.map((file) => ({ put: file })),
-          { call: { request: batch('bowtie2-align', config, 2), payload: reads } },
-        ];
-        for (const message of messages) {
-          worker.post(message);
-        }
-        for (let i = 0; i < messages.length - 1; i++) {
-          await worker.next();
-        }
-        const { reply, outputs } = await worker.next();
-        replies.push(comparable(reply, outputs));
-      } finally {
-        await worker.terminate();
-      }
+      const config = { index_path: '/work/sim', nthreads: threads, reorder: true };
+      replies.push(...(await posted(variant, pool, index, [{ request: batch('bowtie2-align', config, 2), payload: reads }])));
     }
     return { threads: replies[0], one: replies[1] };
   },
+
+  // Run `tool` with `nthreads` on a pool of `poolSize`, `times` times in a
+  // row, posted together: on the variant's reads against an index built
+  // from its reference (bowtie2-align), or on its reference
+  // (bowtie2-build). Each reply, comparable.
+  async again({ variant, poolSize, tool, nthreads, times }) {
+    const align = tool === 'bowtie2-align';
+    const index = align ? await buildIndex(variant) : [];
+    const config = align
+      ? { index_path: '/work/sim', nthreads, reorder: true }
+      : { index_path: '/tmp/again', nthreads };
+    const call = { request: batch(tool, config, 2), payload: await payload(variant, align ? 'reads' : 'reference') };
+    return posted(variant, poolSize, index, Array(times).fill(call));
+  },
 };
+
+// Build an index from the variant's reference in a Worker of its own: its
+// files, under /work/, as `put` takes them.
+async function buildIndex(variant) {
+  const builder = await load(variant, 0);
+  const index = [];
+  try {
+    const request = batch('bowtie2-build', { index_path: '/tmp/sim' }, 1);
+    const { reply } = await builder.worker.ask({ call: { request, payload: await payload(variant, 'reference') } });
+    if (!reply.success) {
+      throw new Error(`bowtie2-build: ${reply.error}`);
+    }
+    for (const path of reply.result.index_files) {
+      const { bytes: file } = await builder.worker.ask({ take: { path } });
+      index.push({ path: path.replace('/tmp/', '/work/'), bytes: file });
+    }
+  } finally {
+    await builder.worker.terminate();
+  }
+  return index;
+}
+
+// Start an instance Worker for `variant` and post it, together, its load
+// (a pool of `poolSize`), the files of `index` and `calls` ({request,
+// payload}): it runs them back to back, its event loop not turning
+// between, so the pool must be ready by the time `load` is answered, and a
+// call's threads back in it before the next call starts its own. Each
+// call's reply, comparable.
+async function posted(variant, poolSize, index, calls) {
+  const worker = startInstance(variant);
+  try {
+    const messages = [
+      { load: { family: variant, wasm: await bytes(`${variant}/gpl_boundary.wasm`), poolSize } },
+      ...index.map((file) => ({ put: file })),
+      ...calls.map((call) => ({ call })),
+    ];
+    for (const message of messages) {
+      worker.post(message);
+    }
+    for (let i = 0; i < 1 + index.length; i++) {
+      await worker.next();
+    }
+    const replies = [];
+    for (let i = 0; i < calls.length; i++) {
+      const { reply, outputs } = await worker.next();
+      replies.push(comparable(reply, outputs));
+    }
+    return replies;
+  } finally {
+    await worker.terminate();
+  }
+}
 
 // An instance Worker kept between calls of a test in the page: started by
 // keep, ended by drop.

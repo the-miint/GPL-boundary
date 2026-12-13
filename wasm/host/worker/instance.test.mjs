@@ -68,6 +68,54 @@ const CHECKS = [
       assert.deepEqual(threads, one);
     },
   },
+  // A run joins its threads, so they are back in the pool when it returns:
+  // the next run, posted with it (the Worker's event loop not turning
+  // between), finds the pool full again.
+  {
+    name: 'again',
+    title: 'bowtie2-align with two threads, twice in a row on a pool of four, aligns the same both times',
+    where: BOTH,
+    skip: modules,
+    options: { variant: threadsVariant, poolSize: 4, tool: 'bowtie2-align', nthreads: 2, times: 2 },
+    check([first, second]) {
+      assert.equal(first.success, true, first.error);
+      assert.ok(first.outputs.length > 0);
+      assert.deepEqual(second, first);
+    },
+  },
+  // A run that needs more threads than the pool has fails, naming the
+  // thread it could not start, with none of its threads left running: the
+  // same run, posted again, fails the same way. Only Chrome holds a pool to
+  // its size; node starts a Worker past it.
+  {
+    name: 'again',
+    title: 'bowtie2-align with two threads on a pool of three fails twice in a row, naming its second aligning thread',
+    where: ['chrome'],
+    skip: modules,
+    options: { variant: threadsVariant, poolSize: 3, tool: 'bowtie2-align', nthreads: 2, times: 2 },
+    check(seen) {
+      assert.equal(seen.length, 2);
+      for (const reply of seen) {
+        assert.equal(reply.success, false);
+        assert.match(reply.error, /could not start alignment thread 2 of 2/);
+      }
+    },
+  },
+  // bowtie2-build at nthreads=3 starts a pool of two threads of its own.
+  {
+    name: 'again',
+    title: 'bowtie2-build with three threads on a pool of one fails twice in a row, naming its second pool thread',
+    where: ['chrome'],
+    skip: modules,
+    options: { variant: threadsVariant, poolSize: 1, tool: 'bowtie2-build', nthreads: 3, times: 2 },
+    check(seen) {
+      assert.equal(seen.length, 2);
+      for (const reply of seen) {
+        assert.equal(reply.success, false);
+        assert.match(reply.error, /could not start index-building pool thread 2 of 2/);
+      }
+    },
+  },
 ];
 
 inNodeAndChrome({

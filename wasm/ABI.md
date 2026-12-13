@@ -57,7 +57,9 @@ its event loop, and a thread started past the pool fails to start (EAGAIN,
 which the tool reports as an error); under node, emscripten starts a Worker
 for it. So a host whose thread blocks while a call runs gives the instance a
 pool for every thread the call starts and waits for `pthreadPoolReady`
-before the first call. In a browser each pool Worker runs the script of the
+before the first call. Every thread a call starts has been joined by the
+time it returns, its Worker back in the pool, so calls run back to back
+need a pool for one call's threads, not for all of theirs. In a browser each pool Worker runs the script of the
 Worker the instance runs in (that Worker's URL), named `em-pthread`, and
 that script, so named, must load the module's loader and do nothing else:
 the loader then runs the pthread (`wasm/host/worker/instance-worker.js` is
