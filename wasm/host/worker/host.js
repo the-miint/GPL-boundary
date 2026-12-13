@@ -27,7 +27,7 @@
   const { onlyKeys, wasmBuffer } = shared;
 
   // PROTOCOL.md, "Versions".
-  const PROTOCOL_VERSION = 1;
+  const HOST_VERSION = 1;
 
   // PROTOCOL.md's tables: byte offsets of the header's and a mailbox's
   // fields, the states, and the failure codes.
@@ -37,7 +37,7 @@
     HEADER: Object.freeze({ magic: 0, version: 4, state: 8, heartbeat: 12, head: 16, failure: 20 }),
     HOST: Object.freeze({ STARTING: 0, READY: 1, FAILED: 2, CLOSED: 3 }),
     // The header's `failure`.
-    HOST_FAILURE: Object.freeze({ START: 1, EXCEPTION: 2, LIST: 3 }),
+    HOST_FAILURE: Object.freeze({ START: 1, EXCEPTION: 2, LIST: 3, ENDED: 4 }),
     // `head` once the host has failed or closed.
     HEAD_CLOSED: 1,
     MAILBOX_SIZE: 128,
@@ -138,18 +138,23 @@
       Atomics.store(words, i, 0);
     }
     Atomics.store(words, LAYOUT.HEADER.magic / 4, LAYOUT.MAGIC);
-    Atomics.store(words, LAYOUT.HEADER.version / 4, PROTOCOL_VERSION);
+    Atomics.store(words, LAYOUT.HEADER.version / 4, HOST_VERSION);
     Atomics.store(words, LAYOUT.HEADER.state / 4, LAYOUT.HOST.STARTING);
   }
 
-  // Fail the host from outside the coordinator, which could not (its script
-  // did not load, or it ended): the coordinator's own failure is its to set.
+  // Fail the host from outside the coordinator once nothing of it runs (it
+  // did not start, or it ended, its instance Workers with it): `failure` 4,
+  // and every mailbox posted is the producer's again. A coordinator that
+  // fails while it runs sets its own failure.
   function failFromOutside(memory, base) {
     const words = new Int32Array(memory.buffer, base, LAYOUT.HEADER_SIZE / 4);
     const state = LAYOUT.HEADER.state / 4;
     for (const from of [LAYOUT.HOST.STARTING, LAYOUT.HOST.READY]) {
+      if (Atomics.load(words, state) !== from) {
+        continue;
+      }
+      Atomics.store(words, LAYOUT.HEADER.failure / 4, LAYOUT.HOST_FAILURE.ENDED);
       if (Atomics.compareExchange(words, state, from, LAYOUT.HOST.FAILED) === from) {
-        Atomics.store(words, LAYOUT.HEADER.failure / 4, LAYOUT.HOST_FAILURE.EXCEPTION);
         Atomics.exchange(words, LAYOUT.HEADER.head / 4, LAYOUT.HEAD_CLOSED);
         Atomics.notify(words, state);
         return;
@@ -157,12 +162,21 @@
     }
   }
 
-  function startCoordinator(script) {
+  // Start the coordinator, and fail the host once it has ended: under node
+  // at its `exit` (its nested Workers are stopped by then), in a browser at
+  // its `error`, which a coordinator that handles its own exceptions fires
+  // only when its script did not load (before it was READY).
+  function startCoordinator(script, fail) {
     if (node) {
       const { Worker } = require('node:worker_threads');
-      return new Worker(script);
+      const worker = new Worker(script);
+      worker.on('error', (error) => globalThis.console?.error(`gpl-boundary Worker host: the coordinator: ${error}`));
+      worker.on('exit', fail);
+      return worker;
     }
-    return new Worker(script);
+    const worker = new Worker(script);
+    worker.addEventListener('error', fail);
+    return worker;
   }
 
   // Start a Worker host (PROTOCOL.md, "Starting"): {memory, base, worker}.
@@ -179,17 +193,17 @@
     const script = resolve('coordinator', coordinator);
     const { memory, base } = regionOf(options.region);
     writeHeader(memory, base);
-    const worker = startCoordinator(script);
     const fail = () => failFromOutside(memory, base);
-    if (node) {
-      worker.on('error', fail);
-      worker.on('exit', fail);
-    } else {
-      worker.addEventListener('error', fail);
+    let worker;
+    try {
+      worker = startCoordinator(script, fail);
+    } catch (error) {
+      fail();
+      throw error;
     }
     worker.postMessage({ start: { families, memory, base } });
     return { memory, base, worker };
   }
 
-  return { PROTOCOL_VERSION, LAYOUT, startWorkerHost };
+  return { HOST_VERSION, LAYOUT, startWorkerHost };
 });

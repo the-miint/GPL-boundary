@@ -48,7 +48,7 @@
   }
 
   const threads = node ? require('node:worker_threads') : null;
-  const { EMPTY, Instance, ModuleFailure, Refusal, mount } = node
+  const { EMPTY, Instance, ModuleFailure, Refusal, loadFactory, mount } = node
     ? require('../instance.js')
     : (importScripts(new URL('../instance.js', self.location.href).href), self.GplBoundaryInstance);
   const loader = node ? threads.workerData?.loader : new URL(self.location.href).searchParams.get('loader');
@@ -56,15 +56,11 @@
   const post = (message) => (node ? threads.parentPort.postMessage(message) : self.postMessage(message));
 
   // The module's factory, from its loader.
-  function factory() {
+  function factory(family) {
     if (typeof loader !== 'string' || loader === '') {
       throw new Error('no loader: name it where the Worker is started');
     }
-    if (node) {
-      return require(loader);
-    }
-    importScripts(loader);
-    return self.createGplBoundary;
+    return loadFactory(family, loader);
   }
 
   let instance = null;
@@ -111,7 +107,7 @@
         throw new Error('load: region: the host\'s WebAssembly.Memory');
       }
       region = memory;
-      instance = new Instance(family, { factory: factory(), wasm }, copies, { poolSize });
+      instance = new Instance(family, { factory: factory(family), wasm }, copies, { poolSize });
       await instance.ready;
       return { loaded: { shared: instance.shared } };
     },

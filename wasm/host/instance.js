@@ -408,9 +408,48 @@
     throw new TypeError(`family ${family}: wasm must be the module's bytes, an ArrayBuffer or a view of one`);
   }
 
+  const node = typeof process === 'object' && typeof process.versions?.node === 'string';
+
+  // The factory a family's loader gives (its createGplBoundary), loaded into
+  // this thread: the loader is a path under node, a URL in a Worker.
+  function loadFactory(family, loader) {
+    let factory;
+    if (node) {
+      factory = require(loader);
+    } else if (typeof importScripts === 'function') {
+      importScripts(loader);
+      factory = globalThis.createGplBoundary;
+    } else {
+      throw new Error(`family ${family}: a loader is loaded in a Worker or under node`);
+    }
+    if (typeof factory !== 'function') {
+      throw new Error(`family ${family}: ${loader} gives no createGplBoundary`);
+    }
+    return factory;
+  }
+
+  // A family module's bytes: `wasm` itself (an ArrayBuffer), or read from
+  // its path (node) or URL.
+  async function moduleBytes(family, wasm) {
+    if (typeof wasm !== 'string') {
+      return wasm;
+    }
+    if (node) {
+      const read = require('node:fs').readFileSync(wasm);
+      return read.buffer.slice(read.byteOffset, read.byteOffset + read.byteLength);
+    }
+    const response = await fetch(wasm);
+    if (!response.ok) {
+      throw new Error(`family ${family}: ${wasm}: HTTP ${response.status}`);
+    }
+    return response.arrayBuffer();
+  }
+
   return {
     ABI_VERSION,
     EXPORTS,
+    loadFactory,
+    moduleBytes,
     EMPTY,
     ModuleFailure,
     Refusal,

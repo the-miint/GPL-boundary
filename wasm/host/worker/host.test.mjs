@@ -18,11 +18,15 @@ const FAILED = 2;
 const CLOSED = 3;
 const OUTSIDE_REGION = 1;
 const HOST_FAILED = 2;
+const HOST_CLOSED = 3;
 const CANCELLED = 4;
-// The header's `failure` for an exception in the coordinator and for a list
-// it could not follow, and its `head` once the host has failed or closed.
+// The header's `failure` for a host that did not start, an exception in the
+// coordinator, a list it could not follow and a coordinator that ended, and
+// its `head` once the host has failed or closed.
+const NOT_STARTED = 1;
 const COORDINATOR_EXCEPTION = 2;
 const BROKEN_LIST = 3;
+const ENDED = 4;
 const HEAD_CLOSED = 1;
 
 function skipFor(names) {
@@ -81,12 +85,12 @@ const CHECKS = [
       assert.deepEqual(Object.keys(reply).sort(), [
         'abi_version',
         'gpl_boundary_version',
-        'protocol_version',
+        'host_version',
         'success',
         'tools',
       ]);
       assert.equal(reply.success, true);
-      assert.equal(reply.protocol_version, 1);
+      assert.equal(reply.host_version, 1);
       assert.equal(reply.abi_version, 1);
       assert.equal(typeof reply.gpl_boundary_version, 'string');
       assert.deepEqual(
@@ -128,8 +132,8 @@ const CHECKS = [
     { needs: ['prodigal'], options: { family: 'prodigal' } },
   ),
 
-  // Distinct fingerprints run on their own instance Workers, at once: every
-  // reply lands in its request's mailbox.
+  // Requests posted at once, batches of several fingerprints among them, are
+  // each answered in the mailbox that posted it.
   ...each(
     'matched',
     'batches of four fingerprints and describes posted at once are each answered in their own mailbox',
@@ -159,8 +163,7 @@ const CHECKS = [
   }),
 
   // The host checks every buffer a mailbox names against the region's size,
-  // without wrapping at 4 GiB, and writes nothing to a mailbox that fails;
-  // the fingerprint's next batch runs.
+  // without wrapping at 4 GiB; the fingerprint's next batch runs.
   ...each(
     'outside',
     'a request, a reply or an output outside the region fails its mailbox, and the next batch runs',
@@ -201,7 +204,7 @@ const CHECKS = [
     assert.deepEqual(Object.keys(reply).sort(), ['batch_id', 'dead', 'error', 'success']);
     assert.equal(reply.success, false);
     assert.equal(reply.dead, true);
-    assert.equal(reply.batch_id, hosts.TRAP_BATCH_ID);
+    assert.equal(reply.batch_id, hosts.TRAP);
     assert.match(reply.error, /the module failed, and its instance is discarded: .*unreachable/);
     matchesOracle(next, expected, 'the next batch');
   }),
@@ -254,15 +257,94 @@ const CHECKS = [
     assert.equal(after.outcome, 'refused', JSON.stringify(after));
   }),
 
-  // close answers what was posted before it first.
-  ...each('close', 'close answers the batch posted before it, closes the header, and refuses later posts', ({ seen, header, after }) => {
-    const [batch, close] = seen;
+  // close answers what was posted before it first; what is posted while it
+  // waits is failed closed, and what is posted after it refused.
+  ...each('close', 'close answers the batch posted before it, fails one posted while it waits, and refuses later posts', ({ seen, header, after }) => {
+    const [batch, close, during] = seen;
     assert.equal(done(batch, 'batch').success, true);
     assert.deepEqual(done(close, 'close'), { success: true });
+    failed(during, HOST_CLOSED, 'posted while the close waited');
     assert.equal(header.state, CLOSED);
     assert.equal(header.head, HEAD_CLOSED);
     assert.equal(after.outcome, 'refused', JSON.stringify(after));
   }),
+
+  ...each('start', 'a family whose module does not compile fails the host as it starts, and refuses posts', (header) => {
+    assert.equal(header.magic, 0x48574247);
+    assert.equal(header.state, FAILED);
+    assert.equal(header.failure, NOT_STARTED);
+    assert.equal(header.head, HEAD_CLOSED);
+  }),
+
+  // A coordinator that ended: under node its exit sets the header FAILED
+  // with failure 4 (nothing of the host runs, so every mailbox is the
+  // producer's again); a browser tells its host nothing, and the header stays
+  // as it was.
+  ...each('ended', 'a coordinator whose Worker is terminated: FAILED 4 under node, the header as it was in a browser', (header, where) => {
+    if (where === 'node') {
+      assert.equal(header.state, FAILED);
+      assert.equal(header.failure, ENDED);
+      assert.equal(header.head, HEAD_CLOSED);
+    } else {
+      assert.equal(header.state, READY);
+      assert.equal(header.failure, 0);
+    }
+  }),
+
+  // As the inline host: an instance that fails as it is asked a fingerprint
+  // is replaced and the new one asked, whose failure is the batch's; the
+  // family's next batch runs on yet another.
+  ...each('control', 'a fingerprint two instances trap on answers its batch dead, and the next batch runs', ({ seen, expected }) => {
+    const [trapped, next] = seen;
+    const reply = done(trapped, 'trapped');
+    assert.deepEqual(Object.keys(reply).sort(), ['batch_id', 'dead', 'error', 'success']);
+    assert.equal(reply.batch_id, 1);
+    assert.equal(reply.dead, true);
+    assert.match(reply.error, /the module failed, and its instance is discarded: .*unreachable/);
+    matchesOracle(next, expected, 'the next batch');
+  }),
+
+  // An exception while the coordinator handles a list fails the host, and
+  // with it the mailboxes after it on the list, which it had not reached.
+  {
+    name: 'midlist',
+    title: 'js producer: an exception in the middle of a list fails the host and every mailbox on it',
+    where: ['node'],
+    skip: skipFor(['fasttree']),
+    options: { producer: 'js', threads: threadsVariant },
+    check({ seen, header }) {
+      for (const [i, result] of seen.entries()) {
+        failed(result, HOST_FAILED, `mailbox ${i}`);
+      }
+      assert.equal(header.state, FAILED);
+      assert.equal(header.failure, COORDINATOR_EXCEPTION);
+    },
+  },
+
+  // startWorkerHost checks its options before it writes anything.
+  {
+    name: 'refusals',
+    title: 'startWorkerHost refuses options of the wrong type, naming them',
+    where: BOTH,
+    skip: skipFor(['fasttree']),
+    check(seen, where) {
+      const expected = [
+        /^TypeError: options: \{families, coordinator, region\}/,
+        /^TypeError: options: unknown key "extra"/,
+        /^TypeError: families: an object naming each family module/,
+        /^TypeError: family fasttree: unknown key "factory"/,
+        /^TypeError: family fasttree: loader: a URL/,
+        /^TypeError: family fasttree: wasm must be the module's bytes/,
+        /^TypeError: region: unknown key "size"/,
+        /^TypeError: region: memory: a shared WebAssembly.Memory/,
+        /^TypeError: region: base: a multiple of 64/,
+        /^TypeError: region: base: the header's 64 bytes at 65536 are past the memory's end/,
+        ...(where === 'chrome' ? [/^TypeError: coordinator: a URL/] : []),
+      ];
+      assert.equal(seen.length, expected.length, JSON.stringify(seen));
+      seen.forEach(({ what, threw }, i) => assert.match(threw ?? 'accepted', expected[i], what));
+    },
+  },
 
   ...each('grown', 'a mailbox past the size the region had when the host started is served', ({ growth, seen, expected }) => {
     assert.ok(growth.after > growth.before, JSON.stringify(growth));

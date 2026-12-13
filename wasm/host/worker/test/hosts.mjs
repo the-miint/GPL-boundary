@@ -11,10 +11,13 @@ const { fileURLToPath } = node ? await import('node:url') : {};
 const SCRIPT = new URL('./producer-worker.js', import.meta.url);
 const TRAP_LOADER = new URL('./trap-loader.js', import.meta.url);
 const COORDINATOR = new URL('../coordinator.js', import.meta.url);
-// A coordinator without Atomics.waitAsync (node only).
+// A coordinator without Atomics.waitAsync, and one whose second instance
+// Worker cannot start (node only).
 const FALLBACK = new URL('./fallback-coordinator.js', import.meta.url);
-// The batch_id an instance started by the trap loader traps on.
-export const TRAP_BATCH_ID = 0xdead;
+const THROWING = new URL('./throwing-coordinator.js', import.meta.url);
+// The batch_id, and the config seed, an instance started by the trap loader
+// traps on (as a batch, as a fingerprint).
+export const TRAP = 0xdead;
 
 const file = (url) => (node ? fileURLToPath(url) : url.href);
 
@@ -58,12 +61,18 @@ function oracle(family, request, input) {
   };
 }
 
-// Run `steps` in a producer Worker whose host serves `names`; each step's
-// results.
-async function drive({ producer, threads }, names, steps, { coordinator = COORDINATOR } = {}) {
+// Run `steps` in a producer Worker whose host serves `names` (or the
+// families `entries`); each step's results. With `waitReady` false the steps
+// start while the host is STARTING.
+async function drive(
+  { producer, threads },
+  names,
+  steps,
+  { coordinator = COORDINATOR, entries = null, waitReady = true } = {},
+) {
   const worker = startProducer(producer, threads);
   try {
-    const run = { producer, families: await families(names), steps };
+    const run = { producer, families: entries ?? (await families(names)), steps, waitReady };
     if (!node || coordinator !== COORDINATOR) {
       run.coordinator = file(coordinator);
     }
@@ -172,8 +181,65 @@ const CASES = {
       payload: input,
       ...(i > 0 && { after: i - 1 }),
     }));
-    const [ended] = await drive(options, ['fasttree'], [{ jobs, threads: 4 }]);
+    const [ended] = await drive(options, ['fasttree'], [{ jobs, threads: 4, chain: true }]);
     return ended.map(({ outcome, order }) => ({ outcome, order }));
+  },
+
+  // The coordinator's Worker terminated by the producer: the header after.
+  async ended(options) {
+    const [header] = await drive(options, ['fasttree'], [{ terminate: {} }]);
+    return header;
+  },
+
+  // A family whose module does not compile: the header once it has left
+  // STARTING.
+  async start(options) {
+    const loader = 'fasttree/gpl-boundary.js';
+    const entries = {
+      fasttree: { loader: node ? assetPath(loader) : asset(loader), wasm: new Uint8Array([0, 0x61, 0x73, 0x6d, 1]).buffer },
+    };
+    const [header] = await drive(options, [], [{ settled: {} }], { entries, waitReady: false });
+    return header;
+  },
+
+  // A batch whose fingerprint the family's own instance traps on, and so
+  // does the new one asked; then a batch of another fingerprint.
+  async control(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, expected] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(1, { ...TREE, seed: TRAP }), payload: input },
+          { request: fasttreeBatch(2), payload: input, after: 0 },
+        ],
+      },
+      oracle('fasttree', fasttreeBatch(2), input),
+    ]);
+    return { seen: ended.map((result) => seen(result)), expected: fromOracle(expected) };
+  },
+
+  // Three mailboxes pushed as one list to a coordinator whose second
+  // instance Worker cannot start: the second's handling throws, with the
+  // third after it on the list; the header after.
+  async midlist(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, header] = await drive(
+      options,
+      ['fasttree'],
+      [
+        {
+          jobs: [
+            { request: fasttreeBatch(1, { ...TREE, seed: 1 }), payload: input },
+            { request: fasttreeBatch(2, { ...TREE, seed: 2 }), payload: input },
+            { request: { describe: { tool: 'fasttree' } } },
+          ],
+          chain: true,
+        },
+        { header: { waitMs: 0 } },
+      ],
+      { coordinator: THROWING },
+    );
+    return { seen: ended.map((result) => seen(result)), header };
   },
 
   // A request, a reply and an output named outside the region, then a batch
@@ -220,7 +286,7 @@ const CASES = {
     const [ended, expected] = await drive(options, ['fasttree'], [
       {
         jobs: [
-          { request: fasttreeBatch(TRAP_BATCH_ID), payload: input },
+          { request: fasttreeBatch(TRAP), payload: input },
           { request: fasttreeBatch(5), payload: input, after: 0 },
         ],
       },
@@ -273,7 +339,8 @@ const CASES = {
     return { held: seen(held), header, after: seen(after) };
   },
 
-  // A batch, and a close posted after it; the header after; a request after.
+  // A batch, a close posted after it, and a batch posted while the close
+  // waits for the first; the header after; a request after.
   async close(options) {
     const input = await payload('fasttree', 'alignment');
     const [ended, header, [after]] = await drive(options, ['fasttree'], [
@@ -281,8 +348,9 @@ const CASES = {
         jobs: [
           { request: fasttreeBatch(1), payload: input },
           { request: { close: {} }, after: 0 },
+          { request: fasttreeBatch(2), payload: input, after: 1 },
         ],
-        threads: 2,
+        threads: 3,
       },
       { header: { waitMs: 0 } },
       { jobs: [{ request: { init: {} } }] },
@@ -316,7 +384,26 @@ const CASES = {
   },
 };
 
+// What startWorkerHost throws, in a producer Worker, for options it
+// refuses.
+export async function refusals() {
+  const worker = startProducer('js');
+  try {
+    const message = { families: await families(['fasttree']) };
+    if (!node) {
+      message.coordinator = COORDINATOR.href;
+    }
+    const { results } = await worker.ask({ refusals: message });
+    return results;
+  } finally {
+    await worker.terminate();
+  }
+}
+
 export async function run(name, options = {}) {
+  if (name === 'refusals') {
+    return refusals();
+  }
   const test = CASES[name];
   if (test === undefined) {
     throw new Error(`no case ${JSON.stringify(name)}`);

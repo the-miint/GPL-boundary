@@ -14,10 +14,19 @@
 //     workerData's `loader`.
 // A classic script, run as a browser Worker or a node worker_threads Worker.
 //
-// Message: {run: {producer, families, coordinator, cWasm, steps}} →
-// {results}, one per step, or {error}. Steps:
-//   {jobs, threads}: post the jobs (the c producer on `threads` pthreads,
-//     the js one all at once) and report how each ended
+// Messages, each answered by {results} or {error}:
+//   {run: {producer, families, coordinator, cWasm, waitReady, steps}}: start a
+//     host, wait for READY (unless `waitReady` is false), and run the steps:
+//     one result each
+//   {refusals: {families, coordinator}}: what startWorkerHost throws for each
+//     of a list of options it refuses
+// Steps:
+//   {jobs, threads, chain}: post the jobs (the c producer on `threads`
+//     pthreads, the js one all at once: with `chain`, linked and pushed in
+//     one compare-exchange, so the coordinator takes them as one list) and
+//     report how each ended
+//   {settled: {}}: the header, once it is no longer STARTING
+//   {terminate: {}}: terminate the coordinator's Worker: the header after
 //   {header: {waitMs}}: the header, then its state and heartbeat waitMs later
 //   {grow: {bytes}}: grow the region; later jobs' mailboxes lie past its
 //     size before
@@ -50,7 +59,7 @@
   if (!node) {
     importScripts(here('../../instance.js'), here('../host.js'));
   }
-  const { Instance } = node ? require('../../instance.js') : self.GplBoundaryInstance;
+  const { Instance, loadFactory, moduleBytes } = node ? require('../../instance.js') : self.GplBoundaryInstance;
   const { startWorkerHost } = node ? require('../host.js') : self.GplBoundaryWorkerHost;
   const cLoader = node ? threads.workerData?.loader : new URL(self.location.href).searchParams.get('loader');
 
@@ -170,7 +179,7 @@
 
   // The js producer: post every job, then answer each as the host moves it,
   // blocking in Atomics.wait while none has moved.
-  function runJs(host, region, jobs) {
+  function runJs(host, region, jobs, chain = false) {
     const word = (at, field) => Atomics.load(region.words, (at + field) >>> 2) >>> 0;
     const store = (at, field, value) => {
       region.words[(at + field) >>> 2] = value;
@@ -221,17 +230,39 @@
       store(live.at, MAILBOX.payload, payload.length > 0 ? region.copyIn(payload) : 0);
       store(live.at, MAILBOX.payloadLength, payload.length);
       Atomics.store(region.words, (live.at + MAILBOX.state) >>> 2, POSTED);
-      if (!push(live.at, live.mode)) {
-        Atomics.store(region.words, (live.at + MAILBOX.state) >>> 2, FREE);
-        live.result = { outcome: 'refused' };
-        return live;
-      }
       live.state = POSTED;
-      if (live.mode === 'cancel-posted') {
-        live.state = cancel(live, POSTED);
-      }
       return live;
     });
+    const refuse = (live) => {
+      Atomics.store(region.words, (live.at + MAILBOX.state) >>> 2, FREE);
+      live.result = { outcome: 'refused' };
+    };
+    if (chain) {
+      // Each mailbox's `next` the one before it, the first's the old head.
+      for (;;) {
+        const old = Atomics.load(region.words, head) >>> 0;
+        if (old === HEAD_CLOSED) {
+          lives.forEach(refuse);
+          break;
+        }
+        lives.forEach((live, i) => store(live.at, MAILBOX.next, i === 0 ? old : lives[i - 1].at));
+        const last = lives[lives.length - 1].at;
+        if (Atomics.compareExchange(region.words, head, old, last) >>> 0 === old) {
+          Atomics.notify(region.words, head);
+          break;
+        }
+      }
+    }
+    for (const live of lives) {
+      if (live.result !== null) {
+        continue;
+      }
+      if (!chain && !push(live.at, live.mode)) {
+        refuse(live);
+      } else if (live.mode === 'cancel-posted') {
+        live.state = cancel(live, POSTED);
+      }
+    }
 
     // Act on a job's state: true if it moved on.
     const act = (live) => {
@@ -470,31 +501,12 @@
     }
   }
 
-  // Each loader's factory, by its URL (path under node).
-  function factory(loader) {
-    if (node) {
-      return require(loader);
-    }
-    importScripts(loader);
-    return self.createGplBoundary;
-  }
-
-  async function wasmBytes(wasm) {
-    if (typeof wasm !== 'string') {
-      return wasm;
-    }
-    if (node) {
-      const read = require('node:fs').readFileSync(wasm);
-      return read.buffer.slice(read.byteOffset, read.byteOffset + read.byteLength);
-    }
-    return (await fetch(wasm)).arrayBuffer();
-  }
-
   // The module's reply to `request` on an instance in this Worker, with its
   // outputs' bytes.
   async function oracle({ loader, wasm, request, payload }) {
     const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
-    const instance = new Instance('oracle', { factory: factory(loader), wasm: await wasmBytes(wasm) }, copies);
+    const entry = { factory: loadFactory('oracle', loader), wasm: await moduleBytes('oracle', wasm) };
+    const instance = new Instance('oracle', entry, copies);
     return instance.call(request, new Uint8Array(payload ?? 0), (reply) => ({
       reply,
       outputs: (reply.outputs ?? []).map(({ ptr, size }) => {
@@ -539,7 +551,57 @@
     }
   }
 
-  async function run({ producer, families, coordinator, cWasm, steps }) {
+  // Wait, without blocking, for the header to leave STARTING: the header.
+  async function settled(memory, base) {
+    const words = new Int32Array(memory.buffer);
+    const state = (base + HEADER.state) >>> 2;
+    const deadline = now() + READY_TIMEOUT_MS;
+    while (Atomics.load(words, state) === STARTING) {
+      if (now() > deadline) {
+        throw new Error(`the host did not leave STARTING in ${READY_TIMEOUT_MS} ms`);
+      }
+      const { async, value } = Atomics.waitAsync(words, state, STARTING, 100);
+      if (async) {
+        await value;
+      }
+    }
+    return headerWords(memory, base);
+  }
+
+  // What startWorkerHost throws for each of a list of options it refuses
+  // (null for one it took).
+  function refusals({ families, coordinator }) {
+    const shared = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+    const unshared = new WebAssembly.Memory({ initial: 1 });
+    const [name] = Object.keys(families);
+    const entry = families[name];
+    const family = (changed) => ({ [name]: { ...entry, ...changed } });
+    const cases = [
+      ['options that are not an object', null],
+      ['an unknown option', { families, coordinator, extra: 1 }],
+      ['no families', { families: {}, coordinator }],
+      ['a family with an unknown key', { families: { [name]: { ...entry, factory: 1 } }, coordinator }],
+      ['a loader that is not a string', { families: family({ loader: 7 }), coordinator }],
+      ['module bytes that are neither a URL nor bytes', { families: family({ wasm: 7 }), coordinator }],
+      ['a region with an unknown key', { families, coordinator, region: { memory: shared, base: 0, size: 64 } }],
+      ['a region whose memory is not shared', { families, coordinator, region: { memory: unshared, base: 0 } }],
+      ['a base that is not a multiple of 64', { families, coordinator, region: { memory: shared, base: 32 } }],
+      ['a base whose header is past the memory', { families, coordinator, region: { memory: shared, base: 65536 } }],
+    ];
+    if (!node) {
+      cases.push(['no coordinator, in a browser', { families }]);
+    }
+    return cases.map(([what, options]) => {
+      try {
+        startWorkerHost(options);
+        return { what, threw: null };
+      } catch (error) {
+        return { what, threw: `${error.constructor.name}: ${error.message}` };
+      }
+    });
+  }
+
+  async function run({ producer, families, coordinator, cWasm, waitReady = true, steps }) {
     let c = null;
     let host;
     if (producer === 'c') {
@@ -551,7 +613,9 @@
     } else {
       host = startWorkerHost({ families, coordinator });
     }
-    await ready(host.memory, host.base);
+    if (waitReady) {
+      await ready(host.memory, host.base);
+    }
     const region = new Region(host.memory, host.base);
     // Where the c producer's next mailboxes go once the region has grown.
     let grownMailboxes = null;
@@ -562,7 +626,7 @@
         if (c !== null) {
           ended = await c.run(host, step.jobs, step.threads ?? 1, grownMailboxes);
         } else {
-          ended = runJs(host, region, step.jobs);
+          ended = runJs(host, region, step.jobs, step.chain === true);
           region.reset();
         }
         results.push(ended);
@@ -590,6 +654,14 @@
           region.top = before;
         }
         results.push({ before, after: host.memory.buffer.byteLength });
+      } else if (step.settled) {
+        results.push(await settled(host.memory, host.base));
+      } else if (step.terminate) {
+        // Under node the promise settles once the Worker has stopped and its
+        // exit has been handled; a browser gives no such signal.
+        await host.worker.terminate();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        results.push(headerWords(host.memory, host.base));
       } else if (step.oracle) {
         results.push(await oracle(step.oracle));
       } else {
@@ -601,10 +673,13 @@
 
   async function handle(message) {
     try {
-      if (message?.run === undefined) {
+      if (message?.run !== undefined) {
+        post({ results: await run(message.run) });
+      } else if (message?.refusals !== undefined) {
+        post({ results: refusals(message.refusals) });
+      } else {
         throw new Error(`not a message: ${JSON.stringify(Object.keys(message ?? {}))}`);
       }
-      post({ results: await run(message.run) });
     } catch (error) {
       post({ error: error?.stack ?? String(error) });
     }

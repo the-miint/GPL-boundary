@@ -18,10 +18,10 @@
   if (!node) {
     importScripts(here('../instance.js'), here('host.js'));
   }
-  const { ABI_VERSION, Instance, Refusal, refusal, unknownTool, copyOf } = node
+  const { ABI_VERSION, Instance, Refusal, refusal, unknownTool, copyOf, loadFactory, moduleBytes } = node
     ? require('../instance.js')
     : self.GplBoundaryInstance;
-  const { LAYOUT, PROTOCOL_VERSION } = node ? require('./host.js') : self.GplBoundaryWorkerHost;
+  const { LAYOUT, HOST_VERSION } = node ? require('./host.js') : self.GplBoundaryWorkerHost;
   const { HEADER, HOST, HOST_FAILURE, MAILBOX, STATE, FAILURE } = LAYOUT;
   const INSTANCE_WORKER = here('instance-worker.js');
   // How long the fallback wait (without Atomics.waitAsync) blocks before it
@@ -169,8 +169,15 @@
       failHost(HOST_FAILURE.LIST, `a mailbox list the host could not follow, from ${top}`, found);
       return;
     }
-    for (const at of found) {
-      receive(at);
+    for (let i = 0; i < found.length; i++) {
+      try {
+        receive(found[i]);
+      } catch (error) {
+        // The mailboxes after it are off the list: the host's failure
+        // answers them.
+        failHost(HOST_FAILURE.EXCEPTION, `an exception in the coordinator: ${error?.stack ?? error}`, found.slice(i));
+        return;
+      }
       if (hostState !== HOST.READY) {
         return;
       }
@@ -405,22 +412,35 @@
   }
 
   // The fingerprint of `tool` with `config`, asked of the family's own
-  // instance: the module's reply, or a refusal.
-  function fingerprintOf(name, tool, config) {
+  // instance: the module's reply, or a refusal (with `echo`). An instance
+  // that fails as it is asked is dropped (none of its exports is called
+  // again) and a new one asked, whose answer is the batch's whatever it is,
+  // as the inline host's: its failure is answered dead.
+  function fingerprintOf(name, tool, config, echo) {
     const family = families.get(name);
-    try {
-      return family.control.ask({ fingerprint: { tool, config } });
-    } catch (error) {
-      if (family.control.failed) {
+    for (let attempt = 0; ; attempt++) {
+      if (family.control === null) {
         try {
           family.control = control(name, family);
-        } catch (startError) {
-          globalThis.console?.error(`gpl-boundary Worker host: family ${name}: ${startError.message}`);
+        } catch (error) {
+          return refusal(`family ${name}: an instance did not start: ${error.message}`, echo);
         }
       }
-      return refusal(
-        error instanceof Refusal ? error.message : `family ${name}: the module failed as it was asked a fingerprint: ${error.message}`,
-      );
+      const asked = family.control;
+      try {
+        return asked.ask({ fingerprint: { tool, config } });
+      } catch (error) {
+        if (!asked.failed) {
+          if (error instanceof Refusal) {
+            return refusal(error.message, echo);
+          }
+          throw error;
+        }
+        family.control = null;
+        if (attempt > 0) {
+          return { success: false, error: `the module failed, and its instance is discarded: ${error.message}`, ...echo, dead: true };
+        }
+      }
     }
   }
 
@@ -430,7 +450,7 @@
       answer(entry, unknownTool(tool, entry.echo));
       return;
     }
-    const fingerprint = fingerprintOf(family, tool, config);
+    const fingerprint = fingerprintOf(family, tool, config, entry.echo);
     if (!fingerprint.success) {
       answer(entry, { ...fingerprint, ...entry.echo });
       return;
@@ -686,36 +706,6 @@
     }
   }
 
-  // The family's factory, from its loader.
-  function factoryOf(name, loader) {
-    let factory;
-    if (node) {
-      factory = require(loader);
-    } else {
-      importScripts(loader);
-      factory = self.createGplBoundary;
-    }
-    if (typeof factory !== 'function') {
-      throw new Error(`family ${name}: ${loader} gives no createGplBoundary`);
-    }
-    return factory;
-  }
-
-  async function wasmOf(name, wasm) {
-    if (typeof wasm !== 'string') {
-      return wasm;
-    }
-    if (node) {
-      const read = require('node:fs').readFileSync(wasm);
-      return read.buffer.slice(read.byteOffset, read.byteOffset + read.byteLength);
-    }
-    const response = await fetch(wasm);
-    if (!response.ok) {
-      throw new Error(`family ${name}: ${wasm}: HTTP ${response.status}`);
-    }
-    return response.arrayBuffer();
-  }
-
   // The instance of a family that answers init, describe and fingerprints:
   // with no pool, so the module built with threads starts here too.
   function control(name, family) {
@@ -730,7 +720,7 @@
       const tools = [];
       let version;
       for (const [name, { loader, wasm }] of Object.entries(entries)) {
-        const family = { loader, wasm: await wasmOf(name, wasm) };
+        const family = { loader, wasm: await moduleBytes(name, wasm) };
         // Compiled here for its error: a module that does not compile fails
         // to start, and the start's error reaches only the factory's
         // promise.
@@ -739,7 +729,7 @@
         } catch (error) {
           throw new Error(`family ${name}: ${error.message}`);
         }
-        family.factory = factoryOf(name, loader);
+        family.factory = loadFactory(name, loader);
         family.control = control(name, family);
         families.set(name, family);
         const init = family.control.ask({ init: {} });
@@ -767,7 +757,7 @@
       tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       initReply = {
         success: true,
-        protocol_version: PROTOCOL_VERSION,
+        host_version: HOST_VERSION,
         abi_version: ABI_VERSION,
         gpl_boundary_version: version,
         tools,

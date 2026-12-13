@@ -17,13 +17,13 @@ Worker whose own memory is not shared.
 
 ## Versions
 
-`PROTOCOL_VERSION` is 1. The header carries it, and `init` reports it as
-`protocol_version`, beside the module ABI's `abi_version`. It is bumped on
-any change to the header, a mailbox, a state or its transitions, a failure
-code, a request or a field of its reply, an option of `startWorkerHost`, or
-a rule below. The fields a tool fills (a description, a batch's `result` and
-outputs) are the tool's, versioned by its `describe_version` and
-`schema_version`.
+`HOST_VERSION` is 1. The header carries it as `version`, and `init` reports
+it as `host_version` (the inline host's name for its own), beside the module
+ABI's `abi_version`. It is bumped on any change to the header, a mailbox, a
+state or its transitions, a failure code, a request or a field of its reply,
+an option of `startWorkerHost`, or a rule below. The fields a tool fills (a
+description, a batch's `result` and outputs) are the tool's, versioned by
+its `describe_version` and `schema_version`.
 
 ## Starting
 
@@ -32,8 +32,8 @@ share): under CommonJS it requires it, and is the module's exports;
 otherwise `../instance.js` is loaded first (it sets
 `globalThis.GplBoundaryInstance`), then `host.js`, which sets
 `globalThis.GplBoundaryWorkerHost`. Either way the host holds
-`PROTOCOL_VERSION`, `startWorkerHost`, and `LAYOUT`, this document's tables
-as constants (the coordinator reads them there).
+`HOST_VERSION`, `startWorkerHost`, and `LAYOUT`, this document's tables as
+constants (the coordinator reads them there).
 
 ```js
 const { memory, base, worker } = startWorkerHost({
@@ -62,28 +62,42 @@ const { memory, base, worker } = startWorkerHost({
   host creates a shared memory of one page that can grow to 65536, with the
   header at offset 0; the rest of it is the producer's.
 
-`startWorkerHost` is synchronous. It checks the options (it throws a
-`TypeError` for an option of the wrong type or an unknown key), writes the
-header, with the state STARTING, starts the coordinator, and returns the
-memory, the header's offset in it and the coordinator's `Worker`. The
-coordinator compiles and starts an instance of each family, sends it `init`
-and a `describe` of each tool, keeps those instances (with no pool of
-threads) to answer `init`, `describe` and fingerprints, and sets the state
-READY. A family that does not load, a module that does not start or speaks
-another ABI, an `init` or `describe` that fails, families of different
-gpl-boundary versions and a tool in two families set it FAILED instead (the
-reason goes to `console.error`).
+`startWorkerHost` is synchronous. It checks the options, and throws a
+`TypeError` for an option of the wrong type or with an unknown key, no
+families, a `wasm` that is neither a URL nor bytes, a `memory` that is not
+shared, and a `base` that is not a multiple of 64 or whose header is past
+the memory's end. Then it writes the header, with the state STARTING,
+starts the coordinator, and returns the memory, the header's offset in it
+and the coordinator's `Worker`. (A coordinator that cannot be started sets
+the header FAILED with `failure` 4, and the call throws.) Terminating that
+`Worker` ends the host at once, its instance Workers with it (under node the
+header is then set FAILED with `failure` 4; in a browser it is left as it
+was): it is for a caller done with the host, which posts nothing more and
+treats every mailbox it posted as its own once the Worker has stopped;
+`close` is the way to end the host otherwise.
 
-**A Worker starts only once the thread that created it returns to its event
-loop** (in Chrome; node starts it at once). The coordinator is the thread's
-that called `startWorkerHost`: until that thread's loop has turned, the
-state stays STARTING. A producer waits for READY before its first post. A
-producer on another thread can block for it; one on the thread that started
-the host waits for it asynchronously (`Atomics.waitAsync`), or, when it
-must block, fails at once if its thread has not returned to its loop since
-the call (blocking would wait out its timeout: the host cannot start while
-it blocks). The coordinator lives as long as that thread: a C or C++
-producer starts the host from its main runtime thread.
+The coordinator compiles and starts an instance of each family, sends it
+`init` and a `describe` of each tool, keeps those instances (with no pool of
+threads) to answer `init`, `describe` and fingerprints, and sets the state
+READY. A family that does not load, a module that does not compile, does
+not start or speaks another ABI, an `init` or `describe` that fails,
+families of different gpl-boundary versions and a tool in two families set
+it FAILED instead, with `failure` 1 (the reason goes to `console.error`).
+
+A producer reads the header before its first post: `magic` and `version`
+equal to the ones it implements (it refuses any other), and a `state` of
+READY. It waits for READY with a timeout of its own: the start compiles
+every family's module, so allow it tens of seconds. **A Worker starts only
+once the thread that created it returns to its event loop** (in Chrome; node
+starts it at once). The coordinator is the thread's that called
+`startWorkerHost`: until that thread's loop has turned, the state stays
+STARTING. A producer on another thread can block for READY; one on the
+thread that started the host waits for it asynchronously
+(`Atomics.waitAsync`), or, when it must block, fails at once if its thread
+has not returned to its loop since the call (blocking would wait out its
+timeout: the host cannot start while it blocks). The coordinator lives as
+long as that thread: a C or C++ producer starts the host from its main
+runtime thread.
 
 ## The region
 
@@ -102,6 +116,7 @@ Words are 32-bit unsigned, little-endian, at offsets that are multiples of
 `emscripten_futex_wait` and `emscripten_futex_wake`); it is read and written
 only with atomic operations. Other fields are written before the atomic
 operation that hands them over and read after the one that receives them.
+Reserved bytes are 0.
 
 ### The header
 
@@ -110,12 +125,12 @@ operation that hands them over and read after the one that receives them.
 | Offset | Field | |
 |---|---|---|
 | 0 | `magic` | `0x48574247`: the bytes `GBWH` |
-| 4 | `version` | `PROTOCOL_VERSION` |
+| 4 | `version` | `HOST_VERSION` |
 | 8 | `state` | futex word: 0 STARTING, 1 READY, 2 FAILED, 3 CLOSED |
 | 12 | `heartbeat` | counted up by the coordinator (see "Liveness") |
 | 16 | `head` | futex word: the mailbox posted last, 0 for none, 1 once the host has failed or closed |
-| 20 | `failure` | when FAILED: 1 a family did not load, 2 an exception in the coordinator, 3 a mailbox list the host could not follow |
-| 24 | reserved | 40 bytes, 0 |
+| 20 | `failure` | when FAILED: why (see "Failures"), written before `state` |
+| 24 | reserved | 40 bytes |
 
 ### A mailbox
 
@@ -125,7 +140,7 @@ and reused as it likes once it is the producer's again (see "States").
 | Offset | Field | Written by |
 |---|---|---|
 | 0 | `state` | futex word (see "States") |
-| 4 | `next` | the producer, as it posts (see "Posting") |
+| 4 | `next` | the producer, as it pushes it (see "Posting") |
 | 8 | `request` | the producer: the request's offset, its JSON in UTF-8 |
 | 12 | `request_length` | the producer |
 | 16 | `payload` | the producer: the payload's offset (a batch's input) |
@@ -152,17 +167,19 @@ and reused as it likes once it is the producer's again (see "States").
 
 A request runs POSTED → SIZED → BUFFERED → DONE: the producer posts it; the
 host runs it and sizes the reply and the outputs; the producer allocates
-room for them; the host writes them. A transition out of a state the other
-side can also leave (POSTED, SIZED, BUFFERED) is a compare-exchange from that
-state; one that finds another has happened first: the other side's. The
-producer stores POSTED (the mailbox is its own) and compare-exchanges
-BUFFERED and CANCELLED; the host compare-exchanges the rest. After each
-transition the host notifies the mailbox's `state`; the producer waits on
-it, looping on the state it reads.
+room for them; the host writes them. Both sides can leave POSTED and SIZED,
+so a transition out of them is a compare-exchange from that state; one that
+finds the state changed has lost to the other side, and goes on from the
+state it found. The producer stores POSTED (the mailbox is its own) and
+compare-exchanges to BUFFERED and CANCELLED; the host compare-exchanges the
+rest. After each transition the host notifies the mailbox's `state`. The
+producer waits on it, looping on the state it reads, with a timeout: between
+waits it reads the header's `state` too (see "Failures"), since a host that
+fails or ends may leave a mailbox unanswered and its `state` unnotified.
 
 - **Posting.** The producer writes the request (and the payload), sets
   `request`, `request_length`, `payload`, `payload_length`, stores POSTED in
-  `state`, then pushes the mailbox (below).
+  `state`, then pushes the mailbox (see "Posting").
 - **Sized.** The producer reads `reply_length`, `output_count` and each
   output's `size`, allocates a buffer for the reply and one for each output
   (an output of size 0 still has an offset, inside the region), writes their
@@ -174,22 +191,25 @@ it, looping on the state it reads.
 - **Cancelling.** A producer that cannot allocate, or gives up (see
   "Liveness"), compare-exchanges POSTED or SIZED to CANCELLED. From SIZED it
   pushes the mailbox; from POSTED it does not (the mailbox may still be on
-  the list). The host frees what it holds for the request, writes nothing
-  more to its buffers, and sets FAILED with `failure` 4. A request already
+  the list), and the host sees the cancel when it next looks at the
+  mailbox. The host frees what it holds for the request, writes nothing more
+  to its buffers, and sets FAILED with `failure` 4. A request already
   running in an instance runs on, and the host sets FAILED when it ends: a
   cancel releases a mailbox, it does not stop a run.
 
 ### Posting
 
-Producers post on a list: `head` holds the mailbox posted last, and each
-mailbox's `next` the one posted before it (0 at the end). To push a mailbox,
+Producers post on a list: `head` holds the mailbox pushed last, and each
+mailbox's `next` the one pushed before it (0 at the end). To push a mailbox,
 a producer loads `head`; if it is 1, the host has failed or closed (the
-header's `state` says which), the push is refused and the mailbox is the
-producer's again (the host never saw it); otherwise it stores that value in the mailbox's `next`,
-compare-exchanges `head` from it to the mailbox's offset (and loads again
-if `head` changed meanwhile), then notifies `head`. A producer pushes a
-mailbox when it posts it and when it moves it out of SIZED; at both times
-the mailbox is not on the list.
+header's `state` says which) and the push is refused; otherwise it stores
+that value in the mailbox's `next`, compare-exchanges `head` from it to the
+mailbox's offset (and loads again if `head` changed meanwhile), then
+notifies `head`. A producer pushes a mailbox when it posts it and when it
+moves it out of SIZED; at both times the mailbox is not on the list. A
+refused push when it posts leaves the mailbox the producer's (the host never
+saw it); a refused push out of SIZED leaves it the host's, which sets it
+FAILED (see "Failures").
 
 The coordinator takes the whole list at once (it exchanges `head` with 0),
 follows it, and handles the mailboxes in the order they were pushed. It
@@ -199,17 +219,19 @@ to a mailbox, fails the host (`failure` 3).
 
 ## Liveness
 
-The coordinator counts `heartbeat` up at least every 100 ms while it is
-READY. A producer waiting on a mailbox may give up once `heartbeat` has not
-changed for 10 seconds (it allows for a coordinator busy with a long copy):
-it cancels the mailbox. If the host never answers the cancel, the mailbox
-and its buffers stay the host's: the producer never reuses them.
+While it is READY the coordinator counts `heartbeat` up each time it looks
+for mailboxes: as each is pushed, and every 100 ms when none is. A producer
+waiting on a mailbox may give up once `heartbeat` has not changed for 10
+seconds (it allows for a machine busy enough to hold the coordinator up): it
+cancels the mailbox. If the host never answers the cancel, the mailbox and
+its buffers stay the host's: the producer never reuses them.
 
 ## Failures
 
 A mailbox the host cannot answer with a reply is set FAILED, with a code in
-`failure`; it and every buffer it names are the producer's again, and the
-host wrote nothing to them but under `failure` 6.
+`failure`; it and every buffer it names are the producer's again. The
+buffers hold no reply to read: under `failure` 2 or 6 the host may have
+written part of one.
 
 | `failure` | Cause |
 |---|---|
@@ -218,14 +240,25 @@ host wrote nothing to them but under `failure` 6.
 | 3 | the host closed, or was closing when the mailbox was taken (see `close`) |
 | 4 | the producer cancelled it |
 | 5 | the reply has more outputs than a mailbox holds |
-| 6 | the instance failed as it gave up the outputs (the reply and part of the outputs may be written): it is discarded |
+| 6 | the instance failed as it gave up the outputs: it is discarded |
 
-When the coordinator fails (an exception it did not catch, a family that
-did not load, a list it could not follow) it sets the header's `state`
-FAILED with its `failure`, exchanges `head` with 1, and sets every mailbox
-it holds FAILED with `failure` 2; one that an instance Worker is reading or
-writing when the coordinator fails is set FAILED once that Worker answers.
-Every later push is refused.
+The header's `failure` says why the host failed:
+
+| `failure` | Cause | Mailboxes |
+|---|---|---|
+| 1 | the host did not start (see "Starting") | none was posted |
+| 2 | an exception in the coordinator | below |
+| 3 | a mailbox list the coordinator could not follow | below |
+| 4 | the coordinator ended: under node its Worker exited, in a browser its script did not load (before it was READY), or it could not be started | nothing of the host runs: every mailbox posted is the producer's again |
+
+When the coordinator fails while it runs (2, 3) it sets the header's
+`failure` and `state` FAILED, exchanges `head` with 1, and sets FAILED with
+`failure` 2 every mailbox it holds and every one on the list it was
+handling; one an instance Worker is reading or writing then is set FAILED
+once that Worker answers. Every later push is refused. A mailbox the
+coordinator could not reach (past a broken link) is never answered: a
+producer whose mailbox is still POSTED once the header is FAILED gives up
+on it as on a silent host (see "Liveness").
 
 A request the host can answer is answered with a reply, even when it fails:
 `{"success":false,"error":"…"}` (see "Requests").
@@ -237,12 +270,13 @@ host's calls (`wasm/host/inline/API.md`). Every reply has `success`; a
 failure's has `error`, a message for people. A request the host cannot read
 (not UTF-8, not JSON, not an object with one key, an unknown kind, an
 unknown or missing field, a field of the wrong type) is refused with an
-`error` that starts `request: `. Only a batch takes a payload; on any other
+`error` that starts `request: `, and nothing else (as the module refuses
+one, it carries no `batch_id`). Only a batch takes a payload; on any other
 kind it is refused.
 
 | Request | Reply |
 |---|---|
-| `{"init":{}}` | `{"success":true,"protocol_version":1,"abi_version":N,"gpl_boundary_version":"…","tools":[{"name":…,"schema_version":…},…]}`: every family's tools, sorted by name |
+| `{"init":{}}` | `{"success":true,"host_version":1,"abi_version":N,"gpl_boundary_version":"…","tools":[{"name":…,"schema_version":…},…]}`: every family's tools, sorted by name |
 | `{"describe":{"tool":"<name>"}}` | `{"success":true,"description":{…}}`, the tool's `--describe` in this build |
 | `{"batch":{"tool":"<name>","config":{…},"batch_id":N,"session":S}}`, with the input as the payload | the batch's reply (below) |
 | `{"close":{}}` | `{"success":true}`, once every request posted before it is answered |
@@ -253,9 +287,10 @@ tool: <name>"}`.
 ### batch
 
 `config` is the tool's config (missing: `null`); `batch_id`, if given, an
-unsigned integer, which every reply to the batch echoes; `session`, if
-given, an unsigned integer (0 if not: see "Routing"). The payload is an
-Arrow IPC stream ended by its end-of-stream marker, or none for no input.
+integer from 0 to 2^53 − 1, which every reply to a batch the host read
+echoes; `session`, if given, an integer in the same range (0 if not: see
+"Routing"). The payload is an Arrow IPC stream ended by its end-of-stream
+marker, or none for no input.
 
 The reply is the module's (`wasm/ABI.md`, "batch"):
 `{"success":true,"schema_version":K,"batch_id":N,"result":{…},"outputs":[{"label":"…","size":…},…]}`,
@@ -263,19 +298,26 @@ with the outputs in the order the tool's description lists them, as the
 mailbox's output table has them. A batch the module refuses gets
 `{"success":false,"error":"…","batch_id":N}` and no outputs, and so does a
 batch whose instance did not start (its error names the family), or whose
-input the instance's memory has no room for. A trap or an
-exception in the instance (`wasm/ABI.md`, "Failures"), or a reply saying
-the instance is dead, is answered
-`{"success":false,"error":"…","batch_id":N,"dead":true}`: the instance
-Worker is ended, and the key's next batch runs on a new one.
+input the instance's memory has no room for. A trap or an exception in the
+instance (`wasm/ABI.md`, "Failures"), or a reply saying the instance is
+dead, is answered `{"success":false,"error":"…","batch_id":N,"dead":true}`:
+the instance Worker is ended, and the key's next batch runs on a new one.
+
+The fingerprint is asked of the family's instance in the coordinator. One
+that fails as it is asked is discarded and a new one asked, whose answer is
+the batch's whatever it is, as the inline host's: if it fails too, the batch
+is answered dead.
 
 ### close
 
-The coordinator answers every request posted before `close`, ends its
-instance Workers, sets the header's `state` CLOSED and exchanges `head` with
-1 before it sets the close's mailbox DONE. A mailbox posted after `close`
-(after it, on the list) is set FAILED with `failure` 3, and every later push
-is refused.
+The coordinator answers every request posted before `close` (a sized one
+once its producer buffers or cancels it: a producer that closes answers its
+own sized mailboxes first), ends its instance Workers, sets the header's
+`state` CLOSED and exchanges `head` with 1, then sets the close's mailbox
+DONE. A mailbox posted after `close` (after it, on the list, or while it
+waits) is set FAILED with `failure` 3, and every later push is refused. A
+close cancelled, or whose reply buffer is outside the region, still closes
+the host: its mailbox is set FAILED (`failure` 4 or 1).
 
 ## Routing
 
@@ -286,10 +328,11 @@ would run them in the same worker. Each key has an instance Worker of its
 own, started for its first batch, holding an instance of the tool's family:
 a tool's streaming context (a loaded index or model) is kept there for the
 key's later batches. A key's batches run one at a time, in the order they
-were posted; distinct keys' run at once, each on its Worker. Sessions let
-callers on different threads (one per DuckDB thread) run the same
-fingerprint at once, each on its own instance, as the native daemon's
-sessions do.
+were posted; distinct keys' run at once, each on its Worker. A session is
+the caller's to choose: a caller that runs one fingerprint on several
+threads at once gives each thread its own session, so each runs on an
+instance of its own, as miint's sharded aligner opens a native session per
+thread.
 
 ## Copies
 

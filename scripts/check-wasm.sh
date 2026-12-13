@@ -79,9 +79,10 @@ module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
 #                            a Worker looks for them beside the Worker's
 #                            script)
 #   ALLOW_MEMORY_GROWTH, MAXIMUM_MEMORY
-#                            the region grows while the host runs; growing
-#                            shared memory is slower for JavaScript to read
-#                            (pthreads-mem-growth), which the tests accept
+#                            the region grows while the host runs (a test
+#                            grows it); emscripten warns that JavaScript
+#                            reads a growing shared memory more slowly
+#                            (pthreads-mem-growth), silenced here
 if [ -n "$threads" ]; then
     mkdir -p "$dist/producer"
     emcc -O2 -Wall -Wextra -Werror -pthread -sPTHREAD_POOL_SIZE=8 \
