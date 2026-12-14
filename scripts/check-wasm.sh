@@ -4,9 +4,12 @@
 # (scripts/build-wasm.sh), loaded and called by the JavaScript tests in
 # wasm/test/ and served by the inline host's tests in wasm/host/inline/,
 # under node, both of which replay the parity cases the unit tests write
-# (src/module/parity.rs); then the unit tests' check of the replays. For the
-# variant with threads it also builds the Worker host's C test producer,
-# which scripts/check-wasm-hosts.sh runs.
+# (src/module/parity.rs), and the Worker host's replay of them
+# (wasm/host/worker/replay.test.mjs; the Worker host's other tests run in
+# scripts/check-wasm-hosts.sh); then the unit tests' check of the replays.
+# For the variant with threads it first builds the Worker host's C test
+# producer, which the Worker host's replay and scripts/check-wasm-hosts.sh
+# run.
 #
 # Usage: scripts/check-wasm.sh <variant>
 #   variant: one of the VARIANTS in scripts/wasm-env.sh: a tool family (the
@@ -58,12 +61,14 @@ unit_tests=(cargo +"$RUST_TOOLCHAIN" test -Zbuild-std=std,panic_unwind
 # (NODERAWFS shows them the host's environment).
 dist=$root/target/wasm-dist/$variant
 payloads=$dist/payloads cases=$dist/cases replay=$dist/replay replay_host=$dist/replay-host
-rm -rf -- "$payloads" "$cases" "$replay" "$replay_host"
+replay_worker=$dist/replay-worker
+rm -rf -- "$payloads" "$cases" "$replay" "$replay_host" "$replay_worker"
 GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
 
 # The module (built, as the tests are, with warnings as errors), through its
-# exports and through the inline host; the JavaScript tests replay the
-# parity cases into $replay (the module) and $replay_host (the host).
+# exports, the inline host and the Worker host; the JavaScript tests replay
+# the parity cases into $replay (the module), $replay_host (the inline host)
+# and $replay_worker (the Worker host).
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
 # Beside the module with threads, the Worker host's C test producer
 # (wasm/host/worker/test/producer.c), which scripts/check-wasm-hosts.sh runs:
@@ -93,15 +98,16 @@ if [ -n "$threads" ]; then
         -o "$dist/producer/producer.js" wasm/host/worker/test/producer.c
 fi
 GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$replay \
-    GB_ABI_REPLAY_HOST=$replay_host \
-    GB_VARIANT=$variant GB_THREADS=$threads $runner --test wasm/test/*.test.mjs wasm/host/inline/*.test.mjs
+    GB_ABI_REPLAY_HOST=$replay_host GB_ABI_REPLAY_WORKER=$replay_worker \
+    GB_VARIANT=$variant GB_THREADS=$threads $runner --test wasm/test/*.test.mjs wasm/host/inline/*.test.mjs \
+    wasm/host/worker/replay.test.mjs
 
 # Each replay, checked as the unit tests check each case in-process: the
-# module's, and the host's but in the variant with threads, which the
-# inline host refuses. A failing check ends the script (pipefail); a filter
+# module's, the Worker host's, and the inline host's but in the variant with
+# threads, which the inline host refuses. A failing check ends the script (pipefail); a filter
 # that matches no test passes, so the run must also report the check.
 checker=module::parity::tests::test_replayed_outputs_pass_their_checks
-replays=("$replay")
+replays=("$replay" "$replay_worker")
 if [ -z "$threads" ]; then
     replays+=("$replay_host")
 fi

@@ -32,6 +32,9 @@ const EXIT = 0xe417;
 const DEAD = 0xd1ed;
 const FREE_FAILS = 0xf4ee;
 export const NO_ROOM = 54321;
+// The bowtie2 loader whose pthreads trap on the batch_id PTHREAD_TRAP.
+const PTHREAD_TRAP_LOADER = new URL('./pthread-trap-loader.js', import.meta.url);
+export const PTHREAD_TRAP = 0x7ead;
 
 const file = (url) => (node ? fileURLToPath(url) : url.href);
 
@@ -60,6 +63,18 @@ async function families(names, fasttreeLoader = FASTTREE_LOADER) {
         : { loader: node ? assetPath(`${name}/gpl-boundary.js`) : asset(`${name}/gpl-boundary.js`), wasm: await bytes(`${name}/gpl_boundary.wasm`) };
   }
   return entries;
+}
+
+// The bowtie2 family as the module built with threads (the variant
+// `threads`), its loader the build's or `loader`.
+async function threaded(threads, loader = null) {
+  const real = `${threads}/gpl-boundary.js`;
+  return {
+    bowtie2: {
+      loader: loader === null ? (node ? assetPath(real) : asset(real)) : file(loader),
+      wasm: await bytes(`${threads}/gpl_boundary.wasm`),
+    },
+  };
 }
 
 // The module's reply to a request, as the oracle step asks for it.
@@ -98,29 +113,43 @@ async function timed(ids, body) {
   }
 }
 
-// Run `steps` in a producer Worker whose host serves `names` (or the
-// families `entries`), with `host` its further options; each step's
-// results. With `waitReady` false the steps start while the host is
-// STARTING.
-async function drive(
+// A producer Worker whose host serves `names` (or the families `entries`),
+// with `host` its further options, started and, unless `waitReady` is
+// false, READY: `steps(list)` runs steps on it (each step's results), and
+// `close()` ends the Worker, and the host with it.
+export async function session(
   { producer, threads },
   names,
-  steps,
   { coordinator = COORDINATOR, entries = null, waitReady = true, host = {} } = {},
 ) {
   const worker = startProducer(producer, threads);
   try {
-    const run = { producer, families: entries ?? (await families(names)), steps, waitReady, host };
+    const open = { producer, families: entries ?? (await families(names)), waitReady, host };
     if (!node || coordinator !== COORDINATOR) {
-      run.coordinator = file(coordinator);
+      open.coordinator = file(coordinator);
     }
     if (producer === 'c') {
-      run.cWasm = await bytes(`${threads}/producer/producer.wasm`);
+      open.cWasm = await bytes(`${threads}/producer/producer.wasm`);
     }
-    const { results } = await worker.ask({ run });
-    return results;
-  } finally {
+    await worker.ask({ open });
+  } catch (error) {
     await worker.terminate();
+    throw error;
+  }
+  return {
+    steps: async (steps) => (await worker.ask({ steps })).results,
+    close: () => worker.terminate(),
+  };
+}
+
+// Run `steps` in a session (its arguments `options`, `names` and `more`):
+// each step's results.
+async function drive(options, names, steps, more = {}) {
+  const opened = await session(options, names, more);
+  try {
+    return await opened.steps(steps);
+  } finally {
+    await opened.close();
   }
 }
 
@@ -535,6 +564,61 @@ const CASES = {
       oracle('fasttree', fasttreeBatch(5), input),
     ]);
     return { seen: ended.map((result) => seen(result)), expected: fromOracle(expected) };
+  },
+
+  // With the bowtie2 module built with threads: an index built at three
+  // threads (a pool of two of its own), then stats; then an alignment asking
+  // for one thread more than the cores the host reports.
+  async threads(options) {
+    const cores = node ? (await import('node:os')).cpus().length : navigator.hardwareConcurrency;
+    const build = { batch: { tool: 'bowtie2-build', config: { index_path: '/tmp/sim', nthreads: 3 }, batch_id: 1 } };
+    const align = { batch: { tool: 'bowtie2-align', config: { index_path: '/tmp/sim', nthreads: cores + 1 }, batch_id: 2 } };
+    const reads = await payload(options.threads, 'reads');
+    const [[built], [stats], [capped]] = await drive(
+      options,
+      [],
+      [{ jobs: [{ request: build, payload: await payload(options.threads, 'reference') }] }, { jobs: [STATS] }, { jobs: [{ request: align, payload: reads }] }],
+      { entries: await threaded(options.threads) },
+    );
+    return { cores, built: seen(built), stats: seen(stats), capped: seen(capped) };
+  },
+
+  // With the bowtie2 module built with threads, its loader the test loader
+  // (pthread-trap-loader.js): an index built at two threads whose pool's
+  // thread traps, then the same build, posted after it; the index's files
+  // taken from that build's Worker and put; an alignment at two threads one
+  // of whose threads traps, then the same alignment, posted after it; then
+  // stats.
+  async pthreadTrap(options) {
+    const config = { index_path: '/tmp/sim', nthreads: 2 };
+    const build = (id) => ({ batch: { tool: 'bowtie2-build', config, batch_id: id } });
+    const align = (id) => ({ batch: { tool: 'bowtie2-align', config, batch_id: id } });
+    const reference = await payload(options.threads, 'reference');
+    const reads = await payload(options.threads, 'reads');
+    const host = await session(options, [], { entries: await threaded(options.threads, PTHREAD_TRAP_LOADER) });
+    const twice = (request, input) => ({
+      jobs: [
+        { request: request(PTHREAD_TRAP), payload: input },
+        { request: request(3), payload: input, after: 0 },
+      ],
+      threads: 2,
+    });
+    try {
+      const [built] = await host.steps([twice(build, reference)]);
+      const files = built[1].reply?.result?.index_files ?? [];
+      const [taken] = await host.steps([{ jobs: files.map((path) => take(path, { tool: 'bowtie2-build', config })) }]);
+      const puts = files.map((path, i) => put(path, taken[i].outputs[0]));
+      const [, aligned] = await host.steps([{ jobs: puts }, twice(align, reads)]);
+      const [[stats]] = await host.steps([{ jobs: [STATS] }]);
+      return {
+        built: built.map((result) => seen(result)),
+        files: files.length,
+        aligned: aligned.map((result) => seen(result)),
+        stats: seen(stats),
+      };
+    } finally {
+      await host.close();
+    }
   },
 
   // Cancelled as posted, as sized, and while queued behind a batch of its

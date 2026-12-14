@@ -10,7 +10,7 @@ import { EXPORTS, instantiate } from './module.mjs';
 const cargoToml = readFileSync(new URL('../../Cargo.toml', import.meta.url), 'utf8');
 const VERSION = /^version = "(.*)"$/m.exec(cargoToml)[1];
 // The ABI this host speaks: a host checks the module's against its own.
-const ABI_VERSION = 1;
+const ABI_VERSION = 2;
 
 test('the module has its exports, its memory and its file system, and no main', async () => {
   const gb = await instantiate();
@@ -91,10 +91,10 @@ test('a payload on a request that takes none is refused, and the instance answer
   assert.equal(gb.call({ init: {} }).success, true);
 });
 
-test('fingerprint is [tool, config] as JSON, the keys sorted', async () => {
+test('fingerprint is [tool, config] as JSON, the keys sorted, with the threads a run starts', async () => {
   const gb = await instantiate();
   const reply = gb.call({ fingerprint: { tool: 't', config: { b: 1, a: { d: 2, c: [3, 1] } } } });
-  assert.deepEqual(reply, { success: true, fingerprint: '["t",{"a":{"c":[3,1],"d":2},"b":1}]' });
+  assert.deepEqual(reply, { success: true, fingerprint: '["t",{"a":{"c":[3,1],"d":2},"b":1}]', threads: 0 });
   assert.equal(gb.call({ fingerprint: { tool: 't' } }).fingerprint, '["t",null]');
 });
 

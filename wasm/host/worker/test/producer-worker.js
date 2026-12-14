@@ -15,10 +15,10 @@
 // A classic script, run as a browser Worker or a node worker_threads Worker.
 //
 // Messages, each answered by {results} or {error}:
-//   {run: {producer, families, coordinator, host, cWasm, waitReady, steps}}:
-//     start a host (`host`: more of its options, maxInstances and idleMs),
-//     wait for READY (unless `waitReady` is false), and run the steps: one
-//     result each
+//   {open: {producer, families, coordinator, host, cWasm, waitReady}}:
+//     start a host (`host`: more of its options, maxInstances and idleMs)
+//     and wait for READY (unless `waitReady` is false): results null
+//   {steps}: run the steps on the host opened: one result each
 //   {refusals: {families, coordinator}}: what startWorkerHost throws for each
 //     of a list of options it refuses
 // Steps:
@@ -616,7 +616,11 @@
     });
   }
 
-  async function run({ producer, families, coordinator, host: options = {}, cWasm, waitReady = true, steps }) {
+  // The host the steps run on, its region, and the c producer if it is
+  // that one's.
+  let opened = null;
+
+  async function open({ producer, families, coordinator, host: options = {}, cWasm, waitReady = true }) {
     let c = null;
     let host;
     if (producer === 'c') {
@@ -631,15 +635,23 @@
     if (waitReady) {
       await ready(host.memory, host.base);
     }
-    const region = new Region(host.memory, host.base);
-    // Where the c producer's next mailboxes go once the region has grown.
-    let grownMailboxes = null;
+    // grownMailboxes: where the c producer's next mailboxes go once the
+    // region has grown.
+    opened = { c, host, region: new Region(host.memory, host.base), grownMailboxes: null };
+    return null;
+  }
+
+  async function steps(list) {
+    if (opened === null) {
+      throw new Error('steps: no host opened');
+    }
+    const { c, host, region } = opened;
     const results = [];
-    for (const step of steps) {
+    for (const step of list) {
       if (step.jobs) {
         let ended;
         if (c !== null) {
-          ended = await c.run(host, step.jobs, step.threads ?? 1, grownMailboxes);
+          ended = await c.run(host, step.jobs, step.threads ?? 1, opened.grownMailboxes);
         } else {
           ended = runJs(host, region, step.jobs, step.chain === true);
           region.reset();
@@ -658,7 +670,7 @@
           }
           // Mailboxes at the block's end, past the memory's size before.
           let next = Math.floor((block + step.grow.bytes - MAILBOX_SIZE) / 64) * 64;
-          grownMailboxes = () => {
+          opened.grownMailboxes = () => {
             const at = next;
             next -= MAILBOX_SIZE;
             return at;
@@ -691,8 +703,10 @@
 
   async function handle(message) {
     try {
-      if (message?.run !== undefined) {
-        post({ results: await run(message.run) });
+      if (message?.open !== undefined) {
+        post({ results: await open(message.open) });
+      } else if (message?.steps !== undefined) {
+        post({ results: await steps(message.steps) });
       } else if (message?.refusals !== undefined) {
         post({ results: refusals(message.refusals) });
       } else {

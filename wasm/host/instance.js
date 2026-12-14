@@ -18,7 +18,7 @@
   'use strict';
 
   // The module ABI the hosts speak.
-  const ABI_VERSION = 1;
+  const ABI_VERSION = 2;
   // The module's exports they call, as the loader names them.
   const EXPORTS = [
     '_gb_abi_version',

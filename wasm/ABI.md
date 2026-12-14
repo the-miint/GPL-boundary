@@ -9,7 +9,7 @@ may call, what it owns, and what each request gets back. The code is
 
 ## Versions
 
-`abi_version` is 1. `gb_abi_version()` returns it, and so does `init`. It is
+`abi_version` is 2. `gb_abi_version()` returns it, and so does `init`. It is
 bumped on any change to an export's signature or meaning, to a request kind,
 or to a field of a request or reply (one added, renamed, removed or given
 another type); `module::tests::test_abi_version_landmark` pins it. It does
@@ -56,8 +56,8 @@ browser, a Worker starts only when the thread that started it returns to
 its event loop, and a thread started past the pool fails to start (EAGAIN,
 which the tool reports as an error); under node, emscripten starts a Worker
 for it. So a host whose thread blocks while a call runs gives the instance a
-pool for every thread the call starts and waits for `pthreadPoolReady`
-before the first call. Every thread a call starts has been joined by the
+pool for every thread the call starts (a fingerprint's `threads`) and waits
+for `pthreadPoolReady` before the first call. Every thread a call starts has been joined by the
 time it returns, its Worker back in the pool, so calls run back to back
 need a pool for one call's threads, not for all of theirs. In a browser each pool Worker runs the script of the
 Worker the instance runs in (that Worker's URL), named `em-pthread`, and
@@ -120,7 +120,7 @@ other kind it is refused (and freed).
 ### init
 
 `{"init":{}}` →
-`{"success":true,"abi_version":1,"gpl_boundary_version":"<version>","tools":[{"name":"<tool>","schema_version":N},…]}`
+`{"success":true,"abi_version":2,"gpl_boundary_version":"<version>","tools":[{"name":"<tool>","schema_version":N},…]}`
 
 `tools` are the module's tools, sorted by name: a variant has its family's.
 
@@ -136,13 +136,25 @@ say so (`CLAUDE.md`, "WebAssembly"). An unknown tool:
 ### fingerprint
 
 `{"fingerprint":{"tool":"<name>","config":{…}}}` →
-`{"success":true,"fingerprint":"[\"<name>\",{…}]"}`
+`{"success":true,"fingerprint":"[\"<name>\",{…}]","threads":N}`
 
 The fingerprint of a batch of that tool and config: the JSON of
 `[tool, config]`, every object's keys sorted, recursively, and arrays in
 their order. Two batches have the same fingerprint exactly when the native
 daemon would run them in the same worker. A missing `config` is `null`, as
-natively. The tool is not looked up.
+natively. The tool is not looked up for the fingerprint.
+
+`threads` is how many threads a batch of that tool and config starts besides
+the calling one, all of them joined before the call returns: the pool an
+instance of the module built with threads needs to serve the fingerprint (see
+"Loading"). bowtie2-align at `nthreads` = N above 1 starts N + 2 (N aligning,
+the read-ahead reader and the output writer), and bowtie2-build N - 1 (its
+pool). It is 0 for every other tool, for a tool the build does not have, and
+for a config whose thread count the tool refuses, since that batch fails
+before it starts any. The module built with threads refuses an `nthreads`
+above the logical cores the JavaScript host reports
+(`navigator.hardwareConcurrency`; under node, `os.cpus()`'s length), naming
+the knob; one built without threads refuses any above 1.
 
 ### batch
 
@@ -226,7 +238,11 @@ the files it puts. Temporary files go to `/tmp`.
   or a JavaScript exception (emscripten's `abort` and `exit`, called in C or
   C++, throw one). The instance is then unusable, and still held, so that a
   later call is refused: the host discards it and calls none of its exports
-  again, not even to free.
+  again, not even to free. In the module built with threads, a trap or an
+  uncaught exception on one of a call's pthreads fails the call too: where
+  the call next waits, emscripten throws `unwind` into it, which bowtie2's
+  C++ turns into an abort (a trap). The pthread's Worker reports its error
+  after, as an uncaught exception in the Worker the instance runs in.
 - **Memory.** The module reserves its copy of each encoded output
   fallibly: an output whose copy memory cannot hold fails its batch, with
   an error that names the output and says `module memory is full`. The

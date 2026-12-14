@@ -16,7 +16,9 @@ pub mod exports;
 
 use crate::batch::{self, panic_message, Guarded};
 use crate::fingerprint::Fingerprint;
-use crate::tools::{self, describe_tool, registered_tools_with_versions, unknown_tool, Runner};
+use crate::tools::{
+    self, describe_tool, registered_tools_with_versions, tool_threads, unknown_tool, Runner,
+};
 use arrow::buffer::Buffer;
 pub use memory::Block;
 use memory::{Output, Outputs};
@@ -26,7 +28,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 /// The ABI's version, which `init` and `gb_abi_version` report; when it is
 /// bumped: `wasm/ABI.md`, "Versions".
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// One request: an object whose one key names its kind.
 #[derive(Deserialize)]
@@ -137,7 +139,8 @@ impl Module {
             Request::Fingerprint(FingerprintArgs { tool, config }) => {
                 takes_no_payload("fingerprint", payload).map(|()| {
                     let fingerprint = Fingerprint::new(&tool, &config).json();
-                    json!({"success": true, "fingerprint": fingerprint})
+                    let threads = tool_threads(&tool, &config);
+                    json!({"success": true, "fingerprint": fingerprint, "threads": threads})
                 })
             }
             Request::Close(CloseArgs {}) => takes_no_payload("close", payload).map(|()| {
@@ -532,7 +535,7 @@ mod tests {
     /// it, and this value with it, in the same commit.
     #[test]
     fn test_abi_version_landmark() {
-        assert_eq!(ABI_VERSION, 1);
+        assert_eq!(ABI_VERSION, 2);
     }
 
     #[test]
@@ -603,13 +606,49 @@ mod tests {
                 &mut module,
                 json!({"fingerprint": {"tool": "prodigal", "config": config}}),
             );
-            assert_eq!(reply, json!({"success": true, "fingerprint": native}));
+            let expected = json!({"success": true, "fingerprint": native, "threads": 0});
+            assert_eq!(reply, expected);
         }
         let reply = ask(&mut module, json!({"fingerprint": {"tool": "prodigal"}}));
         assert_eq!(
             reply["fingerprint"],
             Fingerprint::new("prodigal", &Value::Null).json()
         );
+    }
+
+    /// The fingerprint's reply says how many threads a run with that config
+    /// starts (the tool's `threads`), for a host that sizes an instance's
+    /// pool of threads from it; a tool the build does not have starts none.
+    #[test]
+    fn test_fingerprint_says_the_threads_a_run_starts() {
+        let mut module = Module::new();
+        let ask_threads = |module: &mut Module, tool: &str, config: Value| {
+            ask(
+                module,
+                json!({"fingerprint": {"tool": tool, "config": config}}),
+            )["threads"]
+                .clone()
+        };
+        assert_eq!(
+            ask_threads(&mut module, "no-such", json!({"nthreads": 2})),
+            json!(0)
+        );
+        #[cfg(feature = "bowtie2")]
+        {
+            use crate::tools::ThreadLimit;
+            let config = json!({"index_path": "/x", "nthreads": 2});
+            let expected = if ThreadLimit::for_build(true) == ThreadLimit::One {
+                0
+            } else {
+                4
+            };
+            assert_eq!(
+                ask_threads(&mut module, "bowtie2-align", config),
+                json!(expected)
+            );
+            let config = json!({"index_path": "/x", "nthreads": 1});
+            assert_eq!(ask_threads(&mut module, "bowtie2-align", config), json!(0));
+        }
     }
 
     /// A batch's payload is read where it lies, and its outputs are in the

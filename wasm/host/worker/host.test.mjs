@@ -36,7 +36,7 @@ function skipFor(names) {
 }
 
 // A case as a check for each producer.
-function each(name, title, check, { where = BOTH, needs = ['fasttree'], options = {} } = {}) {
+function each(name, title, check, { where = BOTH, needs = ['fasttree'], options = {}, pageErrors } = {}) {
   return PRODUCERS.map((producer) => ({
     name,
     title: `${producer} producer: ${title}`,
@@ -44,6 +44,7 @@ function each(name, title, check, { where = BOTH, needs = ['fasttree'], options 
     skip: skipFor(needs),
     options: { producer, threads: threadsVariant, ...options },
     check,
+    pageErrors,
   }));
 }
 
@@ -70,7 +71,8 @@ function statsOf(result, what) {
   assert.deepEqual(Object.keys(reply).sort(), ['copies', 'instances', 'success', 'waiting'], what);
   assert.equal(reply.success, true, what);
   for (const instance of reply.instances) {
-    assert.deepEqual(Object.keys(instance).sort(), ['family', 'fingerprint', 'queued', 'running', 'session', 'unusedMs'], what);
+    assert.deepEqual(Object.keys(instance).sort(), ['family', 'fingerprint', 'queued', 'running', 'session', 'threads', 'unusedMs'], what);
+    assert.ok(Number.isSafeInteger(instance.threads) && instance.threads >= 0, `${what}: threads ${instance.threads}`);
     assert.ok(Number.isFinite(instance.unusedMs) && instance.unusedMs >= 0, `${what}: unusedMs ${instance.unusedMs}`);
     assert.equal(typeof instance.fingerprint, 'string', what);
   }
@@ -114,7 +116,7 @@ const CHECKS = [
       ]);
       assert.equal(reply.success, true);
       assert.equal(reply.host_version, 1);
-      assert.equal(reply.abi_version, 1);
+      assert.equal(reply.abi_version, 2);
       assert.equal(typeof reply.gpl_boundary_version, 'string');
       assert.deepEqual(
         reply.tools.map((tool) => tool.name),
@@ -233,6 +235,64 @@ const CHECKS = [
     assert.match(reply.error, /the module failed, and its instance is discarded: .*unreachable/);
     matchesOracle(next, expected, 'the next batch');
   }),
+
+  // An instance Worker's pool of threads is the fingerprint's: bowtie2-build
+  // at three threads starts a pool of two of its own, which runs only with
+  // two Workers for them (in Chrome a thread past the pool is refused). An
+  // nthreads past the cores the host reports is refused, naming the knob.
+  ...each(
+    'threads',
+    "an instance Worker's pool is as many threads as its fingerprint's runs start, and nthreads past the cores is refused",
+    ({ cores, built, stats, capped }) => {
+      const reply = done(built, 'the build at three threads');
+      assert.equal(reply.success, true, reply.error);
+      assert.ok(reply.result.index_files.length > 0, JSON.stringify(reply.result));
+      const after = statsOf(stats, 'stats');
+      assert.deepEqual(
+        after.instances.map(({ family, threads }) => ({ family, threads })),
+        [{ family: 'bowtie2', threads: 2 }],
+      );
+      const refused = done(capped, `nthreads=${cores + 1}`);
+      assert.equal(refused.success, false);
+      assert.ok(refused.error.includes(`nthreads must be at most ${cores},`), refused.error);
+      assert.ok(refused.error.endsWith(`(got ${cores + 1})`), refused.error);
+    },
+    { needs: [] },
+  ),
+
+  // A trap on one of a batch's pthreads (the test loader's) answers the
+  // batch dead, once, for bowtie2-build and for bowtie2-align; the key's
+  // next batch, queued behind it, runs on a new Worker with a pool of its
+  // own. In Chrome the pthread's uncaught exception is reported where it was
+  // thrown.
+  ...each(
+    'pthreadTrap',
+    "a batch one of whose pthreads traps is answered dead, once, and the key's next batch runs on a new Worker",
+    ({ built, files, aligned, stats }) => {
+      for (const [what, [trapped, next]] of [
+        ['bowtie2-build', built],
+        ['bowtie2-align', aligned],
+      ]) {
+        const reply = done(trapped, `${what}: trapped on a pthread (stats after: ${JSON.stringify(stats.reply)})`);
+        assert.deepEqual(Object.keys(reply).sort(), ['batch_id', 'dead', 'error', 'success'], what);
+        assert.equal(reply.dead, true, what);
+        assert.equal(reply.batch_id, hosts.PTHREAD_TRAP, what);
+        assert.match(reply.error, /^the module failed, and its instance is discarded: /, what);
+        const after = done(next, `${what}: the next batch`);
+        assert.equal(after.success, true, `${what}: ${after.error}`);
+      }
+      assert.ok(files > 0, 'the index has files');
+      const after = statsOf(stats, 'stats');
+      assert.deepEqual(
+        after.instances.map(({ fingerprint, threads }) => [JSON.parse(fingerprint)[0], threads]).sort(),
+        [
+          ['bowtie2-align', 4],
+          ['bowtie2-build', 1],
+        ],
+      );
+    },
+    { needs: [], pageErrors: /a trap on a pthread/ },
+  ),
 
   // Files: a take waits behind the batch posted before it; a file put
   // where an instance has a file of its own ends that instance; a put is
@@ -444,7 +504,7 @@ const CHECKS = [
       // In: the batch cancelled as sized, the one between, the next.
       assert.deepEqual(reply.copies, { in: 3, bytesIn: 3 * inputBytes, out: 2, bytesOut: outputBytes([between, next]) });
       assert.deepEqual(reply.instances, [
-        { family: 'fasttree', session: 0, fingerprint: reply.instances[0]?.fingerprint, running: false, queued: 0 },
+        { family: 'fasttree', session: 0, fingerprint: reply.instances[0]?.fingerprint, threads: 0, running: false, queued: 0 },
       ]);
       assert.deepEqual(reply.waiting, []);
     },
@@ -473,7 +533,7 @@ const CHECKS = [
       const reply = statsOf(stats, 'stats');
       assert.equal(reply.instances.length, 3, JSON.stringify(reply.instances));
       for (const instance of reply.instances) {
-        assert.deepEqual({ ...instance, session: 0, fingerprint: '' }, { family: 'fasttree', session: 0, fingerprint: '', running: false, queued: 0 });
+        assert.deepEqual({ ...instance, session: 0, fingerprint: '' }, { family: 'fasttree', session: 0, fingerprint: '', threads: 0, running: false, queued: 0 });
       }
       const inSession = (session) => reply.instances.filter((instance) => instance.session === session).map((instance) => instance.fingerprint);
       const [one, two] = inSession(0);
@@ -505,13 +565,13 @@ const CHECKS = [
       assert.equal(during.waiting.length, 1, JSON.stringify(during));
       const [ofA] = during.instances;
       const [ofB] = during.waiting;
-      assert.deepEqual(ofA, { family: 'fasttree', session: 0, fingerprint: ofA.fingerprint, running: true, queued: 1 });
+      assert.deepEqual(ofA, { family: 'fasttree', session: 0, fingerprint: ofA.fingerprint, threads: 0, running: true, queued: 1 });
       assert.deepEqual(ofB, { family: 'fasttree', session: 0, fingerprint: ofB.fingerprint, queued: 1 });
       assert.notEqual(ofA.fingerprint, ofB.fingerprint);
       const unused = done(after, 'stats after').instances?.[0]?.unusedMs;
       assert.ok(unused < 1000, `B's Worker, just used, unused for ${unused} ms`);
       const later = statsOf(after, 'stats after');
-      assert.deepEqual(later.instances, [{ ...ofB, running: false, queued: 0 }]);
+      assert.deepEqual(later.instances, [{ ...ofB, threads: 0, running: false, queued: 0 }]);
       assert.deepEqual(later.waiting, []);
       // The copies of A's Worker, ended, still count.
       assert.deepEqual(later.copies, { in: 4, bytesIn: 4 * inputBytes, out: 4, bytesOut: outputBytes([warm, held, next, b]) });

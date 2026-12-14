@@ -33,7 +33,9 @@ function inPage(page, path, name, ...args) {
 
 // Define `checks` as tests: `module` is the test module, imported, and
 // `path` where it is served ('/wasm/...'). Each check is {name, title,
-// where (['node', 'chrome']), skip, options, check(seen, where, t)}.
+// where (['node', 'chrome']), skip, options, check(seen, where, t),
+// pageErrors}: in Chrome no uncaught exception in the page or a Worker, or,
+// with `pageErrors` (a RegExp), some, each matching it.
 // `more(chrome)`, if given, defines further Chrome tests with
 // chrome.open() (a page; close it), chrome.call(page, name, ...args) and
 // chrome.timeout (for each test's options).
@@ -62,7 +64,7 @@ export function inNodeAndChrome({ module, path, checks, more }) {
 
     const open = () => browser.open(`${server.origin}${PAGE}`);
 
-    for (const { name, title, where, skip, options = {}, check } of checks) {
+    for (const { name, title, where, skip, options = {}, check, pageErrors } of checks) {
       if (!where.includes('chrome')) {
         continue;
       }
@@ -70,7 +72,14 @@ export function inNodeAndChrome({ module, path, checks, more }) {
         const page = await open();
         try {
           check(await inPage(page, path, 'run', name, options), 'chrome', t);
-          assert.deepEqual(page.errors, [], 'no uncaught exception in the page or a Worker');
+          if (pageErrors === undefined) {
+            assert.deepEqual(page.errors, [], 'no uncaught exception in the page or a Worker');
+          } else {
+            assert.ok(page.errors.length > 0, `an uncaught exception matching ${pageErrors}`);
+            for (const error of page.errors) {
+              assert.match(error, pageErrors);
+            }
+          }
         } finally {
           await page.close();
         }

@@ -467,6 +467,13 @@
     }
   }
 
+  // What the pool keeps of a key: its family, session and fingerprint, and
+  // the threads its runs start (the fingerprint's reply), which its instance
+  // Worker's module gets as its pool of threads.
+  function keyMeta(family, session, { fingerprint, threads }) {
+    return { family, session, fingerprint, threads };
+  }
+
   function route(entry, { tool, config = null, batch_id: batchId, session = 0 }, payload) {
     const family = toolFamily.get(tool);
     if (family === undefined) {
@@ -481,7 +488,7 @@
     const key = JSON.stringify([session, fingerprint.fingerprint]);
     entry.message = { call: { request: { batch: { tool, config, batch_id: batchId } }, payload } };
     entry.phase = 'queued';
-    pool.submit(key, { family, session, fingerprint: fingerprint.fingerprint }, entry);
+    pool.submit(key, keyMeta(family, session, fingerprint), entry);
   }
 
   // The stats reply: the instance Workers and the keys waiting for one, and
@@ -498,6 +505,7 @@
       success: true,
       instances: pool.instances().map((slot) => ({
         ...about(slot.meta),
+        threads: slot.meta.threads,
         running: slot.running !== null,
         queued: slot.queue.length,
         unusedMs: Math.floor(now - slot.lastUsed),
@@ -589,7 +597,8 @@
         answer(entry, refusal(`family ${name}: an instance did not start: ${error.message}`, entry.echo));
       }
     };
-    slot.channel.ask({ load: { family: name, wasm: family.wasm, poolSize: 0, region: memory, files: [...files] } }).then((loaded) => {
+    const load = { family: name, wasm: family.wasm, poolSize: slot.meta.threads, region: memory, files: [...files] };
+    slot.channel.ask({ load }).then((loaded) => {
       if (loaded.loaded === undefined) {
         failed(new Error(loaded.error));
         return;
@@ -813,7 +822,7 @@
     entry.fingerprint = fingerprint.fingerprint;
     entry.message = { take: { path } };
     entry.phase = 'queued';
-    pool.submit(key, { family, session, fingerprint: fingerprint.fingerprint }, entry);
+    pool.submit(key, keyMeta(family, session, fingerprint), entry);
   }
 
   // Once every request posted before the close is answered: end the

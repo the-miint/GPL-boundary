@@ -4,7 +4,7 @@
 use crate::tools::{
     c_strings, checked_cint, config_array, config_bool, config_f64, config_i64, config_knobs_known,
     config_str, non_null, thread_count, utf8_column, ConfigParam, FieldDescription, GplTool,
-    OutputDescription, ToolDescription, ToolOutput,
+    OutputDescription, ThreadLimit, ToolDescription, ToolOutput,
 };
 use arrow::array::{
     BooleanArray, Float64Builder, Int32Array, Int64Array, Int64Builder, StringArray,
@@ -384,8 +384,8 @@ fn apply_json_to_config(
     // in — single-thread is deterministic, multi-thread is not.
     // A WebAssembly build has no OpenMP (build.rs), so it has one thread.
     let threads = config_i64(config, "threads")?.unwrap_or(1);
-    let has_threads = !cfg!(target_os = "emscripten");
-    ft_config.n_threads = thread_count("threads", checked_cint("threads", threads)?, has_threads)?;
+    let limit = ThreadLimit::for_build(false);
+    ft_config.n_threads = thread_count("threads", checked_cint("threads", threads)?, limit)?;
 
     // model + gtrrates + gtrfreq.
     // Resolve the model string before consulting GTR arrays so a single

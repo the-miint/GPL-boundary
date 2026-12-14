@@ -313,8 +313,9 @@ mailbox's output table has them. A batch the module refuses gets
 `{"success":false,"error":"…","batch_id":N}` and no outputs, and so does a
 batch whose instance did not start (its error names the family), or whose
 input the instance's memory has no room for (the instance serves on). A
-trap or an exception in the instance (`wasm/ABI.md`, "Failures"), a reply
-saying the instance is dead, and a fault of its Worker while it runs the
+trap or an exception in the instance (`wasm/ABI.md`, "Failures"; one on a
+thread of the module built with threads too), a reply saying the instance
+is dead, and a fault of its Worker while it runs the
 batch (an exception nothing in the Worker caught, its exit) are answered
 `{"success":false,"error":"…","batch_id":N,"dead":true}`: the instance
 Worker is ended, and the key's next batch runs on a new one. A batch whose
@@ -334,8 +335,9 @@ A snapshot of the pool, answered as the coordinator takes the request (it
 waits behind no batch):
 
 - `instances`: the live instance Workers, in the order they started, each
-  `{"family":…,"session":S,"fingerprint":"…","running":B,"queued":N,"unusedMs":M}`:
-  its family and its key; whether a request of its key is running in it
+  `{"family":…,"session":S,"fingerprint":"…","threads":T,"running":B,"queued":N,"unusedMs":M}`:
+  its family and its key; the Workers its module has for threads (see "The
+  pool"); whether a request of its key is running in it
   (from its call until the host is done with it, DONE or FAILED); how many
   of its key's requests wait behind that one (or for its module to load);
   and the milliseconds since its last use (see "The pool").
@@ -388,6 +390,14 @@ has another request keeps it. A Worker idle for `idleMs` since its last use
 is ended. A Worker that is loading or running a request is never ended for
 room or for idleness. Ending a Worker ends its instance, and a loaded index
 or model with it; the key's next request starts a new one.
+
+An instance Worker of the module built with threads starts a Worker for
+each thread its key's batches start (the fingerprint's `threads`,
+`wasm/ABI.md`), as it loads; they are not counted in `maxInstances`. In a
+browser a thread past them would fail to start, so a key's batches get the
+threads they ask for, and an `nthreads` above the logical cores the browser
+reports (`navigator.hardwareConcurrency`) is refused by the module, naming
+the knob.
 
 ## Files
 
