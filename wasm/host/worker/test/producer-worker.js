@@ -38,8 +38,9 @@
 // is), payload (an ArrayBuffer), mode, then, after}. `mode` is normal,
 // cancel-posted, cancel-sized, hold, request-outside, reply-outside,
 // output-outside, next-outside, next-unaligned, next-self (pushed with a
-// `next` that names no mailbox) or cancel-queued (cancelled, still posted,
-// once the job it is posted after is sized); `then: 'fail'` sends the
+// `next` that names no mailbox), cancel-queued (cancelled, still posted,
+// once the job it is posted after is sized) or late (buffered LATE_MS after
+// it is seen sized; the js producer only); `then: 'fail'` sends the
 // coordinator a message it does not know once a held job is sized; `after`
 // names a job to post this one after (the js producer posts every job in
 // order). A job ends {outcome, failure, cancelledAt, reply, outputs,
@@ -113,6 +114,8 @@
     'cancel-queued',
   ];
   const OUTCOMES = [null, 'done', 'failed', 'refused', 'timeout'];
+  // How long a `late` job stays sized before it is buffered.
+  const LATE_MS = 500;
   // How long a job may take before it is reported timed out.
   const JOB_TIMEOUT_MS = 30_000;
   // How long the host may take to become READY.
@@ -276,6 +279,12 @@
           return true;
         }
         return false;
+      }
+      if (state === SIZED && live.mode === 'late') {
+        live.sizedAt ??= now();
+        if (now() - live.sizedAt < LATE_MS) {
+          return false;
+        }
       }
       if (state === SIZED && live.mode !== 'hold') {
         if (live.mode === 'cancel-sized' || live.mode === 'cancel-posted' || live.mode === 'cancel-queued') {

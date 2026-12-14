@@ -11,6 +11,24 @@ import * as instances from './test/instances.mjs';
 const BOTH = ['node', 'chrome'];
 
 const CHECKS = [
+  // An instance that no longer holds the host's files runs nothing more
+  // (the host runs its key's requests on a new one), but gives up what it
+  // holds.
+  {
+    name: 'diverged',
+    title: 'an instance Worker whose put fails refuses every call and take after it',
+    where: BOTH,
+    skip: modules || (!families.includes('fasttree') && 'no fasttree module'),
+    options: { variant: 'fasttree' },
+    check([first, failed, call, take, give, free]) {
+      assert.deepEqual(first, { put: '/a/b' });
+      assert.match(failed.diverged, /^it cannot hold \/a: /);
+      assert.deepEqual(call, { diverged: failed.diverged });
+      assert.deepEqual(take, { diverged: failed.diverged });
+      assert.deepEqual(give, { given: 0 });
+      assert.deepEqual(free, { freed: 0 });
+    },
+  },
   // The module starts within its factory call (as the inline host's do),
   // and the Worker answers once the pool's Workers have loaded it.
   {

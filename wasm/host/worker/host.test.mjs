@@ -20,6 +20,7 @@ const OUTSIDE_REGION = 1;
 const HOST_FAILED = 2;
 const HOST_CLOSED = 3;
 const CANCELLED = 4;
+const INSTANCE_FAILED = 6;
 // The header's `failure` for a host that did not start, an exception in the
 // coordinator, a list it could not follow and a coordinator that ended, and
 // its `head` once the host has failed or closed.
@@ -216,6 +217,8 @@ const CHECKS = [
       assert.match(replies[i].error, pattern);
     });
     assert.deepEqual(replies[8], { success: false, error: 'Unknown tool: nope', batch_id: 7 });
+    assert.match(replies[9].error, /^request: remove_file takes no payload/);
+    assert.match(replies[10].error, /^request: take_file: missing field "path"/);
   }),
 
   // A trap ends the instance Worker: the batch is answered dead, and the
@@ -229,6 +232,183 @@ const CHECKS = [
     assert.equal(reply.batch_id, hosts.TRAP);
     assert.match(reply.error, /the module failed, and its instance is discarded: .*unreachable/);
     matchesOracle(next, expected, 'the next batch');
+  }),
+
+  // Files: a take waits behind the batch posted before it; a file put
+  // where an instance has a file of its own ends that instance; a put is
+  // copied once, into the host, and seen by later batches on every Worker,
+  // one alive before the put and one started after; a removed file is gone
+  // from the Workers started after.
+  ...each(
+    'files',
+    'files are put, removed and taken through mailboxes, as the inline host does',
+    ({ first, second, inputBytes, modelBytes }) => {
+      const trained = done(first.trained, 'train');
+      assert.equal(trained.success, true, trained.error);
+      const taken = done(first.taken, 'take');
+      assert.deepEqual(taken, { success: true, size: modelBytes });
+      assert.equal(first.taken.sha256, trained.result.training_sha256, 'the taken file is the model written');
+      assert.equal(done(first.other, 'train in session 1').success, true);
+      assert.deepEqual(done(first.overPut, 'put over a file of an instance'), { success: true });
+      assert.match(
+        done(first.takeOver, 'a take from that instance after the put').error,
+        /^take_file \/tmp\/model\.bin: no instance serves prodigal-train with this config in session 1: /,
+      );
+      const one = statsOf(first.stats, 'stats after the put');
+      // In: the three batches' inputs and the put; out: the model taken.
+      assert.deepEqual(one.copies, { in: 4, bytesIn: 3 * inputBytes + 3, out: 1, bytesOut: modelBytes });
+      assert.deepEqual(
+        one.instances.map((instance) => instance.session),
+        [0, 2],
+        "session 1's instance, which could not hold the put file, was ended as the take found it so",
+      );
+      assert.deepEqual(done(first.removeOver, 'remove'), { success: true });
+      const retried = done(first.retried, "session 2's next batch, on a new instance");
+      assert.equal(retried.success, true, retried.error);
+      assert.deepEqual(done(first.kept, 'put'), { success: true });
+      const takes = first.refusedTakes.map((result, i) => done(result, `take ${i}`));
+      const patterns = [
+        /^take_file: no file \/tmp\/model\.bin in /,
+        /^take_file: "model\.bin" is not an absolute path/,
+        /^take_file \/tmp\/model\.bin: no instance serves prodigal-train with this config in session 9/,
+        /^take_file \/tmp\/kept: a file the host put/,
+        /^Unknown tool: nope$/,
+      ];
+      takes.forEach((reply, i) => {
+        assert.deepEqual(Object.keys(reply).sort(), ['error', 'success'], `take ${i}`);
+        assert.match(reply.error, patterns[i], `take ${i}`);
+      });
+
+      second.before.forEach((result, i) => {
+        const before = done(result, `a batch before the put ${i}`);
+        assert.equal(before.success, false);
+        assert.equal(before.batch_id, [3, 30][i]);
+      });
+      assert.deepEqual(done(second.putModel, 'put'), { success: true });
+      const [own, other] = second.after.map((result, i) => done(result, `a batch after the put ${i}`));
+      assert.equal(own.success, true, `on the Worker alive before the put: ${own.error}`);
+      assert.equal(other.success, true, `on a Worker started after it: ${other.error}`);
+      assert.deepEqual({ ...own, batch_id: 0 }, { ...other, batch_id: 0 });
+      const two = statsOf(second.stats, 'stats');
+      assert.equal(two.instances.length, 3);
+      // In: the put, once (three Workers hold it), and the four batches'
+      // inputs.
+      assert.deepEqual(two.copies, {
+        in: 5,
+        bytesIn: modelBytes + 4 * inputBytes,
+        out: 4,
+        bytesOut: outputBytes([second.after[0], second.after[1]]),
+      });
+      const [removed, after, alive, again] = second.removal.map((result, i) => done(result, `removal ${i}`));
+      assert.deepEqual(removed, { success: true });
+      assert.equal(after.success, false, 'a batch after the remove, on a new Worker, has no model');
+      assert.equal(after.batch_id, 6);
+      assert.equal(alive.success, false, 'a batch after the remove, on a Worker alive at the put, has no model');
+      assert.equal(alive.batch_id, 31);
+      assert.match(again.error, /^remove_file \/work\/model\.bin: not a file the host put/);
+      const puts = second.refusedPuts.map((result, i) => done(result, `put ${i}`));
+      const putPatterns = [
+        /^put_file: "model\.bin" is not an absolute path/,
+        /^put_file \/tmp: \/tmp is a directory in every instance/,
+        /^put_file: \/proc\/x: a path under/,
+        null,
+        /^put_file \/a: \/a is a directory of files the host put/,
+        /^put_file \/a\/b\/c: \/a\/b is a file the host put/,
+        /^request: put_file: missing field "path"/,
+      ];
+      puts.forEach((reply, i) => {
+        if (putPatterns[i] === null) {
+          assert.deepEqual(reply, { success: true }, `put ${i}`);
+        } else {
+          assert.equal(reply.success, false, `put ${i}`);
+          assert.match(reply.error, putPatterns[i], `put ${i}`);
+        }
+      });
+    },
+    { needs: ['prodigal'] },
+  ),
+
+  // Failures of the instance and of its Worker, one after another on one
+  // key: a module with no room for the input refuses the batch and serves
+  // on; a Worker that faults (an uncaught exception), a reply saying the
+  // instance is dead and a reply that cannot be freed each end the Worker,
+  // answered once, and the key's next batch runs on a new one.
+  ...each(
+    'faults',
+    "a refused input, a Worker's fault, a dead reply and an unfreeable reply, each answered once, and the next batch where it should run",
+    ({ ids, seen, stats, runs, expected }) => {
+      const reply = (id) => done(seen[ids.indexOf(id)], `batch ${id}`);
+      assert.deepEqual(reply(11), {
+        success: false,
+        error: `module memory is full: no room for an input of ${hosts.NO_ROOM} bytes`,
+        batch_id: 11,
+      });
+      const fault = reply(0xfa17);
+      assert.deepEqual(Object.keys(fault).sort(), ['batch_id', 'dead', 'error', 'success']);
+      assert.equal(fault.dead, true);
+      // As the Worker reported it, in the order of its answers.
+      assert.equal(fault.error, 'the module failed, and its instance is discarded: the instance Worker failed: a fault in the instance Worker');
+      const dead = reply(0xd1ed);
+      assert.deepEqual(dead, { success: false, error: 'a panic in the streaming context', dead: true, batch_id: 0xd1ed });
+      failed(seen[ids.indexOf(0xf4ee)], INSTANCE_FAILED, 'a reply that cannot be freed');
+      for (const id of [10, 12, 13, 14]) {
+        assert.equal(reply(id).success, true, `batch ${id}`);
+      }
+      matchesOracle(seen[ids.indexOf(15)], { ...expected, batch_id: 15 }, 'the last batch');
+      const where = Object.fromEntries(runs.map((run) => [run.batch_id, run.instance]));
+      assert.ok(runs.every((run) => !run.missing), JSON.stringify(runs));
+      assert.equal(where[12], where[10], 'a refused input: the instance serves on');
+      assert.equal(where[0xfa17], where[12]);
+      assert.notEqual(where[13], where[0xfa17], 'after a fault, a new Worker');
+      assert.equal(where[0xd1ed], where[13]);
+      assert.notEqual(where[14], where[0xd1ed], 'after a dead reply, a new Worker');
+      assert.equal(where[0xf4ee], where[14]);
+      assert.notEqual(where[15], where[0xf4ee], 'after an unfreeable reply, a new Worker');
+      const after = statsOf(stats, 'stats');
+      assert.equal(after.instances.length, 1, JSON.stringify(after));
+    },
+  ),
+
+  // The outputs of a batch held sized are lost with its Worker: the batch
+  // fails 6 (once), and the key's next batch runs on a new Worker. A Worker
+  // that faults while it runs nothing is ended then: the key's next batch
+  // runs on a new one.
+  {
+    name: 'lateFault',
+    title: "js producer: a Worker that faults while its batch is sized, or while idle, is ended, and the key's next runs on a new one",
+    where: BOTH,
+    skip: skipFor(['fasttree']),
+    options: { producer: 'js', threads: threadsVariant },
+    check([held, next, idle, after]) {
+      failed(held, INSTANCE_FAILED, 'sized when its Worker faulted');
+      assert.equal(done(next, 'the next batch').success, true);
+      assert.equal(done(idle, 'a batch whose Worker faults after it').success, true);
+      const reply = done(after, 'the batch after an idle fault');
+      assert.equal(reply.success, true, reply.error);
+    },
+  },
+
+  ...each(
+    'exit',
+    "a Worker that exits within a call answers it dead, and the key's next batch runs on a new one",
+    ({ seen, expected }) => {
+      const [exited, next] = seen;
+      const reply = done(exited, 'exited');
+      assert.equal(reply.dead, true);
+      assert.match(reply.error, /exited \(code 7\)/);
+      matchesOracle(next, { ...expected, batch_id: 16 }, 'the next batch');
+    },
+    { where: ['node'] },
+  ),
+
+  ...each('unstartable', "every batch queued for an instance Worker that does not start is refused, and the key's next tries again", ({ seen, stats }) => {
+    seen.forEach((result, i) => {
+      const reply = done(result, `batch ${i + 1}`);
+      assert.deepEqual(Object.keys(reply).sort(), ['batch_id', 'error', 'success'], `batch ${i + 1}`);
+      assert.equal(reply.batch_id, i + 1);
+      assert.match(reply.error, /^family fasttree: an instance did not start: .*the module did not start/);
+    });
+    assert.deepEqual(statsOf(stats, 'stats').instances, []);
   }),
 
   // A batch requeued on a new Worker after its key's instance trapped, and

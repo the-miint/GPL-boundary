@@ -88,6 +88,30 @@ async function call(worker, region, request, input) {
 }
 
 const TESTS = {
+  // An instance Worker whose put fails (a put file's directory, holding
+  // one, where the next would be a file): its answers to that put, a call
+  // and a take after it, and to a give and a free (nothing held).
+  async diverged({ variant }) {
+    const { worker, region } = await load(variant, 0);
+    try {
+      const answers = [];
+      for (const message of [
+        { put: { path: '/a/b', bytes: new Uint8Array([1]) } },
+        { put: { path: '/a', bytes: new Uint8Array([2]) } },
+        { call: { request: { init: {} }, payload: null } },
+        { take: { path: '/a/b' } },
+        { give: { offsets: [] } },
+        { free: {} },
+      ]) {
+        const { copies: _, ...answer } = await worker.ask(message);
+        answers.push(answer);
+      }
+      return answers;
+    } finally {
+      await worker.terminate();
+    }
+  },
+
   // What an instance Worker answers once it has loaded the module.
   async loaded({ variant, poolSize }) {
     const { worker, loaded } = await load(variant, poolSize);
@@ -157,8 +181,14 @@ async function buildIndex(variant) {
       throw new Error(`bowtie2-build: ${reply.error}`);
     }
     for (const path of reply.result.index_files) {
-      const { bytes: file } = await builder.worker.ask({ take: { path } });
-      index.push({ path: path.replace('/tmp/', '/work/'), bytes: file });
+      // A take holds the file; a give copies it into the region.
+      const taken = await builder.worker.ask({ take: { path } });
+      if (taken.reply?.success !== true) {
+        throw new Error(`take ${path}: ${JSON.stringify(taken)}`);
+      }
+      const at = builder.region.alloc(taken.reply.size);
+      await builder.worker.ask({ give: { offsets: [at] } });
+      index.push({ path: path.replace('/tmp/', '/work/'), bytes: builder.region.read(at, taken.reply.size) });
     }
   } finally {
     await builder.worker.terminate();

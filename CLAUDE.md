@@ -32,7 +32,8 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   most `maxInstances` of them (as the inline host's pool), to which
   producers on any thread that can block post requests through mailboxes in
   shared memory. Its `PROTOCOL.md` specifies the layout, the states, the
-  requests and the pool, for miint to implement its producers from.
+  requests, the pool and the files, for miint to implement its producers
+  from.
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)

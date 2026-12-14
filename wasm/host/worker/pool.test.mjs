@@ -322,6 +322,36 @@ test("a Worker ended without requeue gives back its queued requests, and its roo
   assert.deepEqual(p.instances(), []);
 });
 
+test('a key is known while it has a Worker or waits for one, and not once its Worker is ended', () => {
+  const { pool: p, slot, submit } = setUp({ maxInstances: 1 });
+  assert.equal(p.has('A'), false);
+  submit('A', 'a1');
+  submit('B', 'b1');
+  assert.equal(p.has('A'), true, 'A has a Worker');
+  assert.equal(p.has('B'), true, 'B waits');
+  p.loaded(slot('A'));
+  p.finished(slot('A'));
+  assert.equal(p.has('A'), false, "A's Worker was ended for B");
+  assert.equal(p.has('B'), true);
+});
+
+test("a request a Worker did not run goes back to the head of its key's queue, on a new Worker", () => {
+  const { pool: p, slot, submit, taken } = setUp({ maxInstances: 1 });
+  submit('A', 'a1');
+  submit('A', 'a2');
+  p.loaded(slot('A'));
+  submit('B', 'b1');
+  const first = slot('A');
+  taken();
+  p.retry(first);
+  assert.deepEqual(taken(), ['end A', 'start A']);
+  p.loaded(slot('A'));
+  assert.deepEqual(taken(), ['run A a1']);
+  p.finished(slot('A'));
+  p.finished(slot('A'));
+  assert.deepEqual(taken(), ['run A a2', 'end A', 'start B']);
+});
+
 test('a halted pool starts and runs nothing more, and arms no timer', () => {
   const { pool: p, clock, slot, submit, taken } = setUp({ maxInstances: 1, idleMs: 100 });
   submit('A', 'a1');

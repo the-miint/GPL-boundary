@@ -10,6 +10,8 @@ const { fileURLToPath } = node ? await import('node:url') : {};
 
 const SCRIPT = new URL('./producer-worker.js', import.meta.url);
 const FASTTREE_LOADER = new URL('./fasttree-loader.js', import.meta.url);
+// The fasttree loader whose starts fail in instance Workers.
+const UNSTARTABLE_LOADER = new URL('./unstartable-loader.js', import.meta.url);
 const COORDINATOR = new URL('../coordinator.js', import.meta.url);
 // A coordinator without Atomics.waitAsync, and one whose second instance
 // Worker cannot start (node only).
@@ -22,6 +24,14 @@ const THROWING = new URL('./throwing-coordinator.js', import.meta.url);
 export const TRAP = 0xdead;
 const SLOW = 0x5100;
 const EVENTS = 'gpl-boundary-test-events';
+// The batch_ids on which the fasttree loader's instance faults in its
+// Worker, exits its Worker (node), answers dead, and cannot free its reply;
+// the size of block it has no room for.
+const FAULT = 0xfa17;
+const EXIT = 0xe417;
+const DEAD = 0xd1ed;
+const FREE_FAILS = 0xf4ee;
+export const NO_ROOM = 54321;
 
 const file = (url) => (node ? fileURLToPath(url) : url.href);
 
@@ -39,14 +49,14 @@ function startProducer(producer, threads) {
 }
 
 // The families a case's host serves: fasttree's loader is the test loader
-// (fasttree-loader.js), its module named by URL (a path under node);
-// prodigal's module is given as bytes.
-async function families(names) {
+// (fasttree-loader.js, or `fasttreeLoader`), its module named by URL (a path
+// under node); prodigal's module is given as bytes.
+async function families(names, fasttreeLoader = FASTTREE_LOADER) {
   const entries = {};
   for (const name of names) {
     entries[name] =
       name === 'fasttree'
-        ? { loader: file(FASTTREE_LOADER), wasm: node ? assetPath('fasttree/gpl_boundary.wasm') : asset('fasttree/gpl_boundary.wasm') }
+        ? { loader: file(fasttreeLoader), wasm: node ? assetPath('fasttree/gpl_boundary.wasm') : asset('fasttree/gpl_boundary.wasm') }
         : { loader: node ? assetPath(`${name}/gpl-boundary.js`) : asset(`${name}/gpl-boundary.js`), wasm: await bytes(`${name}/gpl_boundary.wasm`) };
   }
   return entries;
@@ -132,6 +142,22 @@ function seen(result, keepMailbox = false) {
 function fromOracle({ reply, outputs }) {
   return comparable(reply, outputs.map((buffer) => new Uint8Array(buffer)));
 }
+
+// The SHA-256 of `buffer`, as lowercase hex.
+async function sha256(buffer) {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buffer));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// A model prodigal-train writes, and requests that put, remove and take
+// files.
+const TRAIN = { training_path: '/tmp/model.bin' };
+const train = (batchId, session) => ({ batch: { tool: 'prodigal-train', config: TRAIN, batch_id: batchId, session } });
+const put = (path, payload = new Uint8Array([1, 2, 3]).buffer) => ({ request: { put_file: { path } }, payload });
+const remove = (path) => ({ request: { remove_file: { path } } });
+const take = (path, { session = 0, tool = 'prodigal-train', config = TRAIN } = {}) => ({
+  request: { take_file: { tool, config, session, path } },
+});
 
 const TREE = { seq_type: 'nucleotide', bootstrap: 0 };
 
@@ -310,6 +336,8 @@ const CASES = {
           { request: { batch: { tool: 'fasttree', batch_id: -1 } } },
           { request: { init: {} }, payload: new Uint8Array([1, 2, 3]).buffer },
           { request: { batch: { tool: 'nope', batch_id: 7 } } },
+          { request: { remove_file: { path: '/a' } }, payload: new Uint8Array([1]).buffer },
+          { request: { take_file: { tool: 'fasttree' } } },
         ],
       },
     ]);
@@ -332,6 +360,166 @@ const CASES = {
       },
     ]);
     return ended.map((result) => seen(result));
+  },
+
+  // Files through mailboxes, in two hosts. In the first, a model
+  // prodigal-train writes, taken (posted behind the batch that writes it);
+  // two other sessions' instances write one too, and a file put where it
+  // is a directory leaves them without the host's files: a take from one
+  // after the put finds no instance; stats; the file removed, the other's
+  // next batch; takes refused. In the second, the
+  // model taken, put: a batch of the fingerprint that reads it, before the
+  // put, in sessions 0 and 3; after it, again in session 0, and in session
+  // 1; stats; removed, then a batch in session 2 and one in session 3 (whose
+  // Worker was alive at the put and the remove), and a second remove; puts
+  // refused.
+  async files(options) {
+    const input = await payload('prodigal', 'anthus');
+    const [[trained, taken], [other], [overPut, takeOver], [stats], [removeOver, retried, kept], refusedTakes] = await drive(options, ['prodigal'], [
+      { jobs: [{ request: train(1, 0), payload: input }, { ...take('/tmp/model.bin'), after: 0 }], threads: 2 },
+      { jobs: [{ request: train(2, 1), payload: input }, { request: train(4, 2), payload: input }], threads: 2 },
+      { jobs: [put('/tmp/model.bin/x'), { ...take('/tmp/model.bin', { session: 1 }), after: 0 }], threads: 2 },
+      { jobs: [STATS] },
+      {
+        jobs: [remove('/tmp/model.bin/x'), { request: train(5, 2), payload: input, after: 0 }, { ...put('/tmp/kept'), after: 1 }],
+        threads: 3,
+      },
+      {
+        jobs: [
+          take('/tmp/model.bin'),
+          take('model.bin'),
+          take('/tmp/model.bin', { session: 9 }),
+          take('/tmp/kept'),
+          take('/tmp/model.bin', { tool: 'nope' }),
+        ],
+      },
+    ]);
+    const model = taken.outputs?.[0];
+    const first = {
+      trained: seen(trained),
+      taken: { ...seen(taken), sha256: model && (await sha256(model)) },
+      other: seen(other),
+      overPut: seen(overPut),
+      takeOver: seen(takeOver),
+      removeOver: seen(removeOver),
+      retried: seen(retried),
+      kept: seen(kept),
+      stats: seen(stats),
+      refusedTakes: refusedTakes.map((result) => seen(result)),
+    };
+    if (model === undefined) {
+      return { first };
+    }
+    const sha = first.taken.sha256;
+    const use = (batchId, session) => ({
+      request: {
+        batch: {
+          tool: 'prodigal',
+          config: { meta_mode: false, training_path: '/work/model.bin', training_sha256: sha },
+          batch_id: batchId,
+          session,
+        },
+      },
+      payload: input,
+    });
+    const [before, [putModel], after, [afterStats], removal, refusedPuts] = await drive(options, ['prodigal'], [
+      { jobs: [use(3, 0), use(30, 3)], threads: 2 },
+      { jobs: [put('/work/model.bin', model)] },
+      { jobs: [use(4, 0), use(5, 1)], threads: 2 },
+      { jobs: [STATS] },
+      {
+        jobs: [remove('/work/model.bin'), { ...use(6, 2), after: 0 }, { ...use(31, 3), after: 1 }, { ...remove('/work/model.bin'), after: 2 }],
+        threads: 4,
+      },
+      {
+        jobs: [
+          put('model.bin'),
+          put('/tmp'),
+          put('/proc/x'),
+          put('/a/b'),
+          { ...put('/a'), after: 3 },
+          { ...put('/a/b/c'), after: 4 },
+          { request: { put_file: {} }, payload: new Uint8Array([1]).buffer },
+        ],
+      },
+    ]);
+    return {
+      first,
+      second: {
+        before: before.map((result) => seen(result)),
+        putModel: seen(putModel),
+        after: after.map((result) => seen(result)),
+        stats: seen(afterStats),
+        removal: removal.map((result) => seen(result)),
+        refusedPuts: refusedPuts.map((result) => seen(result)),
+      },
+      inputBytes: input.byteLength,
+      modelBytes: model.byteLength,
+    };
+  },
+
+  // Batches of one key, each posted after the one before: a batch, one whose
+  // input the instance has no room for, a batch, one on which its Worker
+  // faults, a batch, one answered dead, a batch, one whose reply cannot be
+  // freed, a batch; then stats. Each batch's run, and the instance it ran
+  // in.
+  async faults(options) {
+    const input = await payload('fasttree', 'alignment');
+    const ids = [10, 11, 12, FAULT, 13, DEAD, 14, FREE_FAILS, 15];
+    const jobs = ids.map((id, i) => ({
+      request: fasttreeBatch(id),
+      payload: id === 11 ? new Uint8Array(NO_ROOM).buffer : input,
+      ...(i > 0 && { after: i - 1 }),
+    }));
+    const { result, runs } = await timed(
+      ids.filter((id) => id !== 11),
+      () => drive(options, ['fasttree'], [{ jobs, threads: 4 }, { jobs: [STATS] }, oracle('fasttree', fasttreeBatch(15), input)]),
+    );
+    const [ended, [stats], expected] = result;
+    return { ids, seen: ended.map((r) => seen(r)), stats: seen(stats), runs, expected: fromOracle(expected) };
+  },
+
+  // A batch whose instance's Worker faults while the producer holds the
+  // batch sized (the js producer buffers it half a second late), and the
+  // key's next batch, posted after it; then a batch whose Worker faults once
+  // it is done, half a second, and the key's next batch.
+  async lateFault(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, [idle], , [after]] = await drive(options, ['fasttree'], [
+      { jobs: [{ request: fasttreeBatch(0xfa18), payload: input, mode: 'late' }, { request: fasttreeBatch(17), payload: input }] },
+      { jobs: [{ request: fasttreeBatch(0xfa18), payload: input }] },
+      { wait: { ms: 500 } },
+      { jobs: [{ request: fasttreeBatch(18), payload: input }] },
+    ]);
+    return [...ended, idle, after].map((r) => seen(r));
+  },
+
+  // A batch on which the instance's Worker exits (node), and the key's next
+  // batch, posted after it.
+  async exit(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, expected] = await drive(options, ['fasttree'], [
+      { jobs: [{ request: fasttreeBatch(EXIT), payload: input }, { request: fasttreeBatch(16), payload: input, after: 0 }] },
+      oracle('fasttree', fasttreeBatch(16), input),
+    ]);
+    return { seen: ended.map((r) => seen(r)), expected: fromOracle(expected) };
+  },
+
+  // A host whose instance Workers do not start: two batches of one key
+  // posted at once, then a third, then stats.
+  async unstartable(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, [third], [stats]] = await drive(
+      options,
+      [],
+      [
+        { jobs: [{ request: fasttreeBatch(1), payload: input }, { request: fasttreeBatch(2), payload: input, after: 0 }] },
+        { jobs: [{ request: fasttreeBatch(3), payload: input }] },
+        { jobs: [STATS] },
+      ],
+      { entries: await families(['fasttree'], UNSTARTABLE_LOADER) },
+    );
+    return { seen: [...ended, third].map((r) => seen(r)), stats: seen(stats) };
   },
 
   // A batch whose instance traps, then the fingerprint's next batch.

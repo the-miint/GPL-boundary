@@ -19,7 +19,7 @@
   if (!node) {
     importScripts(here('../instance.js'), here('host.js'), here('pool.js'));
   }
-  const { ABI_VERSION, Instance, Refusal, refusal, unknownTool, copyOf, loadFactory, moduleBytes } = node
+  const { ABI_VERSION, Instance, Refusal, refusal, unknownTool, copyOf, loadFactory, moduleBytes, pathError, directories, tally } = node
     ? require('../instance.js')
     : self.GplBoundaryInstance;
   const { LAYOUT, HOST_VERSION } = node ? require('./host.js') : self.GplBoundaryWorkerHost;
@@ -106,6 +106,11 @@
   // The instance Workers, a slot each (pool.js), once the host has
   // started.
   let pool = null;
+  // The files the host put: path → its one copy, in shared memory, mounted
+  // in every instance Worker; and the directories every instance starts
+  // with.
+  const files = new Map();
+  let freshDirectories = null;
   // The close request, once taken.
   let closing = null;
 
@@ -217,6 +222,9 @@
     describe: { tool: 'string!' },
     batch: { tool: 'string!', config: 'json', batch_id: 'uint', session: 'uint' },
     stats: {},
+    put_file: { path: 'string!' },
+    remove_file: { path: 'string!' },
+    take_file: { tool: 'string!', config: 'json', session: 'uint', path: 'string!' },
     close: {},
   };
 
@@ -263,8 +271,8 @@
         return { error: `request: ${kind}.${key}: an unsigned integer` };
       }
     }
-    if (withPayload && kind !== 'batch') {
-      return { error: `request: ${kind} takes no payload (only a batch does)` };
+    if (withPayload && kind !== 'batch' && kind !== 'put_file') {
+      return { error: `request: ${kind} takes no payload (only batch and put_file do)` };
     }
     return { kind, fields };
   }
@@ -301,6 +309,12 @@
       route(entry, fields, payloadLength > 0 ? { offset: payload, length: payloadLength } : null);
     } else if (kind === 'stats') {
       answer(entry, stats());
+    } else if (kind === 'put_file') {
+      answer(entry, putFile(fields.path, payload, payloadLength));
+    } else if (kind === 'remove_file') {
+      answer(entry, removeFile(fields.path));
+    } else if (kind === 'take_file') {
+      takeFile(entry, fields);
     } else {
       closing = entry;
       drained();
@@ -368,7 +382,7 @@
           complete(entry);
         }
       },
-      (error) => crashed(slot, error),
+      () => {},
     );
   }
 
@@ -416,7 +430,7 @@
           pool.end(slot, true);
         }
       },
-      () => pool.end(slot, true),
+      () => {},
     );
   }
 
@@ -465,7 +479,7 @@
       return;
     }
     const key = JSON.stringify([session, fingerprint.fingerprint]);
-    entry.call = { request: { batch: { tool, config, batch_id: batchId } }, payload };
+    entry.message = { call: { request: { batch: { tool, config, batch_id: batchId } }, payload } };
     entry.phase = 'queued';
     pool.submit(key, { family, session, fingerprint: fingerprint.fingerprint }, entry);
   }
@@ -475,6 +489,7 @@
   function stats() {
     const now = performance.now();
     const total = { ...retired };
+    tallyInto(total, copies);
     for (const slot of pool.instances()) {
       tallyInto(total, slot.copies);
     }
@@ -499,18 +514,27 @@
   }
 
   // A Worker's messages, as answers to what was posted to it, in order;
-  // the copies each reports are its slot's.
+  // the copies each reports are its slot's. A fault it reports, an error or
+  // its exit fails every answer still awaited, and loses the slot (lost).
   function channel(worker, slot) {
     const waiting = [];
     let ended = null;
     const deliver = (data) => {
+      if (data?.fault !== undefined) {
+        fail(new Error(`the instance Worker failed: ${data.fault}`));
+        return;
+      }
       if (data?.copies !== undefined) {
         slot.copies = data.copies;
       }
       waiting.shift()?.resolve(data);
     };
     const fail = (error) => {
-      ended ??= error;
+      if (ended !== null) {
+        return;
+      }
+      ended = error;
+      lost(slot, error);
       for (const next of waiting.splice(0)) {
         next.reject(ended);
       }
@@ -565,7 +589,7 @@
         answer(entry, refusal(`family ${name}: an instance did not start: ${error.message}`, entry.echo));
       }
     };
-    slot.channel.ask({ load: { family: name, wasm: family.wasm, poolSize: 0, region: memory } }).then((loaded) => {
+    slot.channel.ask({ load: { family: name, wasm: family.wasm, poolSize: 0, region: memory, files: [...files] } }).then((loaded) => {
       if (loaded.loaded === undefined) {
         failed(new Error(loaded.error));
         return;
@@ -593,18 +617,22 @@
     }
     entry.slot = slot;
     entry.phase = 'running';
-    slot.channel.ask({ call: entry.call }).then(
+    // A Worker that fails is lost (channel): the ask's rejection is not.
+    slot.channel.ask(entry.message).then(
       (answered) => called(entry, answered),
-      (error) => crashed(slot, error),
+      () => {},
     );
     return true;
   }
 
-  function dead(entry, error) {
-    answer(entry, { success: false, error, ...entry.echo, dead: true });
+  // Answer a request whose instance failed as it ran: a batch dead, a take
+  // refused (it ran no module code of its own).
+  function dead(entry, why) {
+    const error = `the module failed, and its instance is discarded: ${why}`;
+    answer(entry, entry.kind === 'take' ? refusal(`take_file: ${error}`) : { success: false, error, ...entry.echo, dead: true });
   }
 
-  // A key's Worker answered a call.
+  // A key's Worker answered a call or a take.
   function called(entry, answered) {
     const slot = entry.slot;
     entry.heldOutputs = answered.held === true;
@@ -613,10 +641,23 @@
       settle(entry, entry.failing);
       return;
     }
+    // Its Worker no longer holds the host's files: it did not run the
+    // request, which goes on, first of its key's, on a new Worker.
+    if (answered.diverged !== undefined) {
+      // A take starts no Worker: its instance, and the file, are gone.
+      if (entry.kind === 'take') {
+        pool.end(slot, true);
+        answer(entry, unserved(entry));
+        return;
+      }
+      entry.phase = 'queued';
+      entry.slot = null;
+      pool.retry(slot);
+      return;
+    }
     if (answered.failed !== undefined || answered.error !== undefined) {
       pool.end(slot, true);
-      const why = answered.failed ?? `the instance Worker failed: ${answered.error}`;
-      dead(entry, `the module failed, and its instance is discarded: ${why}`);
+      dead(entry, answered.failed ?? `the instance Worker failed: ${answered.error}`);
       return;
     }
     // Cancelled while it ran: a cancel does not stop a run.
@@ -625,10 +666,15 @@
       return;
     }
     if (answered.refused !== undefined) {
-      answer(entry, refusal(answered.refused, entry.echo));
+      const why = entry.kind === 'take' ? `take_file: ${answered.refused} serving ${entry.fingerprint}` : answered.refused;
+      answer(entry, refusal(why, entry.echo));
       return;
     }
     const { reply } = answered;
+    if (entry.kind === 'take') {
+      answer(entry, reply, [{ size: reply.size }]);
+      return;
+    }
     if (reply.dead === true) {
       // A panic the module caught (it has no batch_id): the instance is
       // discarded.
@@ -644,22 +690,130 @@
     answer(entry, { ...reply, outputs: outputs.map(({ label, size }) => ({ label, size })) }, outputs);
   }
 
-  // A key's Worker failed (its error event, or it exited) with a request
-  // in it.
-  function crashed(slot, error) {
+  // A key's Worker failed (its error event, its exit, or a fault it
+  // reported), once: it is ended, its queued requests going on on a new
+  // one. Its running request is answered dead; one whose outputs it held
+  // fails 6. One that is loading is answered by its load (startInstance).
+  function lost(slot, error) {
+    if (slot.ended || slot.loading) {
+      return;
+    }
     const entry = slot.running;
     pool.end(slot, true);
     if (entry === null || !held.has(entry.at)) {
       return;
     }
-    entry.heldOutputs = false;
     if (entry.failing !== null) {
+      entry.heldOutputs = false;
       settle(entry, entry.failing);
-    } else if (entry.phase === 'giving') {
+    } else if (entry.phase === 'running') {
+      dead(entry, error.message);
+    } else if (entry.heldOutputs) {
+      entry.heldOutputs = false;
       settle(entry, FAILURE.INSTANCE);
-    } else {
-      dead(entry, `the module failed, and its instance is discarded: ${error.message}`);
     }
+  }
+
+  // Post a change of the host's files to a slot's Worker. One that cannot
+  // make it refuses every call and take after it (diverged), which the
+  // coordinator then runs on a new Worker, or refuses (called).
+  function tell(slot, message) {
+    slot.channel.ask(message).then(
+      () => {},
+      () => {},
+    );
+  }
+
+  // Why a file cannot be put at `path`, or null: the host's own files, or a
+  // directory every instance has. What an instance Worker holds there is
+  // not checked: one that cannot hold the file is ended (tell).
+  function clashOf(path) {
+    for (const file of files.keys()) {
+      if (path.startsWith(`${file}/`)) {
+        return `${file} is a file the host put`;
+      }
+      if (file.startsWith(`${path}/`)) {
+        return `${path} is a directory of files the host put`;
+      }
+    }
+    if (freshDirectories.has(path)) {
+      return `${path} is a directory in every instance`;
+    }
+    return null;
+  }
+
+  // put_file: the payload copied once, into shared memory the host keeps,
+  // and mounted, not copied, in every instance Worker, and in every one
+  // started later.
+  function putFile(path, at, length) {
+    const invalid = pathError(path);
+    if (invalid !== null) {
+      return refusal(`put_file: ${invalid}`);
+    }
+    const clash = clashOf(path);
+    if (clash !== null) {
+      return refusal(`put_file ${path}: ${clash}`);
+    }
+    const copy = new Uint8Array(new SharedArrayBuffer(length));
+    copy.set(bytes.subarray(at, at + length));
+    tally(copies, 'in', length);
+    files.set(path, copy);
+    for (const slot of pool.instances()) {
+      tell(slot, { put: { path, bytes: copy } });
+    }
+    return { success: true };
+  }
+
+  function removeFile(path) {
+    if (!files.has(path)) {
+      return refusal(`remove_file ${path}: not a file the host put`);
+    }
+    files.delete(path);
+    for (const slot of pool.instances()) {
+      tell(slot, { remove: { path } });
+    }
+    return { success: true };
+  }
+
+  function unserved({ take: { tool, session, path } }) {
+    return refusal(
+      `take_file ${path}: no instance serves ${tool} with this config in session ${session}: none ran a batch of it, or its instance was ended`,
+    );
+  }
+
+  // take_file: queued on its key's Worker, behind the key's requests; it
+  // starts no Worker.
+  function takeFile(entry, { tool, config = null, session = 0, path }) {
+    const family = toolFamily.get(tool);
+    if (family === undefined) {
+      answer(entry, unknownTool(tool));
+      return;
+    }
+    const invalid = pathError(path);
+    if (invalid !== null) {
+      answer(entry, refusal(`take_file: ${invalid}`));
+      return;
+    }
+    if (files.has(path)) {
+      answer(entry, refusal(`take_file ${path}: a file the host put; remove_file removes it`));
+      return;
+    }
+    const fingerprint = fingerprintOf(family, tool, config, {});
+    if (!fingerprint.success) {
+      answer(entry, refusal(fingerprint.error));
+      return;
+    }
+    const key = JSON.stringify([session, fingerprint.fingerprint]);
+    entry.kind = 'take';
+    entry.take = { tool, session, path };
+    if (!pool.has(key)) {
+      answer(entry, unserved(entry));
+      return;
+    }
+    entry.fingerprint = fingerprint.fingerprint;
+    entry.message = { take: { path } };
+    entry.phase = 'queued';
+    pool.submit(key, { family, session, fingerprint: fingerprint.fingerprint }, entry);
   }
 
   // Once every request posted before the close is answered: end the
@@ -759,6 +913,7 @@
         }
         family.factory = loadFactory(name, loader);
         family.control = control(name, family);
+        freshDirectories ??= directories(family.control.module.FS);
         families.set(name, family);
         const init = family.control.ask({ init: {} });
         if (!init.success) {

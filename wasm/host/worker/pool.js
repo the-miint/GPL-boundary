@@ -117,6 +117,20 @@
       return left;
     }
 
+    // The slot's running request did not run (its Worker refused it): it
+    // goes back to the head of its key's queue, and the slot is ended, its
+    // requests going on, in order, on a new slot.
+    retry(slot) {
+      slot.queue.unshift(slot.running);
+      slot.running = null;
+      return this.end(slot, true);
+    }
+
+    // Whether `key` has a slot, or waits for one.
+    has(key) {
+      return this.slots.has(key) || this.waiting.has(key);
+    }
+
     // Start nothing more: the waiting keys are dropped (their requests are
     // the caller's to answer), and no timer is armed. Slots are ended only
     // by end().

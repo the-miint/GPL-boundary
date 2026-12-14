@@ -250,7 +250,7 @@ written part of one.
 | 3 | the host closed, or was closing when the mailbox was taken (see `close`) |
 | 4 | the producer cancelled it |
 | 5 | the reply has more outputs than a mailbox holds |
-| 6 | the instance failed as it gave up the outputs: it is discarded |
+| 6 | the instance or its Worker failed while it held the outputs (before or as it gave them up): it is discarded |
 
 The header's `failure` says why the host failed:
 
@@ -281,14 +281,17 @@ failure's has `error`, a message for people. A request the host cannot read
 (not UTF-8, not JSON, not an object with one key, an unknown kind, an
 unknown or missing field, a field of the wrong type) is refused with an
 `error` that starts `request: `, and nothing else (as the module refuses
-one, it carries no `batch_id`). Only a batch takes a payload; on any other
-kind it is refused.
+one, it carries no `batch_id`). Only `batch` and `put_file` take a payload;
+on any other kind it is refused.
 
 | Request | Reply |
 |---|---|
 | `{"init":{}}` | `{"success":true,"host_version":1,"abi_version":N,"gpl_boundary_version":"…","tools":[{"name":…,"schema_version":…},…]}`: every family's tools, sorted by name |
 | `{"describe":{"tool":"<name>"}}` | `{"success":true,"description":{…}}`, the tool's `--describe` in this build |
 | `{"batch":{"tool":"<name>","config":{…},"batch_id":N,"session":S}}`, with the input as the payload | the batch's reply (below) |
+| `{"put_file":{"path":"…"}}`, with the file as the payload | `{"success":true}` (see "Files") |
+| `{"remove_file":{"path":"…"}}` | `{"success":true}` (see "Files") |
+| `{"take_file":{"tool":"<name>","config":{…},"session":S,"path":"…"}}` | `{"success":true,"size":N}`, the file as output 0 (see "Files") |
 | `{"stats":{}}` | `{"success":true,"instances":[…],"waiting":[…],"copies":{"in":…,"bytesIn":…,"out":…,"bytesOut":…}}` (below) |
 | `{"close":{}}` | `{"success":true}`, once every request posted before it is answered |
 
@@ -309,10 +312,16 @@ with the outputs in the order the tool's description lists them, as the
 mailbox's output table has them. A batch the module refuses gets
 `{"success":false,"error":"…","batch_id":N}` and no outputs, and so does a
 batch whose instance did not start (its error names the family), or whose
-input the instance's memory has no room for. A trap or an exception in the
-instance (`wasm/ABI.md`, "Failures"), or a reply saying the instance is
-dead, is answered `{"success":false,"error":"…","batch_id":N,"dead":true}`:
-the instance Worker is ended, and the key's next batch runs on a new one.
+input the instance's memory has no room for (the instance serves on). A
+trap or an exception in the instance (`wasm/ABI.md`, "Failures"), a reply
+saying the instance is dead, and a fault of its Worker while it runs the
+batch (an exception nothing in the Worker caught, its exit) are answered
+`{"success":false,"error":"…","batch_id":N,"dead":true}`: the instance
+Worker is ended, and the key's next batch runs on a new one. A batch whose
+outputs the instance held when its Worker faulted, or that failed as it gave
+them up, is set FAILED with `failure` 6. A Worker that faults while it runs
+nothing is ended, and its key's next batch runs on a new one. Each is
+answered once.
 
 The fingerprint is asked of the family's instance in the coordinator. One
 that fails as it is asked is discarded and a new one asked, whose answer is
@@ -380,6 +389,47 @@ is ended. A Worker that is loading or running a request is never ended for
 room or for idleness. Ending a Worker ends its instance, and a loaded index
 or model with it; the key's next request starts a new one.
 
+## Files
+
+Paths in a config (`index_path`, `training_path`) name files in the
+instance's own file system, in memory. A path the host puts or takes is
+absolute, with no empty, `.` or `..` segment, and not under `/dev` or
+`/proc`. As with the inline host (`wasm/host/inline/API.md`, "Files"):
+
+- `put_file` copies the payload once, into the host, and puts the file in
+  every instance Worker alive and every one started later, read-only,
+  without copying it again. A file put before at the path is replaced.
+  Refused: a path under a file the host put, a path holding files the host
+  put, and a directory every instance has (`/tmp`). It is answered once the
+  file is posted to the Workers, not once each holds it: a Worker runs what
+  it is posted in order, so a batch posted after the put sees the file (one
+  posted before it, and not yet run, may too). Unlike the inline host's, a
+  put is not refused for what a Worker holds at the path: a Worker that
+  cannot hold the file (a tool wrote a file where its directory would go)
+  runs nothing more. Its key's batches go on, in order, on a new Worker,
+  holding the host's files; a take queued on it is refused as unserved.
+  That Worker's own files are gone with it.
+- `remove_file` removes a file the host put, from the host and every
+  instance Worker (a tool's file renamed over it too). A path the host did
+  not put is refused.
+- `take_file` takes a file a tool wrote out of the instance Worker of the
+  key (`session`, 0 if not given, and the fingerprint of `tool` with
+  `config`): the reply is `{"success":true,"size":N}`, and the file is
+  output 0, `size` bytes, written into the buffer the producer gives at
+  BUFFERED; then it is removed from the instance (a take cancelled before
+  that leaves it there). A take is queued behind the key's batches, so it
+  sees the files the batches posted before it wrote. It starts no Worker.
+  Refused: a key with no Worker (none ran a batch of it, or its Worker was
+  ended), a path with no file in the Worker, and a path the host put. A take
+  is never answered `dead`: a Worker that fails during one refuses it.
+
+A tool writes its files in a directory that exists in its instance: `/` and
+`/tmp` in every instance, or one a put file is in. They stay in that
+instance Worker only: one that is ended (idle, for room, or after a
+failure) takes them with it. To hand a file one tool wrote to another, take
+it and put it: bowtie2-build's index, then bowtie2-align; prodigal-train's
+model, then prodigal.
+
 ## Copies
 
 The instance Worker copies a batch's payload from the region into its
@@ -388,5 +438,7 @@ gave: one copy each way between the region and an instance. A producer
 whose own memory is the region (a C or C++ client) makes no other; one
 whose memory is not (a JavaScript bridge in DuckDB's Worker) copies its
 input into the region and its outputs out of it. The coordinator copies the
-request and the reply, which are JSON. `stats` counts the instance Workers'
-copies.
+request and the reply, which are JSON. A put file is copied once, from the
+region into the host; a taken file once, from its instance into the
+region. `stats` counts these copies: `in` the inputs and the put files,
+`out` the outputs and the taken files.

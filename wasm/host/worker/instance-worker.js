@@ -19,7 +19,8 @@
 // between the region and its instance, {in, bytesIn, out, bytesOut}.
 // `region` is the host's shared WebAssembly.Memory (PROTOCOL.md): a payload
 // is read from it, and outputs written into it.
-//   {load: {family, wasm, poolSize, region}}
+//   {load: {family, wasm, poolSize, region, files}}: `files` the host's put
+//   files, [[path, bytes]], mounted as `put` mounts them
 //       → {loaded: {shared}}
 //   {call: {request, payload}}: payload {offset, length} in the region, or
 //   null; the input's one copy is from there into the instance
@@ -29,15 +30,25 @@
 //         request or the input; the instance serves on
 //       → {failed: message}: a trap or an exception: the instance is
 //         unusable
+//   {take: {path}}: a file a tool wrote, held as the reply's one output
+//       → {reply: {success, size}, held: true}
+//       → {refused: message}: no file at the path
 //   {give: {offsets}}: copy each held output into the region at its
-//   offset (one offset for each), then free the reply
+//   offset (one offset for each), then free the reply (a held file is
+//   removed from the instance)
 //       → {given: count} (0 when none is held), or {failed: message} if
 //         the free fails
-//   {free: {}}: free the held reply
+//   {free: {}}: free the held reply (a held file stays)
 //       → {freed: count} (0 when none is held), or {failed: message}
 //   {put: {path, bytes}} → {put: path}: mounted read-only, not copied
 //                          (canOwn)
-//   {take: {path}}       → {bytes}: the file, copied out
+//   {remove: {path}}     → {removed: path}: what is at the path, gone
+// A put or remove that fails leaves the instance without the host's files:
+// it answers {diverged: message}, and so does every call and take after it,
+// which it does not run. An uncaught exception in this Worker (a pthread's
+// error, rethrown here, among them) is a fault: the Worker posts {fault:
+// message} and does nothing more, answering nothing, so a message the host
+// posted before it learnt of the fault copies nothing.
 
 'use strict';
 
@@ -50,7 +61,7 @@
   }
 
   const threads = node ? require('node:worker_threads') : null;
-  const { EMPTY, Instance, ModuleFailure, Refusal, loadFactory, mount } = node
+  const { EMPTY, Instance, ModuleFailure, Refusal, fsError, loadFactory, mount, tally } = node
     ? require('../instance.js')
     : (importScripts(new URL('../instance.js', self.location.href).href), self.GplBoundaryInstance);
   const loader = node ? threads.workerData?.loader : new URL(self.location.href).searchParams.get('loader');
@@ -68,8 +79,12 @@
   let instance = null;
   let region = null;
   // The reply of the last call, while its outputs are held: {handle,
-  // outputs}.
+  // outputs}; or the file of the last take: {file, size}.
   let held = null;
+  // Why the instance no longer holds the host's files, once a put or remove
+  // failed.
+  let diverged = null;
+  let faulted = false;
   const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
 
   function loaded() {
@@ -101,7 +116,7 @@
   }
 
   const HANDLERS = {
-    async load({ family, wasm, poolSize, region: memory }) {
+    async load({ family, wasm, poolSize, region: memory, files = [] }) {
       if (instance !== null) {
         throw new Error(`loaded already (family ${instance.family})`);
       }
@@ -111,11 +126,21 @@
       region = memory;
       instance = new Instance(family, { factory: factory(family), wasm }, copies, { poolSize });
       await instance.ready;
+      for (const [path, bytes] of files) {
+        try {
+          mount(instance.module.FS, path, bytes);
+        } catch (error) {
+          throw new Error(`a new instance cannot hold ${path}: ${fsError(error)}`);
+        }
+      }
       return { loaded: { shared: instance.shared } };
     },
 
     call({ request, payload }) {
       const into = loaded();
+      if (diverged !== null) {
+        return { diverged };
+      }
       if (held !== null) {
         throw new Error('call: the last reply is still held: give or free it first');
       }
@@ -137,8 +162,23 @@
       if (held === null) {
         return { given: 0 };
       }
-      if (!Array.isArray(offsets) || offsets.length !== held.outputs.length) {
-        throw new Error(`give: ${offsets?.length} offsets for ${held.outputs.length} outputs`);
+      const count = held.file === undefined ? held.outputs.length : 1;
+      if (!Array.isArray(offsets) || offsets.length !== count) {
+        throw new Error(`give: ${offsets?.length} offsets for ${count} outputs`);
+      }
+      if (held.file !== undefined) {
+        const { file, size } = held;
+        held = null;
+        const FS = into.module.FS;
+        const stream = FS.open(file, 'r');
+        try {
+          FS.read(stream, inRegion(offsets[0], size), 0, size, 0);
+        } finally {
+          FS.close(stream);
+        }
+        tally(copies, 'out', size);
+        FS.unlink(file);
+        return { given: 1 };
       }
       return guarded(() => {
         const { handle, outputs } = held;
@@ -154,6 +194,10 @@
       if (held === null) {
         return { freed: 0 };
       }
+      if (held.file !== undefined) {
+        held = null;
+        return { freed: 1 };
+      }
       return guarded(() => {
         const { handle, outputs } = held;
         held = null;
@@ -163,25 +207,78 @@
     },
 
     put({ path, bytes }) {
-      mount(loaded().module.FS, path, bytes);
-      return { put: path };
+      return keeping(`it cannot hold ${path}`, () => {
+        mount(loaded().module.FS, path, bytes);
+        return { put: path };
+      });
+    },
+
+    remove({ path }) {
+      return keeping(`it cannot remove ${path}`, () => {
+        const FS = loaded().module.FS;
+        if (FS.analyzePath(path).exists) {
+          FS.unlink(path);
+        }
+        return { removed: path };
+      });
     },
 
     take({ path }) {
-      return { bytes: loaded().module.FS.readFile(path) };
+      const FS = loaded().module.FS;
+      if (diverged !== null) {
+        return { diverged };
+      }
+      if (held !== null) {
+        throw new Error('take: the last reply is still held: give or free it first');
+      }
+      const found = FS.analyzePath(path);
+      if (!found.exists || !FS.isFile(found.object.mode)) {
+        return { refused: `no file ${path} in the instance` };
+      }
+      const { size } = FS.stat(path);
+      held = { file: path, size };
+      return { reply: { success: true, size }, held: true };
     },
   };
 
+  // Change the instance's files with `body`; one that fails leaves the
+  // instance diverged from the host's files.
+  function keeping(what, body) {
+    try {
+      return body();
+    } catch (error) {
+      diverged ??= `${what}: ${fsError(error)}`;
+      return { diverged };
+    }
+  }
+
+  // An uncaught exception: posted once, and the Worker does nothing more.
+  function fault(error) {
+    if (faulted) {
+      return;
+    }
+    faulted = true;
+    post({ fault: error?.message ?? String(error) });
+  }
+
   async function handle(message) {
+    if (faulted) {
+      return;
+    }
     try {
       const [kind, ...more] = Object.keys(message ?? {});
       const handler = HANDLERS[kind];
       if (handler === undefined || more.length > 0) {
         throw new Error(`not a message: ${JSON.stringify(Object.keys(message ?? {}))}`);
       }
-      post({ ...(await handler(message[kind])), copies: { ...copies } });
+      const answer = await handler(message[kind]);
+      if (!faulted) {
+        post({ ...answer, copies: { ...copies } });
+      }
     } catch (error) {
-      post({ error: error?.message ?? String(error), copies: { ...copies } });
+      if (!faulted) {
+        post({ error: error?.message ?? String(error), copies: { ...copies } });
+      }
     }
   }
 
@@ -191,8 +288,18 @@
     queue = queue.then(() => handle(message));
   };
   if (node) {
+    process.on('uncaughtException', fault);
+    process.on('unhandledRejection', fault);
     threads.parentPort.on('message', receive);
   } else {
+    self.addEventListener('error', (event) => {
+      event.preventDefault();
+      fault(event.error ?? event.message);
+    });
+    self.addEventListener('unhandledrejection', (event) => {
+      event.preventDefault();
+      fault(event.reason);
+    });
     self.onmessage = (event) => receive(event.data);
   }
 })();
