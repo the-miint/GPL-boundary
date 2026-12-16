@@ -15,10 +15,9 @@
 # has the unit tests write, and, beside the module with threads, the C test
 # producer it builds: run scripts/check-wasm.sh on every variant first
 # (make check-wasm does, then this). Needs node, which scripts/wasm-env.sh
-# checks against its pin, timeout, and Chrome (or Chromium): $CHROME, or the
-# first of google-chrome, google-chrome-stable, chromium, chromium-browser on
-# PATH, or Google Chrome's macOS application. No build toolchain: CI runs
-# this on the modules its wasm job's legs built and uploaded.
+# checks against its pin, timeout, and Chrome (or Chromium; wasm-env.sh's
+# find_chrome says where it looks). No build toolchain: CI runs this on the
+# modules its wasm job's legs built and uploaded.
 #
 # Usage: scripts/check-wasm-hosts.sh [dist]
 #   dist: the directory holding each variant's module (default
@@ -29,20 +28,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/wasm-env.sh" --node
 check_timeout
 
-if [ -z "${CHROME:-}" ]; then
-    for name in google-chrome google-chrome-stable chromium chromium-browser; do
-        if command -v "$name" >/dev/null; then
-            CHROME=$(command -v "$name")
-            break
-        fi
-    done
-fi
-mac_chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-if [ -z "${CHROME:-}" ] && [ -x "$mac_chrome" ]; then
-    CHROME=$mac_chrome
-fi
-[ -n "${CHROME:-}" ] || die "no Chrome: set CHROME, or put google-chrome or chromium on PATH"
-[ -x "$CHROME" ] || die "CHROME=$CHROME is not an executable"
+find_chrome
 
 dist=$(cd "${1:-$root/target/wasm-dist}" && pwd)
 for variant in $VARIANTS; do
@@ -62,7 +48,7 @@ for variant in $VARIANTS; do
 done
 
 cd "$root"
-export GB_DIST=$dist GB_FAMILIES="${families# }" GB_THREADS_VARIANT=$THREADS_VARIANT CHROME
+export GB_DIST=$dist GB_FAMILIES="${families# }" GB_THREADS_VARIANT=$THREADS_VARIANT
 timeout "$TIMEOUT_SECONDS" node --test wasm/host/inline/families.test.mjs wasm/host/worker/instance.test.mjs \
     wasm/host/worker/pool.test.mjs wasm/host/worker/host.test.mjs
 # Apart from the other tests: the probes time how fast Workers wake.

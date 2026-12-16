@@ -7,10 +7,11 @@
 # one of them lacks, or CI building with a toolchain other than the pins. So
 # are the module's exports: src/module/exports.rs defines them,
 # scripts/build-wasm.sh exports them, wasm/test/module.mjs checks them, and
-# the hosts call them (wasm/host/instance.js, which both hosts use). And the inline
-# host's check on every family at once (scripts/check-wasm-hosts.sh) runs in
-# make check-wasm and in CI's wasm-hosts job, on the modules the wasm job
-# uploads.
+# the hosts call them (wasm/host/instance.js, which both hosts use). And the
+# hosts' checks on every family at once (scripts/check-wasm-hosts.sh) run in
+# make check-wasm and in CI's wasm-hosts job, on the modules and the C test
+# producer the wasm job uploads; every JavaScript test under wasm/ runs in
+# scripts/check-wasm.sh or scripts/check-wasm-hosts.sh.
 #
 # Usage: bash tests/shell/check_build_lanes.sh
 
@@ -132,20 +133,41 @@ report "the module exports every function exports.rs defines, the tests check ea
 
 ok=0
 make_recipe check-wasm | grep -q '^	scripts/check-wasm-hosts\.sh$' && ok=1
-report "make check-wasm checks the inline host on every family" \
+report "make check-wasm checks the hosts on every family" \
     "the per-variant runs serve one family each; only this run serves them together" "$ok" \
     "the Makefile's check-wasm has no 'scripts/check-wasm-hosts.sh' line"
 
 hosts_node="$(printf '%s\n' "$HOSTS_JOB" | sed -n 's/^[[:space:]]*node-version:[[:space:]]*\([0-9]*\)[[:space:]]*$/\1/p' | head -n 1)"
 ok=0
 printf '%s\n' "$WASM_JOB" | grep -q 'name: wasm-dist-\${{ matrix\.variant }}' &&
+    printf '%s\n' "$WASM_JOB" | grep -q '^ *target/wasm-dist/\${{ matrix\.variant }}/producer$' &&
     printf '%s\n' "$HOSTS_JOB" | grep -q '^    needs: wasm$' &&
     printf '%s\n' "$HOSTS_JOB" | grep -q 'pattern: wasm-dist-\*' &&
     printf '%s\n' "$HOSTS_JOB" | grep -q 'run: scripts/check-wasm-hosts\.sh$' &&
     [ -n "$node" ] && [ "$hosts_node" = "$node" ] && ok=1
-report "CI's wasm-hosts job checks the inline host on the modules the wasm job uploads" \
-    "without it CI never serves several families from one host, as miint does" "$ok" \
-    "the wasm job must upload wasm-dist-\${{ matrix.variant }}; wasm-hosts must need wasm, download wasm-dist-*, use node $node (has ${hosts_node:-none}) and run scripts/check-wasm-hosts.sh"
+report "CI's wasm-hosts job checks the hosts on the modules and the C test producer the wasm job uploads" \
+    "without it CI never serves several families from one host, as miint does, nor runs the Worker host" "$ok" \
+    "the wasm job must upload wasm-dist-\${{ matrix.variant }} with its producer/; wasm-hosts must need wasm, download wasm-dist-*, use node $node (has ${hosts_node:-none}) and run scripts/check-wasm-hosts.sh"
+
+# The JavaScript tests the two scripts run: the paths and globs on their
+# lines that are not comments.
+set -f
+lane_tests="$(cat "$ROOT/scripts/check-wasm.sh" "$ROOT/scripts/check-wasm-hosts.sh" 2> /dev/null |
+    grep -v '^[[:space:]]*#' | grep -o 'wasm/[A-Za-z0-9_/*.-]*\.test\.mjs' | sort -u)"
+unrun=
+for file in $(cd "$ROOT" && find wasm -name '*.test.mjs' | sort); do
+    matched=0
+    for pattern in $lane_tests; do
+        case "$file" in $pattern) matched=1 ;; esac
+    done
+    [ "$matched" = 1 ] || unrun="$unrun $file"
+done
+set +f
+ok=0
+[ -n "$lane_tests" ] && [ -z "$unrun" ] && ok=1
+report "every JavaScript test under wasm/ runs in scripts/check-wasm.sh or scripts/check-wasm-hosts.sh" \
+    "a test file no lane names never runs, locally or in CI, and nothing says so" "$ok" \
+    "not run:$unrun"
 
 echo ""
 if [ $FAILED -eq 0 ]; then

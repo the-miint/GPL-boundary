@@ -294,6 +294,36 @@ const CHECKS = [
     { needs: [], pageErrors: /a trap on a pthread/ },
   ),
 
+  // A run that finds its instance's pool too small (the test loader's, one
+  // short) is answered with an error naming the thread it could not start,
+  // not left to hang, for bowtie2-build and for bowtie2-align, and its
+  // instance is kept: a run at one thread, which starts none, runs. A
+  // browser's only (node ignores the pool's limits).
+  ...each(
+    'smallPool',
+    'a run whose pool is too small for its threads is answered with an error, and one at one thread runs',
+    ({ short, built, shortAlign, aligned }) => {
+      for (const [what, result, error] of [
+        ['bowtie2-build at three threads', short, 'could not start index-building pool thread 2 of 2: '],
+        ['bowtie2-align at two threads', shortAlign, 'could not start alignment thread 2 of 2: '],
+      ]) {
+        const reply = done(result, what);
+        assert.deepEqual(Object.keys(reply).sort(), ['batch_id', 'error', 'success'], `${what}: ${JSON.stringify(reply)}`);
+        assert.equal(reply.success, false, what);
+        assert.ok(reply.error.includes(error), `${what}: ${reply.error}`);
+      }
+      for (const [what, result] of [
+        ['bowtie2-build at one thread', built],
+        ['bowtie2-align at one thread', aligned],
+      ]) {
+        const reply = done(result, what);
+        assert.equal(reply.success, true, `${what}: ${reply.error}`);
+      }
+      assert.ok(built.reply.result.index_files.length > 0, JSON.stringify(built.reply.result));
+    },
+    { where: ['chrome'], needs: [] },
+  ),
+
   // Files: a take waits behind the batch posted before it; a file put
   // where an instance has a file of its own ends that instance; a put is
   // copied once, into the host, and seen by later batches on every Worker,

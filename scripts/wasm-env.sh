@@ -5,7 +5,10 @@
 #   . scripts/wasm-env.sh --node    (node alone: scripts/check-wasm-hosts.sh)
 #
 # check_timeout, for a script that runs a test under `timeout`
-# $TIMEOUT_SECONDS, checks that it is on PATH.
+# $TIMEOUT_SECONDS, checks that it is on PATH. find_chrome, for a script
+# whose tests run in Chrome (or Chromium), sets and exports CHROME: $CHROME,
+# or the first of google-chrome, google-chrome-stable, chromium,
+# chromium-browser on PATH, or Google Chrome's macOS application.
 #
 # It checks the toolchain against the pins below, refuses an unknown variant,
 # and sets, for the variant:
@@ -56,6 +59,24 @@ check_node() {
 
 check_timeout() {
     command -v timeout >/dev/null || die "timeout not on PATH (GNU coreutils)"
+}
+
+find_chrome() {
+    if [ -z "${CHROME:-}" ]; then
+        for name in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$name" >/dev/null; then
+                CHROME=$(command -v "$name")
+                break
+            fi
+        done
+    fi
+    mac_chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    if [ -z "${CHROME:-}" ] && [ -x "$mac_chrome" ]; then
+        CHROME=$mac_chrome
+    fi
+    [ -n "${CHROME:-}" ] || die "no Chrome: set CHROME, or put google-chrome or chromium on PATH"
+    [ -x "$CHROME" ] || die "CHROME=$CHROME is not an executable"
+    export CHROME
 }
 
 if [ "${1:-}" = --node ]; then

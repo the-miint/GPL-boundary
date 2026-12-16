@@ -4,7 +4,9 @@
 // Chrome a page served cross-origin isolated (browser/server.mjs, with
 // /wasm/ the checkout's and /dist/ GB_DIST) imports it, driven over the
 // DevTools protocol (browser/cdp.mjs). The test files that use it run under
-// scripts/check-wasm-hosts.sh, with GB_DIST, GB_FAMILIES and CHROME set.
+// scripts/check-wasm-hosts.sh, with GB_DIST, GB_FAMILIES and CHROME set; the
+// Worker host's replay (../replay.test.mjs) uses inChrome alone, under
+// scripts/check-wasm.sh, with CHROME set.
 
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
@@ -48,30 +50,15 @@ export function inNodeAndChrome({ module, path, checks, more }) {
     }
   }
 
-  describe('chrome', { skip: !chrome && 'CHROME unset: scripts/check-wasm-hosts.sh sets it' }, () => {
-    let server;
-    let browser;
-
-    before(async () => {
-      server = await serve({ '/wasm/': `${root}/wasm`, ...(dist && { '/dist/': dist }) });
-      browser = await launchChrome({ chrome, scratch: `${root}/target/scratch` });
-    });
-
-    after(async () => {
-      await browser?.close();
-      await server?.close();
-    });
-
-    const open = () => browser.open(`${server.origin}${PAGE}`);
-
+  inChrome((chrome) => {
     for (const { name, title, where, skip, options = {}, check, pageErrors } of checks) {
       if (!where.includes('chrome')) {
         continue;
       }
       test(title, { skip, timeout: TIMEOUT_MS }, async (t) => {
-        const page = await open();
+        const page = await chrome.open();
         try {
-          check(await inPage(page, path, 'run', name, options), 'chrome', t);
+          check(await chrome.call(page, path, 'run', name, options), 'chrome', t);
           if (pageErrors === undefined) {
             assert.deepEqual(page.errors, [], 'no uncaught exception in the page or a Worker');
           } else {
@@ -86,6 +73,29 @@ export function inNodeAndChrome({ module, path, checks, more }) {
       });
     }
 
-    more?.({ open, call: (page, name, ...args) => inPage(page, path, name, ...args), timeout: TIMEOUT_MS });
+    more?.({ open: chrome.open, call: (page, name, ...args) => chrome.call(page, path, name, ...args), timeout: TIMEOUT_MS });
+  });
+}
+
+// Define Chrome tests on a page served cross-origin isolated, with /wasm/ the
+// checkout's and /dist/ `dist` (by default GB_DIST): `define(chrome)` defines
+// them with chrome.open() (a page; close it), chrome.call(page, path, name,
+// ...args) (call `name` of the module served at `path`) and chrome.timeout.
+export function inChrome(define, { dist: served = dist } = {}) {
+  describe('chrome', { skip: !chrome && 'CHROME unset: scripts/check-wasm-hosts.sh sets it' }, () => {
+    let server;
+    let browser;
+
+    before(async () => {
+      server = await serve({ '/wasm/': `${root}/wasm`, ...(served && { '/dist/': served }) });
+      browser = await launchChrome({ chrome, scratch: `${root}/target/scratch` });
+    });
+
+    after(async () => {
+      await browser?.close();
+      await server?.close();
+    });
+
+    define({ open: () => browser.open(`${server.origin}${PAGE}`), call: inPage, timeout: TIMEOUT_MS });
   });
 }

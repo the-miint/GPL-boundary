@@ -35,6 +35,8 @@ export const NO_ROOM = 54321;
 // The bowtie2 loader whose pthreads trap on the batch_id PTHREAD_TRAP.
 const PTHREAD_TRAP_LOADER = new URL('./pthread-trap-loader.js', import.meta.url);
 export const PTHREAD_TRAP = 0x7ead;
+// The bowtie2 loader whose instances' pools are one short (a browser's).
+const SMALL_POOL_LOADER = new URL('./small-pool-loader.js', import.meta.url);
 
 const file = (url) => (node ? fileURLToPath(url) : url.href);
 
@@ -616,6 +618,36 @@ const CASES = {
         aligned: aligned.map((result) => seen(result)),
         stats: seen(stats),
       };
+    } finally {
+      await host.close();
+    }
+  },
+
+  // With the bowtie2 module built with threads, its loader the test loader
+  // (small-pool-loader.js: each instance's pool one short): an index built
+  // at three threads; the same at one thread, its files taken and put; an
+  // alignment at two threads, then the same at one. A browser's only.
+  async smallPool(options) {
+    const build = (id, nthreads) => ({ batch: { tool: 'bowtie2-build', config: { index_path: '/tmp/sim', nthreads }, batch_id: id } });
+    const align = (id, nthreads) => ({ batch: { tool: 'bowtie2-align', config: { index_path: '/tmp/sim', nthreads }, batch_id: id } });
+    const reference = await payload(options.threads, 'reference');
+    const reads = await payload(options.threads, 'reads');
+    const host = await session(options, [], { entries: await threaded(options.threads, SMALL_POOL_LOADER) });
+    try {
+      const [[short], [built]] = await host.steps([
+        { jobs: [{ request: build(1, 3), payload: reference }] },
+        { jobs: [{ request: build(2, 1), payload: reference }] },
+      ]);
+      const files = built.reply?.result?.index_files ?? [];
+      const config = { index_path: '/tmp/sim', nthreads: 1 };
+      const [taken] = await host.steps([{ jobs: files.map((path) => take(path, { tool: 'bowtie2-build', config })) }]);
+      const puts = files.map((path, i) => put(path, taken[i].outputs[0]));
+      const [, [shortAlign], [aligned]] = await host.steps([
+        { jobs: puts },
+        { jobs: [{ request: align(3, 2), payload: reads }] },
+        { jobs: [{ request: align(4, 1), payload: reads }] },
+      ]);
+      return { short: seen(short), built: seen(built), shortAlign: seen(shortAlign), aligned: seen(aligned) };
     } finally {
       await host.close();
     }

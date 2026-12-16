@@ -397,7 +397,9 @@ each thread its key's batches start (the fingerprint's `threads`,
 browser a thread past them would fail to start, so a key's batches get the
 threads they ask for, and an `nthreads` above the logical cores the browser
 reports (`navigator.hardwareConcurrency`) is refused by the module, naming
-the knob.
+the knob. Were the pool short (a thread past it is EAGAIN, `wasm/ABI.md`),
+the batch would be answered with the tool's error naming the thread, and
+the instance kept.
 
 ## Files
 

@@ -4,9 +4,10 @@
 # (scripts/build-wasm.sh), loaded and called by the JavaScript tests in
 # wasm/test/ and served by the inline host's tests in wasm/host/inline/,
 # under node, both of which replay the parity cases the unit tests write
-# (src/module/parity.rs), and the Worker host's replay of them
-# (wasm/host/worker/replay.test.mjs; the Worker host's other tests run in
-# scripts/check-wasm-hosts.sh); then the unit tests' check of the replays.
+# (src/module/parity.rs), and the Worker host's replay of them, under node
+# and in Chrome (wasm/host/worker/replay.test.mjs; the Worker host's other
+# tests run in scripts/check-wasm-hosts.sh); then the unit tests' check of
+# the replays.
 # For the variant with threads it first builds the Worker host's C test
 # producer, which the Worker host's replay and scripts/check-wasm-hosts.sh
 # run.
@@ -16,6 +17,8 @@
 #            cargo feature of that name), or bowtie2-threads (bowtie2 built
 #            with threads: the atomics and bulk-memory target features).
 #            scripts/wasm-env.sh also checks the toolchain against its pins.
+# Needs Chrome (or Chromium) for the Worker host's replay: wasm-env.sh's
+# find_chrome says where it looks.
 #
 # The flags that every link of this crate for emscripten needs are in
 # build.rs, and the module's own in scripts/build-wasm.sh. The ones here are
@@ -30,6 +33,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/scripts/wasm-env.sh" "${1:-}"
+find_chrome
 
 target_dir=target/wasm$suffix
 runner=node
@@ -68,7 +72,7 @@ GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases "${unit_tests[@]}"
 # The module (built, as the tests are, with warnings as errors), through its
 # exports, the inline host and the Worker host; the JavaScript tests replay
 # the parity cases into $replay (the module), $replay_host (the inline host)
-# and $replay_worker (the Worker host).
+# and $replay_worker (the Worker host: node/ and chrome/ under it).
 module=$(scripts/build-wasm.sh "$variant" | tail -n 1)
 # Beside the module with threads, the Worker host's C test producer
 # (wasm/host/worker/test/producer.c), which scripts/check-wasm-hosts.sh runs:
@@ -103,11 +107,12 @@ GB_MODULE=$module GB_ABI_PAYLOADS=$payloads GB_ABI_CASES=$cases GB_ABI_REPLAY=$r
     wasm/host/worker/replay.test.mjs
 
 # Each replay, checked as the unit tests check each case in-process: the
-# module's, the Worker host's, and the inline host's but in the variant with
-# threads, which the inline host refuses. A failing check ends the script (pipefail); a filter
-# that matches no test passes, so the run must also report the check.
+# module's, the Worker host's in node and in Chrome, and the inline host's
+# but in the variant with threads, which the inline host refuses. A failing
+# check ends the script (pipefail); a filter that matches no test passes, so
+# the run must also report the check.
 checker=module::parity::tests::test_replayed_outputs_pass_their_checks
-replays=("$replay" "$replay_worker")
+replays=("$replay" "$replay_worker/node" "$replay_worker/chrome")
 if [ -z "$threads" ]; then
     replays+=("$replay_host")
 fi
