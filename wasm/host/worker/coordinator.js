@@ -422,8 +422,10 @@
   }
 
   // Settle a request failed (`failing`) while its Worker worked on it, once
-  // that Worker has answered or is gone: the Worker ended, its slot's next
-  // requests answered as the pool's end leaves them.
+  // that Worker has answered or is gone: the Worker ended. The requests the
+  // pool's end returns are already answered: a live slot gets here only
+  // after failHost, which failed every request it held, and an ended slot
+  // returns none.
   function settleFailing(entry) {
     if (entry.slot !== null) {
       pool.end(entry.slot, false);
@@ -443,8 +445,9 @@
 
   // A request its instance Worker is working on: running it, giving its
   // outputs, or freeing them. While that Worker is alive, the host's failure
-  // waits for its answer (`failing`, settleFailing), and so does a loss of
-  // the Worker; settle answers the request once.
+  // waits for its answer (`failing`, then settleFailing); if the Worker is
+  // lost meanwhile, lost settles the request instead. Either way, settle
+  // answers it once.
   function busy(entry) {
     return entry.phase === 'running' || entry.phase === 'giving' || entry.phase === 'freeing';
   }

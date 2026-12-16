@@ -103,7 +103,8 @@ memory, each key (a session and a fingerprint) on an instance Worker of its
 own. `make check-wasm` also replays the parity cases through the module and
 through both hosts: each tool's outputs, checked against the CLI's or native
 Linux's. It needs emsdk's `emcc` on PATH, rustup and node, at the versions
-`scripts/wasm-env.sh` pins (it checks each), and Chrome.
+`scripts/wasm-env.sh` pins (it checks each), coreutils' `timeout` (not on
+macOS by default) and Chrome.
 
 ## Introspection
 

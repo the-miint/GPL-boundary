@@ -877,16 +877,20 @@ const CASES = {
   // queued behind it.
   async takeAfterFault(options) {
     const input = await payload('fasttree', 'alignment');
-    const [[lost, taken]] = await drive(options, ['fasttree'], [
-      {
-        jobs: [
-          { request: fasttreeBatch(FAULT), payload: input },
-          { ...take('/tmp/fault.txt', { tool: 'fasttree', config: TREE }), after: 0 },
-        ],
-        threads: 2,
-      },
-    ]);
-    return { lost: seen(lost), taken: seen(taken) };
+    const { result, runs } = await timed([FAULT], () =>
+      drive(options, ['fasttree'], [
+        {
+          jobs: [
+            { request: fasttreeBatch(FAULT), payload: input },
+            { ...take('/tmp/fault.txt', { tool: 'fasttree', config: TREE }), after: 0 },
+          ],
+          threads: 2,
+        },
+      ]),
+    );
+    const [[lost, taken]] = result;
+    // The loader posts the run after writing the file.
+    return { lost: seen(lost), taken: seen(taken), wrote: !runs[0].missing };
   },
 
   // With the coordinator that starts one Worker only (node): a batch whose

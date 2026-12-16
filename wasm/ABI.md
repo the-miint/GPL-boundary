@@ -12,12 +12,12 @@ may call, what it owns, and what each request gets back. The code is
 
 `abi_version` is 2. `gb_abi_version()` returns it, and so does `init`. Once a
 release that ships the WebAssembly artifacts has shipped a version (none has
-yet), it is bumped on any change to an export's signature or meaning, to a request kind,
-or to a field of a request or reply (one added, renamed, removed or given
-another type); `module::tests::test_abi_version_landmark` pins it. It does
-not cover "Loading": a host reads it only from an instance that started. The
-fields a tool fills are the tool's: a description's contents, and a batch's
-`result` and outputs, change with the tool's `describe_version` and
+yet), it is bumped on any change to an export's signature or meaning, to a
+request kind, or to a field of a request or reply (one added, renamed, removed
+or given another type); `module::tests::test_abi_version_landmark` pins it. It
+does not cover "Loading": a host reads it only from an instance that started.
+The fields a tool fills are the tool's: a description's contents, and a
+batch's `result` and outputs, change with the tool's `describe_version` and
 `schema_version`, as natively.
 
 ## Loading

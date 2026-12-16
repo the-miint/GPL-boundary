@@ -206,11 +206,11 @@ fails or ends may leave a mailbox unanswered and its `state` unnotified.
   the list), and the host sees the cancel when it next looks at the mailbox.
   The host frees what it holds for the request, writes nothing more to its
   buffers, and sets FAILED with `failure` 4 (6 if the instance or its Worker
-  failed while it held the outputs: see "Failures"). A request still queued
-  (behind its key's running one, or its key waiting for an instance Worker)
-  is not run. A request already running in an instance runs on, and the host
-  sets FAILED when it ends: a cancel releases a mailbox, it does not stop a
-  run.
+  had failed holding the outputs before the host took the cancel: see
+  "Failures"). A request still queued (behind its key's running one, or its
+  key waiting for an instance Worker) is not run. A request already running
+  in an instance runs on, and the host sets FAILED when it ends: a cancel
+  releases a mailbox, it does not stop a run.
 
 ### Posting
 
@@ -423,8 +423,10 @@ absolute, with no empty, `.` or `..` segment, and not under `/dev` or
   posted before it, and not yet run, may too). Unlike the inline host's, a
   put is not refused for what a Worker holds at the path: a Worker that
   cannot hold the file (a tool wrote a file where its directory would go)
-  runs nothing more. Its key's batches go on, in order, on a new Worker,
-  holding the host's files; a take queued on it is refused as unserved.
+  runs nothing more. The request it is asked to run next goes on, with
+  those queued behind it, in order, on a new Worker holding the host's
+  files; but a take it is asked to run next is refused as unserved (those
+  behind it go on).
   That Worker's own files are gone with it. So are those of a Worker ended
   for a batch's failure: a take queued behind that batch runs on the key's
   new Worker, and is refused for a path with no file.
@@ -439,9 +441,10 @@ absolute, with no empty, `.` or `..` segment, and not under `/dev` or
   that leaves it there). A take is queued behind the key's batches, so it
   sees the files the batches posted before it wrote. It starts no Worker of
   its own; one queued behind a batch whose Worker is ended goes on, with the
-  requests queued with it, on the key's new Worker (see "Files" above).
-  Refused: a key with no Worker (none ran a batch of it, or its Worker was
-  ended), a path with no file in the Worker, and a path the host put. A take
+  requests queued with it, on the key's new Worker (see `put_file` above).
+  Refused: a key with no Worker and none to come (no batch of it has run or
+  is queued, or its Worker was ended), a path with no file in the Worker,
+  and a path the host put. A take
   is never answered `dead`: a Worker that fails during one refuses it, or,
   once the take is sized (its Worker holding the file as output 0), fails
   it 6.

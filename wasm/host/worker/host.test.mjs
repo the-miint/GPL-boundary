@@ -700,7 +700,8 @@ const CHECKS = [
   // the key's new Worker, which holds none of the old one's files (the file
   // the faulted Worker wrote is gone): it is refused for the path, not as
   // unserved.
-  ...each('takeAfterFault', "a take queued behind a batch whose Worker faulted is refused on the key's new Worker", ({ lost, taken }) => {
+  ...each('takeAfterFault', "a take queued behind a batch whose Worker faulted is refused on the key's new Worker", ({ lost, taken, wrote }) => {
+    assert.equal(wrote, true, 'the faulted Worker wrote the file');
     assert.equal(done(lost, 'the batch whose Worker faulted').dead, true);
     const reply = done(taken, 'the take');
     assert.equal(reply.success, false, JSON.stringify(reply));
