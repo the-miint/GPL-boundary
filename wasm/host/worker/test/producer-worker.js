@@ -550,6 +550,12 @@
   // Wait, without blocking this Worker (whose event loop must turn for the
   // host's coordinator to start), for the header to leave STARTING.
   async function ready(memory, base) {
+    // The header's magic and version are written before startWorkerHost
+    // returns: a host of another kind is refused before any wait.
+    const written = headerWords(memory, base);
+    if (written.magic !== MAGIC || written.version !== HOST_VERSION) {
+      throw new Error(`not a Worker host this producer speaks to: ${JSON.stringify(written)}`);
+    }
     const words = new Int32Array(memory.buffer);
     const state = (base + HEADER.state) >>> 2;
     const deadline = now() + READY_TIMEOUT_MS;
@@ -565,9 +571,6 @@
     const header = headerWords(memory, base);
     if (header.state !== READY) {
       throw new Error(`the host is not READY: ${JSON.stringify(header)}`);
-    }
-    if (header.magic !== MAGIC || header.version !== HOST_VERSION) {
-      throw new Error(`not a Worker host this producer speaks to: ${JSON.stringify(header)}`);
     }
   }
 

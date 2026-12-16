@@ -100,10 +100,9 @@ same thread, synchronously. The Worker host (`wasm/host/worker/host.js`;
 `wasm/host/worker/PROTOCOL.md` is its protocol) serves them to producers on
 any thread of a cross-origin-isolated page, through mailboxes in shared
 memory, each key (a session and a fingerprint) on an instance Worker of its
-own. `make check-wasm`
-also replays the parity cases through the module and through both hosts:
-each tool's outputs, checked against the CLI's or native Linux's. It needs
-emsdk's `emcc` on PATH, rustup and node, at the versions
+own. `make check-wasm` also replays the parity cases through the module and
+through both hosts: each tool's outputs, checked against the CLI's or native
+Linux's. It needs emsdk's `emcc` on PATH, rustup and node, at the versions
 `scripts/wasm-env.sh` pins (it checks each), and Chrome.
 
 ## Introspection

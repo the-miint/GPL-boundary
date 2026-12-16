@@ -6,9 +6,9 @@
 //     as an instance that trapped is unusable;
 //   - it holds a batch whose batch_id is SLOW or up to 255 above it for
 //     SLOW_MS before the module runs it;
-//   - on a batch whose batch_id is FAULT, it throws in a microtask as the
-//     call returns: an uncaught exception in its Worker, before the Worker
-//     answers the call;
+//   - on a batch whose batch_id is FAULT, it writes FAULT_FILE, then throws
+//     in a microtask as the call returns: an uncaught exception in its
+//     Worker, before the Worker answers the call;
 //   - on a batch whose batch_id is FAULT_LATER, it throws 100 ms after the
 //     call returns, in a timer: an uncaught exception in its Worker once the
 //     call is answered;
@@ -23,7 +23,8 @@
 //   - it has no room for a block of NO_ROOM bytes (gb_alloc gives 0);
 //   - on a batch whose batch_id is SHARED_FILE or one above it, its report
 //     (below) says whether the file at SHARED_PATH is held without a copy:
-//     MEMFS's contents a view of shared memory other than the instance's;
+//     MEMFS's contents a view of all of a shared buffer of the file's size
+//     (the host's copy: not the instance's memory, nor the region);
 //   - it posts each batch it runs, {batch_id, instance, start, end} (a name
 //     for the instance; ms since the epoch), on the BroadcastChannel EVENTS,
 //     for a test to see when and where it ran.
@@ -40,6 +41,7 @@
   const SLOW_MS = 1000;
   const FAULT = 0xfa17;
   const FAULT_LATER = 0xfa18;
+  const FAULT_FILE = '/tmp/fault.txt';
   const EXIT = 0xe417;
   const DEAD = 0xd1ed;
   const FREE_FAILS = 0xf4ee;
@@ -124,6 +126,7 @@
       }
       const reply = call(request, length, ...rest);
       if (id === FAULT) {
+        moduleArg.FS.writeFile(FAULT_FILE, 'written before the fault');
         queueMicrotask(() => {
           throw new Error('a fault in the instance Worker');
         });
@@ -145,7 +148,12 @@
       if (id === SHARED_FILE || id === SHARED_FILE + 1) {
         const found = moduleArg.FS.analyzePath(SHARED_PATH);
         const buffer = found.exists ? found.object.contents?.buffer : undefined;
-        event.shared = buffer instanceof SharedArrayBuffer && buffer !== moduleArg.wasmMemory.buffer;
+        const contents = found.exists ? found.object.contents : null;
+        event.shared =
+          buffer instanceof SharedArrayBuffer &&
+          buffer !== moduleArg.wasmMemory.buffer &&
+          buffer.byteLength === contents.length &&
+          contents.byteOffset === 0;
       }
       report(event);
       return reply;

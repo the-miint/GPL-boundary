@@ -33,7 +33,7 @@ enum { FREE, POSTED, SIZED, BUFFERED, DONE, FAILED, CANCELLED };
 #define HOST_MAGIC 0x48574247u
 #define HOST_VERSION 1u
 // gbp_run's answer for a header of another magic or version.
-#define NOT_A_HOST (-1)
+#define OTHER_HOST (-1)
 
 typedef struct {
     uint32_t magic;
@@ -369,11 +369,12 @@ EMSCRIPTEN_KEEPALIVE header_t *gbp_header(void) {
 }
 
 // Start `run->threads` threads running the jobs, each taking the next until
-// none is left, and return: 0, or the error of a thread that did not start
+// none is left, and return: 0; OTHER_HOST, starting none, for a header of
+// another magic or version; or the error of a thread that did not start
 // (the run's `finished` count then stops short).
 EMSCRIPTEN_KEEPALIVE int gbp_run(run_t *run) {
     if (run->header->magic != HOST_MAGIC || run->header->version != HOST_VERSION) {
-        return NOT_A_HOST;
+        return OTHER_HOST;
     }
     for (uint32_t i = 0; i < run->threads; i++) {
         pthread_t thread;

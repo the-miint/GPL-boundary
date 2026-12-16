@@ -16,8 +16,9 @@ tool's thread knobs above 1 are refused by the modules it serves
 ## Versions
 
 `HOST_VERSION` is 1. `init` reports it as `host_version`, beside the module
-ABI's `abi_version` (`wasm/ABI.md`). It is bumped on any change to a call's
-arguments or meaning, to a field of a reply or of `stats`, to an option, or
+ABI's `abi_version` (`wasm/ABI.md`). Once a release that ships the
+WebAssembly artifacts has shipped a version (none has yet), it is bumped on
+any change to a call's arguments or meaning, to a field of a reply or of `stats`, to an option, or
 to a rule below (routing, copies, files, the pool, failures). The fields a
 tool fills (a description, a batch's `result` and outputs) are the tool's,
 versioned by its `describe_version` and `schema_version`.

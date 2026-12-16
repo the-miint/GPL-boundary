@@ -19,12 +19,12 @@ Worker whose own memory is not shared.
 
 `HOST_VERSION` is 1. The header carries it as `version`, and `init` reports
 it as `host_version` (the inline host's name for its own), beside the module
-ABI's `abi_version`. Once a release has shipped a version, it is bumped on
-any change to the header, a mailbox, a state or its transitions, a failure
-code, a request or a field of its reply, an option of `startWorkerHost`, or
-a rule below. The fields a tool fills (a
-description, a batch's `result` and outputs) are the tool's, versioned by
-its `describe_version` and `schema_version`.
+ABI's `abi_version`. Once a release that ships the WebAssembly artifacts
+has shipped a version (none has yet), it is bumped on any change to the
+header, a mailbox, a state or its transitions, a failure code, a request or
+a field of its reply, an option of `startWorkerHost`, or a rule below. The
+fields a tool fills (a description, a batch's `result` and outputs) are the
+tool's, versioned by its `describe_version` and `schema_version`.
 
 ## Starting
 
@@ -203,9 +203,10 @@ fails or ends may leave a mailbox unanswered and its `state` unnotified.
 - **Cancelling.** A producer that cannot allocate, or gives up (see
   "Liveness"), compare-exchanges POSTED or SIZED to CANCELLED. From SIZED it
   pushes the mailbox; from POSTED it does not (the mailbox may still be on
-  the list), and the host sees the cancel when it next looks at the
-  mailbox. The host frees what it holds for the request, writes nothing more
-  to its buffers, and sets FAILED with `failure` 4. A request still queued
+  the list), and the host sees the cancel when it next looks at the mailbox.
+  The host frees what it holds for the request, writes nothing more to its
+  buffers, and sets FAILED with `failure` 4 (6 if the instance or its Worker
+  failed while it held the outputs: see "Failures"). A request still queued
   (behind its key's running one, or its key waiting for an instance Worker)
   is not run. A request already running in an instance runs on, and the host
   sets FAILED when it ends: a cancel releases a mailbox, it does not stop a
@@ -436,10 +437,14 @@ absolute, with no empty, `.` or `..` segment, and not under `/dev` or
   output 0, `size` bytes, written into the buffer the producer gives at
   BUFFERED; then it is removed from the instance (a take cancelled before
   that leaves it there). A take is queued behind the key's batches, so it
-  sees the files the batches posted before it wrote. It starts no Worker.
+  sees the files the batches posted before it wrote. It starts no Worker of
+  its own; one queued behind a batch whose Worker is ended goes on, with the
+  requests queued with it, on the key's new Worker (see "Files" above).
   Refused: a key with no Worker (none ran a batch of it, or its Worker was
   ended), a path with no file in the Worker, and a path the host put. A take
-  is never answered `dead`: a Worker that fails during one refuses it.
+  is never answered `dead`: a Worker that fails during one refuses it, or,
+  once the take is sized (its Worker holding the file as output 0), fails
+  it 6.
 
 A tool writes its files in a directory that exists in its instance: `/` and
 `/tmp` in every instance, or one a put file is in. They stay in that

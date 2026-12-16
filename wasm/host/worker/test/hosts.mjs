@@ -834,7 +834,7 @@ const CASES = {
   // close waits. Then the header, 200 ms after the slow batch has run.
   async closeFailed(options) {
     const input = await payload('fasttree', 'alignment');
-    const [ended, , header] = await drive(options, ['fasttree'], [
+    const { result, runs } = await timed([SLOW + 1], () => drive(options, ['fasttree'], [
       {
         jobs: [
           { request: slowBatch(1, TREE), payload: input },
@@ -846,8 +846,9 @@ const CASES = {
       // A close answered again would have the header CLOSED by now.
       { wait: { ms: 200 } },
       { header: { waitMs: 0 } },
-    ]);
-    return { seen: ended.map((result) => seen(result)), header };
+    ]));
+    const [ended, , header] = result;
+    return { seen: ended.map((one) => seen(one)), header, ran: !runs[0].missing };
   },
 
   // A batch on one key (its Worker started), a file put, then a batch on
@@ -856,7 +857,7 @@ const CASES = {
   async sharedPut(options) {
     const input = await payload('fasttree', 'alignment');
     const other = { ...TREE, seed: 2 };
-    const { result, runs } = await timed([SHARED_FILE, SHARED_FILE + 1], () =>
+    const { result, runs } = await timed([1, SHARED_FILE, SHARED_FILE + 1], () =>
       drive(options, ['fasttree'], [
         { jobs: [{ request: fasttreeBatch(1), payload: input }] },
         { jobs: [put(SHARED_PATH, new Uint8Array(4096).fill(7).buffer)] },
@@ -871,15 +872,16 @@ const CASES = {
     return { seen: result.map((step) => step.map((ended) => seen(ended))), runs };
   },
 
-  // A batch whose instance Worker faults as it answers, and a take of the
-  // same key queued behind it.
+  // A batch whose instance Worker faults as it answers (the test loader
+  // writes /tmp/fault.txt first), and a take of that file on the same key,
+  // queued behind it.
   async takeAfterFault(options) {
     const input = await payload('fasttree', 'alignment');
     const [[lost, taken]] = await drive(options, ['fasttree'], [
       {
         jobs: [
           { request: fasttreeBatch(FAULT), payload: input },
-          { ...take('/tmp/tree.txt', { tool: 'fasttree', config: TREE }), after: 0 },
+          { ...take('/tmp/fault.txt', { tool: 'fasttree', config: TREE }), after: 0 },
         ],
         threads: 2,
       },

@@ -4,8 +4,8 @@
 // shared, and a C producer whose pthreads post mailboxes in the program's
 // memory (test/producer.c). A case runs with each producer, in node and in
 // Chrome, unless it says why not (a mode only the js producer has, what
-// only node or only a browser shows). Run by scripts/check-wasm-hosts.sh
-// with GB_DIST, GB_FAMILIES,
+// only node or only a browser shows, a test coordinator only node can
+// start). Run by scripts/check-wasm-hosts.sh with GB_DIST, GB_FAMILIES,
 // GB_THREADS_VARIANT and CHROME set (test/both.mjs).
 
 import assert from 'node:assert/strict';
@@ -482,6 +482,8 @@ const CHECKS = [
     },
   },
 
+  // A Worker that exits within a call is answered as a trap is. Node only:
+  // a browser Worker cannot end itself within a call.
   ...each(
     'exit',
     "a Worker that exits within a call answers it dead, and the key's next batch runs on a new one",
@@ -668,7 +670,9 @@ const CHECKS = [
   // A host that fails while a close waits for a running batch fails the
   // close with the mailboxes it holds, once: the batch, failed when its run
   // ends, does not then answer the close, and the header stays FAILED.
-  ...each('closeFailed', 'a host that fails while a close waits fails the close once, and stays FAILED', ({ seen: [batch, held, close], header }) => {
+  ...each('closeFailed', 'a host that fails while a close waits fails the close once, and stays FAILED', ({ seen: [batch, held, close], header, ran }) => {
+    // It ran: failed as its run ended, which is what drains the close.
+    assert.equal(ran, true, 'the slow batch ran');
     failed(batch, HOST_FAILED, 'the batch the close waited for');
     failed(held, HOST_FAILED, 'held');
     failed(close, HOST_FAILED, 'the close');
@@ -677,30 +681,30 @@ const CHECKS = [
   }),
 
   // A put file is held in each instance Worker without a copy: MEMFS's
-  // contents are a view of the host's shared copy, in a Worker alive at the
-  // put and in one started after it (the test loader looks).
+  // contents are a view of all of a shared buffer of the file's size, in a
+  // Worker alive at the put and in one started after it (the test loader
+  // looks).
   ...each('sharedPut', 'a put file is held without a copy in a Worker alive at the put and in one started after', ({ seen, runs }) => {
     for (const step of seen) {
       for (const [i, ended] of step.entries()) {
         assert.equal(done(ended, `job ${i}`).success, true);
       }
     }
-    assert.deepEqual(
-      runs.map(({ shared }) => shared),
-      [true, true],
-      JSON.stringify(runs),
-    );
-    assert.notEqual(runs[0].instance, runs[1].instance, 'two Workers');
+    const [first, alive, started] = runs;
+    assert.deepEqual([alive.shared, started.shared], [true, true], JSON.stringify(runs));
+    assert.equal(alive.instance, first.instance, 'the batch after the put ran on the Worker alive at the put');
+    assert.notEqual(started.instance, first.instance, "the other key's Worker started after the put");
   }),
 
   // A take queued behind a batch whose Worker is ended for a fault runs on
-  // the key's new Worker, which holds none of the old one's files: it is
-  // refused for the path, not as unserved.
+  // the key's new Worker, which holds none of the old one's files (the file
+  // the faulted Worker wrote is gone): it is refused for the path, not as
+  // unserved.
   ...each('takeAfterFault', "a take queued behind a batch whose Worker faulted is refused on the key's new Worker", ({ lost, taken }) => {
     assert.equal(done(lost, 'the batch whose Worker faulted').dead, true);
     const reply = done(taken, 'the take');
     assert.equal(reply.success, false, JSON.stringify(reply));
-    assert.match(reply.error, /^take_file: no file \/tmp\/tree\.txt in the instance serving /);
+    assert.match(reply.error, /^take_file: no file \/tmp\/fault\.txt in the instance serving /);
   }),
 
   // A host that fails as it starts a Worker for a batch's key (the Worker
@@ -756,6 +760,8 @@ const CHECKS = [
 
   // An exception while the coordinator handles a list fails the host, and
   // with it the mailboxes after it on the list, which it had not reached.
+  // The js producer's only (chained posting is its mode), and node only (the
+  // coordinator whose second Worker throws is node's).
   {
     name: 'midlist',
     title: 'js producer: an exception in the middle of a list fails the host and every mailbox on it',
@@ -781,8 +787,10 @@ const CHECKS = [
     skip: skipFor(['fasttree']),
     options: { producer: 'js', threads: threadsVariant },
     check({ seen: [first, cancelled, slow, held], header, runs: [freed, failing] }) {
-      // The host failed as the held batch was sized, its run's end, inside
-      // the 2 s the cancelled batch's free is held from its run's end.
+      // The host failed as the held batch was sized, just after its run's end
+      // (so `failing.end` bounds the failure from below), inside the 2 s
+      // (2 * the loader's SLOW_MS) the cancelled batch's free is held from
+      // its run's end; 100 ms kept clear at each side.
       assert.ok(freed.end + 100 < failing.end && failing.end < freed.end + 1900, JSON.stringify({ freed, failing }));
       assert.equal(done(first, 'the first batch').success, true);
       failed(cancelled, HOST_FAILED, 'cancelled as it ran, its reply being freed as the host failed');
@@ -829,6 +837,9 @@ const CHECKS = [
     matchesOracle(result, expected, 'the batch');
   }),
 
+  // Node only: the coordinator without Atomics.waitAsync wraps the real one,
+  // and a browser Worker would resolve the coordinator's own files against
+  // the wrapper's URL.
   ...each(
     'fallback',
     'a coordinator without Atomics.waitAsync counts its heartbeat up and answers a batch',

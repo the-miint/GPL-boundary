@@ -229,24 +229,24 @@ in `default`): a build with one compiles and registers only that family.
 `scripts/check-wasm.sh <variant>` builds a variant's unit tests for
 `wasm32-unknown-emscripten` and runs them under node, then builds its module
 (`scripts/build-wasm.sh <variant>`, into `target/wasm-dist/<variant>/`) and
-runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it,
-under node, and the Worker host's replay of the parity cases under node and
-in Chrome; `make check-wasm` runs every variant, then
+runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it, under
+node, and the Worker host's replay of the parity cases under node and in
+Chrome; `make check-wasm` runs every variant, then
 `scripts/check-wasm-hosts.sh`: the inline host serving every family's module
 at once, and the Worker host driven by its two test producers
 (`wasm/host/worker/host.test.mjs`: a JavaScript one, and a C one on pthreads,
 `test/producer.c`, which `check-wasm.sh` builds beside the module with
 threads), its pool policy (`wasm/host/worker/pool.test.mjs`, in one thread
 with a test clock), its instance Worker (`wasm/host/worker/instance.test.mjs`,
-with the module built with threads) and the probes of what a Worker host rests on
-(`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's (a
+with the module built with threads) and the probes of what a Worker host rests
+on (`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's (a
 test says where it runs in one only), on a page served cross-origin isolated
 (`wasm/host/worker/browser/`: a COOP/COEP server and a DevTools-protocol
-driver over a pipe). The hosts script needs
-node, `timeout` and Chrome (`$CHROME` or on PATH: `find_chrome` in
-`wasm-env.sh`), no build toolchain; `check-wasm.sh` needs Chrome too. CI's
-`wasm` job runs each variant and uploads its module and the C producer; its
-`wasm-hosts` job runs the hosts script on them.
+driver over a pipe). The hosts script needs node, `timeout` and Chrome
+(`$CHROME` or on PATH: `find_chrome` in `wasm-env.sh`), no build toolchain;
+`check-wasm.sh` needs Chrome too. CI's `wasm` job runs each variant and
+uploads its module and the C producer; its `wasm-hosts` job runs the hosts
+script on them.
 `wasm/ABI.md` specifies the module's ABI, and `wasm/host/inline/API.md` the
 inline host's. The parity cases (`src/module/parity.rs`) are each tool
 through the module, checked against the oracles its own tests use (the

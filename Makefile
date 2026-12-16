@@ -38,7 +38,7 @@ check-features:
 # node, then its module built and called from node, and replayed through the
 # Worker host in node and in Chrome; then the hosts on every family at once.
 # Needs emsdk's emcc on PATH, node, the pinned Rust toolchain (see
-# scripts/wasm-env.sh) and Chrome.
+# scripts/wasm-env.sh), coreutils' timeout and Chrome.
 WASM_VARIANTS := prodigal fasttree bowtie2 bowtie2-threads
 
 check-wasm:

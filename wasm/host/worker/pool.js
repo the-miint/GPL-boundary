@@ -2,16 +2,16 @@
 // "The pool"): which key's request runs where and when, which instance
 // Worker to start and which to end. No Worker, message or memory is touched
 // here: the coordinator (coordinator.js) passes in the effects, and a clock,
-// so the policy runs in one thread with a clock a caller moves.
+// so the policy can run in one thread with a clock a caller moves.
 //
 // A slot is a key's instance Worker: {key, meta, queue, running, loading,
-// ended, lastUsed, recency}. Its requests run one at a time, in the order submitted;
-// distinct keys' at once. At most `maxInstances` slots are alive. A new key
-// takes the room of the idle slot used least recently (an idle slot is
-// loaded and runs nothing, so has nothing queued); when none is idle,
-// the key waits, in the order keys came, until a slot goes idle, which is
-// then ended for it. A slot idle for `idleMs` since its last use is ended. A
-// slot is used when it loads and when a request of its ends.
+// ended, lastUsed, recency}. Its requests run one at a time, in the order
+// submitted; distinct keys' at once. At most `maxInstances` slots are alive.
+// A new key takes the room of the idle slot used least recently (an idle
+// slot is loaded and runs nothing, so has nothing queued); when none is
+// idle, the key waits, in the order keys came, until a slot goes idle, which
+// is then ended for it. A slot idle for `idleMs` since its last use is
+// ended. A slot is used when it loads and when a request of its ends.
 //
 // A plain script: under CommonJS it is the module's exports; otherwise it
 // sets globalThis.GplBoundaryWorkerPool.
