@@ -117,10 +117,9 @@
 
   // Fail the host: the header FAILED with `code`, every later push refused,
   // and every mailbox it holds or finds on the list (`also`) FAILED, a close
-  // waiting to drain among them. A request its Worker is running, giving or
-  // freeing is failed when the Worker answers; one whose Worker has ended
-  // (as a Worker that could not be started was being started) is failed now,
-  // since no answer is coming.
+  // waiting to drain among them. A busy request is failed when its Worker
+  // answers (see busy); one with no live Worker (none, or the host failing
+  // as it starts the key's next Worker) is failed now.
   function failHost(code, reason, also = []) {
     if (hostState === HOST.FAILED || hostState === HOST.CLOSED) {
       return;
@@ -140,7 +139,7 @@
     }
     closing = null;
     for (const entry of [...held.values()]) {
-      if (busy(entry) && !entry.slot.ended) {
+      if (busy(entry) && entry.slot !== null && !entry.slot.ended) {
         entry.failing = FAILURE.HOST;
       } else {
         failMailbox(entry.at, FAILURE.HOST);
@@ -352,7 +351,7 @@
   // The producer has allocated the reply's and the outputs' buffers.
   function buffered(entry) {
     if (entry.failing !== null) {
-      settle(entry, entry.failing);
+      settleFailing(entry);
       return;
     }
     const at = entry.at;
@@ -382,8 +381,7 @@
       (given) => {
         entry.heldOutputs = false;
         if (entry.failing !== null) {
-          pool.end(slot, false);
-          settle(entry, entry.failing);
+          settleFailing(entry);
         } else if (given.given === undefined) {
           // The instance failed as it freed its reply.
           pool.end(slot, true);
@@ -412,9 +410,25 @@
     finish(entry);
   }
 
+  // Fail the request's mailbox and finish it, once: only while it is the
+  // request the host holds at its mailbox (a request failed already, by
+  // failHost, is not answered again, nor a new post in its mailbox).
   function settle(entry, code) {
+    if (held.get(entry.at) !== entry) {
+      return;
+    }
     failMailbox(entry.at, code);
     finish(entry);
+  }
+
+  // Settle a request failed (`failing`) while its Worker worked on it, once
+  // that Worker has answered or is gone: the Worker ended, its slot's next
+  // requests answered as the pool's end leaves them.
+  function settleFailing(entry) {
+    if (entry.slot !== null) {
+      pool.end(entry.slot, false);
+    }
+    settle(entry, entry.failing);
   }
 
   // The host is done with the request: its key's next runs.
@@ -428,8 +442,9 @@
   }
 
   // A request its instance Worker is working on: running it, giving its
-  // outputs, or freeing them. The host's failure waits for that Worker's
-  // answer (`failing`), and so does a loss of the Worker.
+  // outputs, or freeing them. While that Worker is alive, the host's failure
+  // waits for its answer (`failing`, settleFailing), and so does a loss of
+  // the Worker; settle answers the request once.
   function busy(entry) {
     return entry.phase === 'running' || entry.phase === 'giving' || entry.phase === 'freeing';
   }
@@ -443,12 +458,9 @@
     release(entry).then(() => {
       if (entry.failing === null) {
         settle(entry, code);
-        return;
+      } else {
+        settleFailing(entry);
       }
-      if (entry.slot !== null) {
-        pool.end(entry.slot, false);
-      }
-      settle(entry, entry.failing);
     });
   }
 
@@ -681,8 +693,7 @@
     const slot = entry.slot;
     entry.heldOutputs = answered.held === true;
     if (entry.failing !== null) {
-      pool.end(slot, false);
-      settle(entry, entry.failing);
+      settleFailing(entry);
       return;
     }
     // Its Worker no longer holds the host's files: it did not run the
@@ -750,7 +761,7 @@
     }
     if (entry.failing !== null) {
       entry.heldOutputs = false;
-      settle(entry, entry.failing);
+      settleFailing(entry);
     } else if (entry.phase === 'running') {
       dead(entry, error.message);
     } else if (entry.heldOutputs) {
@@ -876,7 +887,7 @@
   // Once every request posted before the close is answered: end the
   // Workers and size the close's reply.
   function drained() {
-    if (hostState !== HOST.READY || closing === null || closing.phase !== 'taken' || held.size > 1) {
+    if (closing === null || closing.phase !== 'taken' || held.size > 1) {
       return;
     }
     pool.halt();
