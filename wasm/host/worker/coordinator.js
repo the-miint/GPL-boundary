@@ -136,7 +136,7 @@
       }
     }
     for (const entry of [...held.values()]) {
-      if (entry.phase === 'running' || entry.phase === 'giving') {
+      if (busy(entry)) {
         entry.failing = FAILURE.HOST;
       } else {
         failMailbox(entry.at, FAILURE.HOST);
@@ -145,7 +145,7 @@
     }
     pool?.halt();
     for (const slot of pool?.instances() ?? []) {
-      if (!(slot.running?.phase === 'running' || slot.running?.phase === 'giving')) {
+      if (!(slot.running !== null && busy(slot.running))) {
         pool.end(slot, false);
       }
     }
@@ -326,7 +326,7 @@
   function answer(entry, reply, outputs = []) {
     const at = entry.at;
     if (outputs.length > LAYOUT.MAX_OUTPUTS) {
-      release(entry).then(() => settle(entry, FAILURE.OUTPUTS));
+      discard(entry, FAILURE.OUTPUTS);
       return;
     }
     entry.reply = encoder.encode(JSON.stringify(reply));
@@ -353,7 +353,7 @@
       if (entry === closing) {
         closed(entry, FAILURE.REGION);
       } else {
-        release(entry).then(() => settle(entry, FAILURE.REGION));
+        discard(entry, FAILURE.REGION);
       }
       return;
     }
@@ -393,7 +393,7 @@
     if (entry === closing) {
       closed(entry, FAILURE.CANCELLED);
     } else if (entry.phase === 'sized') {
-      release(entry).then(() => settle(entry, FAILURE.CANCELLED));
+      discard(entry, FAILURE.CANCELLED);
     }
   }
 
@@ -415,6 +415,31 @@
       pool.finished(slot);
     }
     drained();
+  }
+
+  // A request its instance Worker is working on: running it, giving its
+  // outputs, or freeing them. The host's failure waits for that Worker's
+  // answer (`failing`), and so does a loss of the Worker.
+  function busy(entry) {
+    return entry.phase === 'running' || entry.phase === 'giving' || entry.phase === 'freeing';
+  }
+
+  // Fail the request's mailbox with `code` once its instance has freed what
+  // it holds for it, or with the host's failure if the host failed
+  // meanwhile; its Worker answers the free even when it is lost (the ask is
+  // rejected), so the mailbox is answered once, here.
+  function discard(entry, code) {
+    entry.phase = 'freeing';
+    release(entry).then(() => {
+      if (entry.failing === null) {
+        settle(entry, code);
+        return;
+      }
+      if (entry.slot !== null) {
+        pool.end(entry.slot, false);
+      }
+      settle(entry, entry.failing);
+    });
   }
 
   // Free what the request's instance holds for it (its reply and outputs).
@@ -671,7 +696,7 @@
     }
     // Cancelled while it ran: a cancel does not stop a run.
     if (stateOf(entry.at) === STATE.CANCELLED) {
-      release(entry).then(() => settle(entry, FAILURE.CANCELLED));
+      discard(entry, FAILURE.CANCELLED);
       return;
     }
     if (answered.refused !== undefined) {
@@ -709,7 +734,8 @@
     }
     const entry = slot.running;
     pool.end(slot, true);
-    if (entry === null || !held.has(entry.at)) {
+    // A request being freed is answered as its free is (discard).
+    if (entry === null || !held.has(entry.at) || entry.phase === 'freeing') {
       return;
     }
     if (entry.failing !== null) {

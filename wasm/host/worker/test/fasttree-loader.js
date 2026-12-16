@@ -18,6 +18,8 @@
 //     the instance is dead, as the module's is after a panic in a tool's
 //     streaming context;
 //   - freeing the reply of a batch whose batch_id is FREE_FAILS traps;
+//   - freeing the reply of a batch whose batch_id is SLOW_FREE (SLOW + 255,
+//     so it also runs as SLOW does) holds 2 * SLOW_MS first;
 //   - it has no room for a block of NO_ROOM bytes (gb_alloc gives 0);
 //   - it posts each batch it runs, {batch_id, instance, start, end} (a name
 //     for the instance; ms since the epoch), on the BroadcastChannel EVENTS,
@@ -38,6 +40,7 @@
   const EXIT = 0xe417;
   const DEAD = 0xd1ed;
   const FREE_FAILS = 0xf4ee;
+  const SLOW_FREE = SLOW + 255;
   const NO_ROOM = 54321;
   const EVENTS = 'gpl-boundary-test-events';
   const node = typeof importScripts !== 'function';
@@ -74,6 +77,7 @@
     // replies whose free traps.
     const replaced = new Map();
     const unfreeable = new Set();
+    const slowFrees = new Set();
     let trapped = false;
     moduleArg._gb_alloc = (size) => (size === NO_ROOM ? 0 : alloc(size));
     moduleArg._gb_reply_json = (handle) => replaced.get(handle)?.at ?? json(handle);
@@ -81,6 +85,9 @@
     moduleArg._gb_reply_free = (handle) => {
       if (unfreeable.has(handle)) {
         throw new WebAssembly.RuntimeError('unreachable (the reply cannot be freed)');
+      }
+      if (slowFrees.delete(handle)) {
+        hold(2 * SLOW_MS);
       }
       return free(handle);
     };
@@ -126,6 +133,8 @@
         replaced.set(reply, { at, length: bytes.length });
       } else if (id === FREE_FAILS) {
         unfreeable.add(reply);
+      } else if (id === SLOW_FREE) {
+        slowFrees.add(reply);
       }
       report({ batch_id: id ?? null, instance, start, end: now() });
       return reply;

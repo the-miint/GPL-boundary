@@ -272,10 +272,21 @@ impl ThreadLimit {
                 fn emscripten_num_logical_cores() -> c_int;
             }
             // SAFETY: takes nothing and reads a value of the JavaScript host.
-            return Self::Cores(unsafe { emscripten_num_logical_cores() });
+            return Self::of_cores(unsafe { emscripten_num_logical_cores() });
         }
         let _ = pthreads;
         Self::One
+    }
+
+    /// The limit where the host reports `reported` logical cores: one that
+    /// reports none (node's `os.cpus()` is empty in some sandboxes, and a
+    /// browser may lack `navigator.hardwareConcurrency`) still runs one.
+    #[cfg_attr(
+        not(all(target_os = "emscripten", target_feature = "atomics")),
+        allow(dead_code)
+    )]
+    pub(crate) fn of_cores(reported: c_int) -> Self {
+        Self::Cores(reported.max(1))
     }
 }
 
@@ -681,6 +692,17 @@ mod tests {
         );
         let err = thread_count("nthreads", 0, ThreadLimit::Cores(4)).unwrap_err();
         assert!(err.contains(">= 1"), "{err}");
+    }
+
+    /// A host that reports no logical cores (node's `os.cpus()` is empty in
+    /// some sandboxes) still runs one thread: one is allowed, two are not.
+    #[test]
+    fn test_no_cores_reported_allows_one_thread() {
+        assert_eq!(ThreadLimit::of_cores(8), ThreadLimit::Cores(8));
+        assert_eq!(ThreadLimit::of_cores(0), ThreadLimit::Cores(1));
+        assert_eq!(ThreadLimit::of_cores(-1), ThreadLimit::Cores(1));
+        assert_eq!(thread_count("nthreads", 1, ThreadLimit::of_cores(0)), Ok(1));
+        assert!(thread_count("nthreads", 2, ThreadLimit::of_cores(0)).is_err());
     }
 
     /// Natively a library's threads are any count; a WebAssembly build

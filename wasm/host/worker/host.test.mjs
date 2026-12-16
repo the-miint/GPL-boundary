@@ -713,6 +713,25 @@ const CHECKS = [
     },
   },
 
+  // A host that fails while a cancelled batch's reply is being freed fails
+  // that mailbox as it fails the others it holds (2), once the free is
+  // answered. Chained posting is the js producer's only.
+  {
+    name: 'freeing',
+    title: "js producer: a host that fails while a cancelled batch's reply is freed fails that mailbox 2",
+    where: BOTH,
+    skip: skipFor(['fasttree']),
+    options: { producer: 'js', threads: threadsVariant },
+    check({ seen: [first, cancelled, slow, held], header }) {
+      assert.equal(done(first, 'the first batch').success, true);
+      failed(cancelled, HOST_FAILED, 'cancelled as it ran, its reply being freed as the host failed');
+      assert.equal(done(slow, 'the slow batch').success, true);
+      failed(held, HOST_FAILED, 'held');
+      assert.equal(header.state, FAILED);
+      assert.equal(header.failure, COORDINATOR_EXCEPTION);
+    },
+  },
+
   // startWorkerHost checks its options before it writes anything.
   {
     name: 'refusals',

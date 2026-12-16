@@ -153,8 +153,9 @@ pool). It is 0 for every other tool, for a tool the build does not have, and
 for a config whose thread count the tool refuses, since that batch fails
 before it starts any. The module built with threads refuses an `nthreads`
 above the logical cores the JavaScript host reports
-(`navigator.hardwareConcurrency`; under node, `os.cpus()`'s length), naming
-the knob; one built without threads refuses any above 1.
+(`navigator.hardwareConcurrency`; under node, `os.cpus()`'s length; a host
+that reports none counts as one), naming the knob; one built without
+threads refuses any above 1.
 
 ### batch
 

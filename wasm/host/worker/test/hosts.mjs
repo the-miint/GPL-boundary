@@ -23,6 +23,8 @@ const THROWING = new URL('./throwing-coordinator.js', import.meta.url);
 // batch's run on.
 export const TRAP = 0xdead;
 const SLOW = 0x5100;
+// A slow batch whose reply's free the fasttree loader holds two seconds.
+const SLOW_FREE = SLOW + 255;
 const EVENTS = 'gpl-boundary-test-events';
 // The batch_ids on which the fasttree loader's instance faults in its
 // Worker, exits its Worker (node), answers dead, and cannot free its reply;
@@ -767,6 +769,37 @@ const CASES = {
       { jobs: [{ request: { init: {} } }] },
     ]);
     return { held: seen(held), header, after: seen(after) };
+  },
+
+  // On two keys whose Workers a first step loads, in one list (chained): a
+  // batch on the second key; on the first, a batch cancelled while it runs
+  // (once the first batch is sized) whose reply's free the test loader holds
+  // (SLOW_FREE: runs 0-1 s, frees 1-3 s); on the second, a slow batch and
+  // one held once sized, queued behind it (sized at about 2 s), which has
+  // the producer send the coordinator a message it does not know: the host
+  // fails while the cancelled batch's reply is being freed. Then the header.
+  async freeing(options) {
+    const input = await payload('fasttree', 'alignment');
+    const other = { ...TREE, seed: 2 };
+    const [, ended, header] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(1), payload: input },
+          { request: fasttreeBatch(2, other), payload: input },
+        ],
+      },
+      {
+        jobs: [
+          { request: fasttreeBatch(3, other), payload: input },
+          { request: fasttreeBatch(SLOW_FREE), payload: input, mode: 'cancel-queued', after: 0 },
+          { request: slowBatch(1, other), payload: input },
+          { request: slowBatch(2, other), payload: input, mode: 'hold', then: 'fail' },
+        ],
+        chain: true,
+      },
+      { header: { waitMs: 0 } },
+    ]);
+    return { seen: ended.map((result) => seen(result)), header };
   },
 
   // A batch, a close posted after it, and a batch posted while the close
