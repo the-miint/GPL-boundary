@@ -29,6 +29,11 @@ enum { FREE, POSTED, SIZED, BUFFERED, DONE, FAILED, CANCELLED };
 #define MAX_OUTPUTS 8
 // An offset no region holds: summed with any length, it is past 4 GiB.
 #define OUTSIDE 0xffffffc0u
+// The header's magic and the protocol's version this producer speaks.
+#define HOST_MAGIC 0x48574247u
+#define HOST_VERSION 1u
+// gbp_run's answer for a header of another magic or version.
+#define NOT_A_HOST (-1)
 
 typedef struct {
     uint32_t magic;
@@ -367,6 +372,9 @@ EMSCRIPTEN_KEEPALIVE header_t *gbp_header(void) {
 // none is left, and return: 0, or the error of a thread that did not start
 // (the run's `finished` count then stops short).
 EMSCRIPTEN_KEEPALIVE int gbp_run(run_t *run) {
+    if (run->header->magic != HOST_MAGIC || run->header->version != HOST_VERSION) {
+        return NOT_A_HOST;
+    }
     for (uint32_t i = 0; i < run->threads; i++) {
         pthread_t thread;
         int error = pthread_create(&thread, NULL, runner, run);

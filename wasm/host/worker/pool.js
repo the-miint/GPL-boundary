@@ -2,11 +2,10 @@
 // "The pool"): which key's request runs where and when, which instance
 // Worker to start and which to end. No Worker, message or memory is touched
 // here: the coordinator (coordinator.js) passes in the effects, and a clock,
-// so the policy is tested in one thread with a clock the test moves
-// (pool.test.mjs).
+// so the policy runs in one thread with a clock a caller moves.
 //
 // A slot is a key's instance Worker: {key, meta, queue, running, loading,
-// ended, lastUsed}. Its requests run one at a time, in the order submitted;
+// ended, lastUsed, recency}. Its requests run one at a time, in the order submitted;
 // distinct keys' at once. At most `maxInstances` slots are alive. A new key
 // takes the room of the idle slot used least recently (an idle slot is
 // loaded and runs nothing, so has nothing queued); when none is idle,

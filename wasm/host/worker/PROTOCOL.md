@@ -19,9 +19,10 @@ Worker whose own memory is not shared.
 
 `HOST_VERSION` is 1. The header carries it as `version`, and `init` reports
 it as `host_version` (the inline host's name for its own), beside the module
-ABI's `abi_version`. It is bumped on any change to the header, a mailbox, a
-state or its transitions, a failure code, a request or a field of its reply,
-an option of `startWorkerHost`, or a rule below. The fields a tool fills (a
+ABI's `abi_version`. Once a release has shipped a version, it is bumped on
+any change to the header, a mailbox, a state or its transitions, a failure
+code, a request or a field of its reply, an option of `startWorkerHost`, or
+a rule below. The fields a tool fills (a
 description, a batch's `result` and outputs) are the tool's, versioned by
 its `describe_version` and `schema_version`.
 
@@ -54,15 +55,18 @@ const { memory, base, worker } = startWorkerHost({
   `ArrayBuffer` or a view, copied to the coordinator). A relative URL or
   path is resolved against the caller's location (its working directory
   under node).
-- `coordinator`: the URL of `coordinator.js`, beside `host.js` and
-  `instance-worker.js`, which the coordinator starts its instance Workers
-  from. Under node it defaults to the `coordinator.js` beside `host.js`.
+- `coordinator`: the URL of `coordinator.js`, beside `host.js`, `pool.js`
+  and `instance-worker.js` (the coordinator loads the first two, and starts
+  its instance Workers from the third), with `../instance.js` (which it and
+  the instance Workers load): a page serves all five. Under node it
+  defaults to the `coordinator.js` beside `host.js`.
 - `region`: where the mailboxes and every buffer they name are: `memory`, a
   shared `WebAssembly.Memory`, and `base`, the offset of the header in it, a
   multiple of 64 with the header's 64 bytes inside the memory (a C or C++
   producer passes its own memory and a block it allocated). Without it the
-  host creates a shared memory of one page that can grow to 65536, with the
-  header at offset 0; the rest of it is the producer's.
+  host creates a shared memory of one 64 KiB page that can grow to 65536
+  pages (4 GiB), with the header at offset 0; the rest of it is the
+  producer's.
 - `maxInstances`: the most instance Workers alive at once, an integer of at
   least 1 (see "The pool").
 - `idleMs`: how long an instance Worker may go unused before it is ended, in
@@ -315,7 +319,7 @@ batch whose instance did not start (its error names the family), or whose
 input the instance's memory has no room for (the instance serves on). A
 trap or an exception in the instance (`wasm/ABI.md`, "Failures"; one on a
 thread of the module built with threads too), a reply saying the instance
-is dead, and a fault of its Worker while it runs the
+is dead or is not JSON, and a fault of its Worker while it runs the
 batch (an exception nothing in the Worker caught, its exit) are answered
 `{"success":false,"error":"…","batch_id":N,"dead":true}`: the instance
 Worker is ended, and the key's next batch runs on a new one. A batch whose
@@ -343,9 +347,9 @@ waits behind no batch):
   and the milliseconds since its last use (see "The pool").
 - `waiting`: the keys waiting for an instance Worker, in the order they
   came, each `{"family":…,"session":S,"fingerprint":"…","queued":N}`.
-- `copies`: the copies made between the region and the instances (see
-  "Copies") since the host started, by every instance Worker, ended ones
-  included: `in` and `out`, and their bytes.
+- `copies`: the copies "Copies" counts since the host started (the
+  instance Workers', ended ones included, and the coordinator's of put
+  files): `in` and `out`, and their bytes.
 
 ### close
 
@@ -420,7 +424,9 @@ absolute, with no empty, `.` or `..` segment, and not under `/dev` or
   cannot hold the file (a tool wrote a file where its directory would go)
   runs nothing more. Its key's batches go on, in order, on a new Worker,
   holding the host's files; a take queued on it is refused as unserved.
-  That Worker's own files are gone with it.
+  That Worker's own files are gone with it. So are those of a Worker ended
+  for a batch's failure: a take queued behind that batch runs on the key's
+  new Worker, and is refused for a path with no file.
 - `remove_file` removes a file the host put, from the host and every
   instance Worker (a tool's file renamed over it too). A path the host did
   not put is refused.

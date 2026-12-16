@@ -101,7 +101,8 @@
   // The requests the host holds, by mailbox offset, until DONE or FAILED.
   // A request's phase: taken, queued (on its key's Worker, or its key
   // waiting for one), running (a call in its Worker), sized (the producer
-  // allocates), giving (its Worker copies the outputs).
+  // allocates), giving (its Worker copies the outputs), freeing (its Worker
+  // frees them, the mailbox to be failed: discard).
   const held = new Map();
   // The instance Workers, a slot each (pool.js), once the host has
   // started.
@@ -115,9 +116,11 @@
   let closing = null;
 
   // Fail the host: the header FAILED with `code`, every later push refused,
-  // and every mailbox it holds or finds on the list (`also`) FAILED. A
-  // request its Worker is running or giving is failed when the Worker
-  // answers.
+  // and every mailbox it holds or finds on the list (`also`) FAILED, a close
+  // waiting to drain among them. A request its Worker is running, giving or
+  // freeing is failed when the Worker answers; one whose Worker has ended
+  // (as a Worker that could not be started was being started) is failed now,
+  // since no answer is coming.
   function failHost(code, reason, also = []) {
     if (hostState === HOST.FAILED || hostState === HOST.CLOSED) {
       return;
@@ -135,8 +138,9 @@
         failMailbox(at, FAILURE.HOST);
       }
     }
+    closing = null;
     for (const entry of [...held.values()]) {
-      if (busy(entry)) {
+      if (busy(entry) && !entry.slot.ended) {
         entry.failing = FAILURE.HOST;
       } else {
         failMailbox(entry.at, FAILURE.HOST);
@@ -315,9 +319,11 @@
       answer(entry, removeFile(fields.path));
     } else if (kind === 'take_file') {
       takeFile(entry, fields);
-    } else {
+    } else if (kind === 'close') {
       closing = entry;
       drained();
+    } else {
+      throw new Error(`request: kind ${kind} has no handler`);
     }
   }
 
@@ -345,6 +351,10 @@
 
   // The producer has allocated the reply's and the outputs' buffers.
   function buffered(entry) {
+    if (entry.failing !== null) {
+      settle(entry, entry.failing);
+      return;
+    }
     const at = entry.at;
     const reply = field(at, 'reply');
     const offsets = entry.sizes.map((_, i) => words[outputField(at, i, 'offset')] >>> 0);
@@ -745,7 +755,19 @@
       dead(entry, error.message);
     } else if (entry.heldOutputs) {
       entry.heldOutputs = false;
-      settle(entry, FAILURE.INSTANCE);
+      if (entry.phase !== 'sized') {
+        settle(entry, FAILURE.INSTANCE);
+        return;
+      }
+      // A sized mailbox the producer has moved on (BUFFERED, or cancelled) is
+      // on the list, or about to be: it is failed as the host takes it
+      // (buffered, cancelled), never under the producer while on the list.
+      setField(entry.at, 'failure', FAILURE.INSTANCE);
+      if (move(entry.at, STATE.SIZED, STATE.FAILED)) {
+        finish(entry);
+      } else {
+        entry.failing = FAILURE.INSTANCE;
+      }
     }
   }
 
@@ -854,7 +876,7 @@
   // Once every request posted before the close is answered: end the
   // Workers and size the close's reply.
   function drained() {
-    if (closing === null || closing.phase !== 'taken' || held.size > 1) {
+    if (hostState !== HOST.READY || closing === null || closing.phase !== 'taken' || held.size > 1) {
       return;
     }
     pool.halt();

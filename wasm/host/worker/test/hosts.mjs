@@ -25,6 +25,10 @@ export const TRAP = 0xdead;
 const SLOW = 0x5100;
 // A slow batch whose reply's free the fasttree loader holds two seconds.
 const SLOW_FREE = SLOW + 255;
+// Batches whose run the fasttree loader reports with whether SHARED_PATH
+// is held without a copy.
+const SHARED_FILE = 0x5f11e;
+const SHARED_PATH = '/work/shared.bin';
 const EVENTS = 'gpl-boundary-test-events';
 // The batch_ids on which the fasttree loader's instance faults in its
 // Worker, exits its Worker (node), answers dead, and cannot free its reply;
@@ -574,7 +578,8 @@ const CASES = {
   // threads (a pool of two of its own), then stats; then an alignment asking
   // for one thread more than the cores the host reports.
   async threads(options) {
-    const cores = node ? (await import('node:os')).cpus().length : navigator.hardwareConcurrency;
+    // The module's cap: the cores the host reports, or one if it reports none.
+    const cores = Math.max(1, (node ? (await import('node:os')).cpus().length : navigator.hardwareConcurrency) || 0);
     const build = { batch: { tool: 'bowtie2-build', config: { index_path: '/tmp/sim', nthreads: 3 }, batch_id: 1 } };
     const align = { batch: { tool: 'bowtie2-align', config: { index_path: '/tmp/sim', nthreads: cores + 1 }, batch_id: 2 } };
     const reads = await payload(options.threads, 'reads');
@@ -777,11 +782,12 @@ const CASES = {
   // (SLOW_FREE: runs 0-1 s, frees 1-3 s); on the second, a slow batch and
   // one held once sized, queued behind it (sized at about 2 s), which has
   // the producer send the coordinator a message it does not know: the host
-  // fails while the cancelled batch's reply is being freed. Then the header.
+  // fails while the cancelled batch's reply is being freed. Then the header,
+  // and the two batches' runs (the cancelled one's, the held one's).
   async freeing(options) {
     const input = await payload('fasttree', 'alignment');
     const other = { ...TREE, seed: 2 };
-    const [, ended, header] = await drive(options, ['fasttree'], [
+    const { result, runs } = await timed([SLOW_FREE, SLOW + 2], () => drive(options, ['fasttree'], [
       {
         jobs: [
           { request: fasttreeBatch(1), payload: input },
@@ -798,8 +804,9 @@ const CASES = {
         chain: true,
       },
       { header: { waitMs: 0 } },
-    ]);
-    return { seen: ended.map((result) => seen(result)), header };
+    ]));
+    const [, ended, header] = result;
+    return { seen: ended.map((one) => seen(one)), header, runs };
   },
 
   // A batch, a close posted after it, and a batch posted while the close
@@ -819,6 +826,89 @@ const CASES = {
       { jobs: [{ request: { init: {} } }] },
     ]);
     return { seen: ended.map((result) => seen(result)), header, after: seen(after) };
+  },
+
+  // A slow batch; a batch of another key held once sized, which has the
+  // producer send the coordinator a message it does not know; and a close
+  // posted after them, which waits for the slow batch: the host fails as the
+  // close waits. Then the header, 200 ms after the slow batch has run.
+  async closeFailed(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, , header] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: slowBatch(1, TREE), payload: input },
+          { request: fasttreeBatch(2, { ...TREE, seed: 2 }), payload: input, mode: 'hold', then: 'fail', after: 0 },
+          { request: { close: {} }, after: 1 },
+        ],
+        threads: 3,
+      },
+      // A close answered again would have the header CLOSED by now.
+      { wait: { ms: 200 } },
+      { header: { waitMs: 0 } },
+    ]);
+    return { seen: ended.map((result) => seen(result)), header };
+  },
+
+  // A batch on one key (its Worker started), a file put, then a batch on
+  // that key and one on another (its Worker started after the put), each
+  // reporting whether its instance holds the file without a copy.
+  async sharedPut(options) {
+    const input = await payload('fasttree', 'alignment');
+    const other = { ...TREE, seed: 2 };
+    const { result, runs } = await timed([SHARED_FILE, SHARED_FILE + 1], () =>
+      drive(options, ['fasttree'], [
+        { jobs: [{ request: fasttreeBatch(1), payload: input }] },
+        { jobs: [put(SHARED_PATH, new Uint8Array(4096).fill(7).buffer)] },
+        {
+          jobs: [
+            { request: fasttreeBatch(SHARED_FILE), payload: input },
+            { request: fasttreeBatch(SHARED_FILE + 1, other), payload: input },
+          ],
+        },
+      ]),
+    );
+    return { seen: result.map((step) => step.map((ended) => seen(ended))), runs };
+  },
+
+  // A batch whose instance Worker faults as it answers, and a take of the
+  // same key queued behind it.
+  async takeAfterFault(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [[lost, taken]] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(FAULT), payload: input },
+          { ...take('/tmp/tree.txt', { tool: 'fasttree', config: TREE }), after: 0 },
+        ],
+        threads: 2,
+      },
+    ]);
+    return { lost: seen(lost), taken: seen(taken) };
+  },
+
+  // With the coordinator that starts one Worker only (node): a batch whose
+  // instance Worker faults as it answers, and a batch of its key queued
+  // behind it, so that ending the Worker starts another, which throws. Then
+  // the header.
+  async spawnThrows(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended, header] = await drive(
+      options,
+      ['fasttree'],
+      [
+        {
+          jobs: [
+            { request: fasttreeBatch(FAULT), payload: input },
+            { request: fasttreeBatch(3), payload: input, after: 0 },
+          ],
+          threads: 2,
+        },
+        { header: { waitMs: 0 } },
+      ],
+      { coordinator: THROWING },
+    );
+    return { seen: ended.map((result) => seen(result)), header };
   },
 
   // The region grown after the host started, and a batch whose mailbox lies

@@ -21,6 +21,9 @@
 //   - freeing the reply of a batch whose batch_id is SLOW_FREE (SLOW + 255,
 //     so it also runs as SLOW does) holds 2 * SLOW_MS first;
 //   - it has no room for a block of NO_ROOM bytes (gb_alloc gives 0);
+//   - on a batch whose batch_id is SHARED_FILE or one above it, its report
+//     (below) says whether the file at SHARED_PATH is held without a copy:
+//     MEMFS's contents a view of shared memory other than the instance's;
 //   - it posts each batch it runs, {batch_id, instance, start, end} (a name
 //     for the instance; ms since the epoch), on the BroadcastChannel EVENTS,
 //     for a test to see when and where it ran.
@@ -41,6 +44,8 @@
   const DEAD = 0xd1ed;
   const FREE_FAILS = 0xf4ee;
   const SLOW_FREE = SLOW + 255;
+  const SHARED_FILE = 0x5f11e;
+  const SHARED_PATH = '/work/shared.bin';
   const NO_ROOM = 54321;
   const EVENTS = 'gpl-boundary-test-events';
   const node = typeof importScripts !== 'function';
@@ -136,7 +141,13 @@
       } else if (id === SLOW_FREE) {
         slowFrees.add(reply);
       }
-      report({ batch_id: id ?? null, instance, start, end: now() });
+      const event = { batch_id: id ?? null, instance, start, end: now() };
+      if (id === SHARED_FILE || id === SHARED_FILE + 1) {
+        const found = moduleArg.FS.analyzePath(SHARED_PATH);
+        const buffer = found.exists ? found.object.contents?.buffer : undefined;
+        event.shared = buffer instanceof SharedArrayBuffer && buffer !== moduleArg.wasmMemory.buffer;
+      }
+      report(event);
       return reply;
     };
     return started;

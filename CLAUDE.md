@@ -239,9 +239,10 @@ at once, and the Worker host driven by its two test producers
 threads), its pool policy (`wasm/host/worker/pool.test.mjs`, in one thread
 with a test clock), its instance Worker (`wasm/host/worker/instance.test.mjs`,
 with the module built with threads) and the probes of what a Worker host rests on
-(`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's, on a
-page served cross-origin isolated (`wasm/host/worker/browser/`: a COOP/COEP
-server and a DevTools-protocol driver over a pipe). The hosts script needs
+(`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's (a
+test says where it runs in one only), on a page served cross-origin isolated
+(`wasm/host/worker/browser/`: a COOP/COEP server and a DevTools-protocol
+driver over a pipe). The hosts script needs
 node, `timeout` and Chrome (`$CHROME` or on PATH: `find_chrome` in
 `wasm-env.sh`), no build toolchain; `check-wasm.sh` needs Chrome too. CI's
 `wasm` job runs each variant and uploads its module and the C producer; its
@@ -289,9 +290,11 @@ every JavaScript test under `wasm/` to `check-wasm.sh` or the hosts script.
   module (`src/module/`, built natively too, for its tests) answers the
   host's calls, and `main` is not run.
 - A knob the build cannot honour is refused, naming it: FastTree `threads`
-  above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics`, bowtie2
-  `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false there and
-  `--describe` says so). The describe surface is otherwise the same.
+  above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics` and,
+  with them, above the logical cores the host reports (one if it reports
+  none), bowtie2 `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false
+  there and `--describe` says so). The describe surface is otherwise the
+  same.
 - A test that cannot run on a target is gated with its reason. Under node the
   test binaries see the host's file system (NODERAWFS), cannot start
   processes (the FastTree fixture is extracted by the script) and have no

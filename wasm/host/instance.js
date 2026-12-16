@@ -1,8 +1,9 @@
 // What a host of gpl-boundary's modules needs, whichever thread it runs an
 // instance on: an instance of a family's module and the calls into it
 // (wasm/ABI.md), the checks on what a caller passes, and the helpers for an
-// instance's file system. The inline host (wasm/host/inline/host.js) is
-// built on it.
+// instance's file system. Both hosts are built on it: the inline host
+// (wasm/host/inline/host.js), and the Worker host's coordinator and
+// instance Workers (wasm/host/worker/).
 //
 // A plain script: under CommonJS it is the module's exports; otherwise it
 // sets globalThis.GplBoundaryInstance, which a host loaded after it reads.

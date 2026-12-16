@@ -4,12 +4,12 @@
 #     under node and `timeout`: it starts the module with threads, to see it
 #     refused), as miint's bridge will;
 #   - the Worker host (wasm/host/worker/host.test.mjs), driven by its two test
-#     producers, its pool policy (wasm/host/worker/pool.test.mjs, in one
-#     thread), its instance Worker (wasm/host/worker/instance.test.mjs),
+#     producers, its instance Worker (wasm/host/worker/instance.test.mjs),
 #     with the module built with threads, and what the Worker host rests on
-#     (wasm/host/worker/probes.test.mjs), each in node's Workers and in
-#     Chrome's, on a page served cross-origin isolated and driven over the
-#     DevTools protocol.
+#     (wasm/host/worker/probes.test.mjs), in node's Workers and in Chrome's,
+#     on a page served cross-origin isolated and driven over the DevTools
+#     protocol (each test says where it does not run in both); and its pool
+#     policy (wasm/host/worker/pool.test.mjs), in one node thread.
 # The modules are the ones scripts/build-wasm.sh writes to
 # target/wasm-dist/<variant>/, each beside the payloads scripts/check-wasm.sh
 # has the unit tests write, and, beside the module with threads, the C test

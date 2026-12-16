@@ -97,6 +97,9 @@
   const CANCELLED = 6;
   const READY = 1;
   const STARTING = 0;
+  // The header's magic and the protocol's version this producer speaks.
+  const MAGIC = 0x48574247;
+  const HOST_VERSION = 1;
   const HEAD_CLOSED = 1;
   const OUTSIDE = 0xffffffc0;
   const STATE_NAMES = ['FREE', 'POSTED', 'SIZED', 'BUFFERED', 'DONE', 'FAILED', 'CANCELLED'];
@@ -431,6 +434,9 @@
       view.setUint32(runAt + 12, count, true);
       view.setUint32(runAt + 16, JOB_TIMEOUT_MS, true);
       const started = C._gbp_run(runAt);
+      if (started === -1) {
+        throw new Error('producer: not a Worker host it speaks to (magic or version)');
+      }
       if (started !== 0) {
         throw new Error(`producer: a pthread did not start (error ${started})`);
       }
@@ -559,6 +565,9 @@
     const header = headerWords(memory, base);
     if (header.state !== READY) {
       throw new Error(`the host is not READY: ${JSON.stringify(header)}`);
+    }
+    if (header.magic !== MAGIC || header.version !== HOST_VERSION) {
+      throw new Error(`not a Worker host this producer speaks to: ${JSON.stringify(header)}`);
     }
   }
 

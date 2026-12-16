@@ -94,6 +94,10 @@ function copiesDuring(body) {
   return copies;
 }
 
+// The probes call the module's exports directly (write, and the calls
+// below), not through wasm/host/instance.js: they probe what a host rests
+// on, and assert nothing about how the hosts call a module.
+
 // A new block of the instance holding `bytes`, or 0 for none.
 function write(module, bytes) {
   if (bytes.length === 0) {

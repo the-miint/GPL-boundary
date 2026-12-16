@@ -5,7 +5,8 @@ host loads and calls through its exports. This is its ABI: what a host
 may call, what it owns, and what each request gets back. The code is
 `src/module/`, and the tests are `src/module/` (Rust) and `wasm/test/`
 (through the exports, under node). The inline host
-(`wasm/host/inline/API.md`) is a host built on it.
+(`wasm/host/inline/API.md`) and the Worker host
+(`wasm/host/worker/PROTOCOL.md`) are hosts built on it.
 
 ## Versions
 
