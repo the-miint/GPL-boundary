@@ -61,7 +61,7 @@
   }
 
   const threads = node ? require('node:worker_threads') : null;
-  const { EMPTY, Instance, ModuleFailure, Refusal, fsError, loadFactory, mount, tally } = node
+  const { EMPTY, Instance, ModuleFailure, Refusal, fsError, loadFactory, mount, noCopies, tally } = node
     ? require('../instance.js')
     : (importScripts(new URL('../instance.js', self.location.href).href), self.GplBoundaryInstance);
   const loader = node ? threads.workerData?.loader : new URL(self.location.href).searchParams.get('loader');
@@ -85,7 +85,7 @@
   // failed.
   let diverged = null;
   let faulted = false;
-  const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+  const copies = noCopies();
 
   function loaded() {
     if (instance === null) {

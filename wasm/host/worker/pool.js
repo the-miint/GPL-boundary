@@ -13,21 +13,26 @@
 // is then ended for it. A slot idle for `idleMs` since its last use is
 // ended. A slot is used when it loads and when a request of its ends.
 //
-// A plain script: under CommonJS it is the module's exports; otherwise it
-// sets globalThis.GplBoundaryWorkerPool.
+// A plain script: under CommonJS it is the module's exports, and it requires
+// ../instance.js; otherwise it sets globalThis.GplBoundaryWorkerPool, and
+// ../instance.js must be loaded first.
 
 (function (root, define) {
-  const api = define();
-  if (typeof module === 'object' && module !== null && module.exports) {
+  const commonjs = typeof module === 'object' && module !== null && module.exports;
+  const shared = commonjs ? require('../instance.js') : root.GplBoundaryInstance;
+  if (shared === undefined) {
+    throw new Error('gpl-boundary Worker pool: load wasm/host/instance.js first (it sets GplBoundaryInstance)');
+  }
+  const api = define(shared);
+  if (commonjs) {
     module.exports = api;
   } else {
     root.GplBoundaryWorkerPool = api;
   }
-})(globalThis, () => {
+})(globalThis, (shared) => {
   'use strict';
 
-  // The longest delay a timer takes (a longer one fires at once).
-  const MAX_DELAY = 2 ** 31 - 1;
+  const { MAX_DELAY, poolOptions } = shared;
 
   class Pool {
     // `clock`: {now() (ms), setTimeout(fn, ms), clearTimeout(handle)}.
@@ -39,12 +44,7 @@
     //     (the slot's next runs).
     //   terminate(slot): end the slot's Worker.
     constructor({ maxInstances, idleMs, clock, spawn, dispatch, terminate }) {
-      if (!Number.isInteger(maxInstances) || maxInstances < 1) {
-        throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
-      }
-      if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
-        throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
-      }
+      ({ maxInstances, idleMs } = poolOptions({ maxInstances, idleMs }));
       this.maxInstances = maxInstances;
       this.idleMs = idleMs;
       this.clock = clock;

@@ -19,9 +19,23 @@
   if (!node) {
     importScripts(here('../instance.js'), here('host.js'), here('pool.js'));
   }
-  const { ABI_VERSION, Instance, Refusal, refusal, unknownTool, copyOf, loadFactory, moduleBytes, pathError, directories, tally } = node
-    ? require('../instance.js')
-    : self.GplBoundaryInstance;
+  const {
+    Instance,
+    Refusal,
+    refusal,
+    unknownTool,
+    copyOf,
+    loadFactory,
+    moduleBytes,
+    pathError,
+    directories,
+    noCopies,
+    tally,
+    deadReply,
+    compiles,
+    Catalogue,
+    fileClash,
+  } = node ? require('../instance.js') : self.GplBoundaryInstance;
   const { LAYOUT, HOST_VERSION } = node ? require('./host.js') : self.GplBoundaryWorkerHost;
   const { Pool } = node ? require('./pool.js') : self.GplBoundaryWorkerPool;
   const { HEADER, HOST, HOST_FAILURE, MAILBOX, STATE, FAILURE } = LAYOUT;
@@ -91,13 +105,13 @@
   // Every family: its loader, its module's bytes, its factory, and the
   // instance that answers init, describe and fingerprints.
   const families = new Map();
-  const toolFamily = new Map();
-  const descriptions = new Map();
+  const catalogue = new Catalogue();
+  const { toolFamily, descriptions } = catalogue;
   let initReply = null;
-  const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+  const copies = noCopies();
   // The copies made by instance Workers that have ended; a live one's are
   // its slot's, as it last reported them.
-  const retired = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+  const retired = noCopies();
   // The requests the host holds, by mailbox offset, until DONE or FAILED.
   // A request's phase: taken, queued (on its key's Worker, or its key
   // waiting for one), running (a call in its Worker), sized (the producer
@@ -496,7 +510,7 @@
         try {
           family.control = control(name, family);
         } catch (error) {
-          return refusal(`family ${name}: an instance did not start: ${error.message}`, echo);
+          return notStarted(name, error, echo);
         }
       }
       const asked = family.control;
@@ -511,10 +525,15 @@
         }
         family.control = null;
         if (attempt > 0) {
-          return { success: false, error: `the module failed, and its instance is discarded: ${error.message}`, ...echo, dead: true };
+          return deadReply(error.message, echo);
         }
       }
     }
+  }
+
+  // The refusal of a request whose family's instance did not start.
+  function notStarted(name, error, echo) {
+    return refusal(`family ${name}: an instance did not start: ${error.message}`, echo);
   }
 
   // What the pool keeps of a key: its family, session and fingerprint, and
@@ -638,13 +657,13 @@
     const name = slot.meta.family;
     const family = families.get(name);
     slot.channel = channel(spawn(family.loader), slot);
-    slot.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+    slot.copies = noCopies();
     // Every batch queued is answered with why the instance did not start;
     // the key's next batch starts another.
     const failed = (error) => {
       for (const entry of pool.end(slot, false)) {
         entry.phase = 'taken';
-        answer(entry, refusal(`family ${name}: an instance did not start: ${error.message}`, entry.echo));
+        answer(entry, notStarted(name, error, entry.echo));
       }
     };
     const load = { family: name, wasm: family.wasm, poolSize: slot.meta.threads, region: memory, files: [...files] };
@@ -661,7 +680,7 @@
   function stopInstance(slot) {
     slot.channel.terminate();
     tallyInto(retired, slot.copies);
-    slot.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+    slot.copies = noCopies();
   }
 
   // Run a request on its slot's Worker (the pool's dispatch); one cancelled
@@ -687,8 +706,8 @@
   // Answer a request whose instance failed as it ran: a batch dead, a take
   // refused (it ran no module code of its own).
   function dead(entry, why) {
-    const error = `the module failed, and its instance is discarded: ${why}`;
-    answer(entry, entry.kind === 'take' ? refusal(`take_file: ${error}`) : { success: false, error, ...entry.echo, dead: true });
+    const reply = deadReply(why, entry.echo);
+    answer(entry, entry.kind === 'take' ? refusal(`take_file: ${reply.error}`) : reply);
   }
 
   // A key's Worker answered a call or a take.
@@ -795,24 +814,6 @@
     );
   }
 
-  // Why a file cannot be put at `path`, or null: the host's own files, or a
-  // directory every instance has. What an instance Worker holds there is
-  // not checked: one that cannot hold the file is ended (tell).
-  function clashOf(path) {
-    for (const file of files.keys()) {
-      if (path.startsWith(`${file}/`)) {
-        return `${file} is a file the host put`;
-      }
-      if (file.startsWith(`${path}/`)) {
-        return `${path} is a directory of files the host put`;
-      }
-    }
-    if (freshDirectories.has(path)) {
-      return `${path} is a directory in every instance`;
-    }
-    return null;
-  }
-
   // put_file: the payload copied once, into shared memory the host keeps,
   // and mounted, not copied, in every instance Worker, and in every one
   // started later.
@@ -821,7 +822,9 @@
     if (invalid !== null) {
       return refusal(`put_file: ${invalid}`);
     }
-    const clash = clashOf(path);
+    // What an instance Worker holds at `path` is not checked: one that
+    // cannot hold the file is ended (tell).
+    const clash = fileClash(files, freshDirectories, path);
     if (clash !== null) {
       return refusal(`put_file ${path}: ${clash}`);
     }
@@ -970,52 +973,16 @@
         dispatch,
         terminate: stopInstance,
       });
-      const tools = [];
-      let version;
       for (const [name, { loader, wasm }] of Object.entries(entries)) {
         const family = { loader, wasm: await moduleBytes(name, wasm) };
-        // Compiled here for its error: a module that does not compile fails
-        // to start, and the start's error reaches only the factory's
-        // promise.
-        try {
-          new WebAssembly.Module(family.wasm);
-        } catch (error) {
-          throw new Error(`family ${name}: ${error.message}`);
-        }
+        compiles(name, family.wasm);
         family.factory = loadFactory(name, loader);
         family.control = control(name, family);
         freshDirectories ??= directories(family.control.module.FS);
         families.set(name, family);
-        const init = family.control.ask({ init: {} });
-        if (!init.success) {
-          throw new Error(`family ${name}: init failed: ${init.error}`);
-        }
-        if (version !== undefined && init.gpl_boundary_version !== version) {
-          throw new Error(`family ${name} is gpl-boundary ${init.gpl_boundary_version}; another family is ${version}`);
-        }
-        version = init.gpl_boundary_version;
-        for (const tool of init.tools) {
-          const other = toolFamily.get(tool.name);
-          if (other !== undefined) {
-            throw new Error(`tool ${tool.name} is in two families: ${other} and ${name}`);
-          }
-          toolFamily.set(tool.name, name);
-          const description = family.control.ask({ describe: { tool: tool.name } });
-          if (!description.success) {
-            throw new Error(`family ${name}: describe ${tool.name} failed: ${description.error}`);
-          }
-          descriptions.set(tool.name, description);
-          tools.push(tool);
-        }
+        catalogue.add(name, family.control);
       }
-      tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      initReply = {
-        success: true,
-        host_version: HOST_VERSION,
-        abi_version: ABI_VERSION,
-        gpl_boundary_version: version,
-        tools,
-      };
+      initReply = catalogue.initReply(HOST_VERSION);
     } catch (error) {
       failHost(HOST_FAILURE.START, error.message);
       return;

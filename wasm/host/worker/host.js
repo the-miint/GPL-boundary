@@ -24,7 +24,7 @@
 })(globalThis, (shared, commonjs) => {
   'use strict';
 
-  const { onlyKeys, wasmBuffer } = shared;
+  const { onlyKeys, wasmBuffer, poolOptions } = shared;
 
   // PROTOCOL.md, "Versions".
   const HOST_VERSION = 1;
@@ -179,17 +179,6 @@
     return worker;
   }
 
-  // The pool's options (PROTOCOL.md, "The pool"), their defaults filled in.
-  function poolOptions({ maxInstances = 4, idleMs = 300000 }) {
-    if (!Number.isInteger(maxInstances) || maxInstances < 1) {
-      throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
-    }
-    if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
-      throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
-    }
-    return { maxInstances, idleMs };
-  }
-
   // Start a Worker host (PROTOCOL.md, "Starting"): {memory, base, worker}.
   function startWorkerHost(options) {
     if (typeof options !== 'object' || options === null) {
@@ -203,6 +192,7 @@
     }
     const script = resolve('coordinator', coordinator);
     const { memory, base } = regionOf(options.region);
+    // PROTOCOL.md, "The pool".
     const { maxInstances, idleMs } = poolOptions(options);
     writeHeader(memory, base);
     const fail = () => failFromOutside(memory, base);

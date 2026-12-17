@@ -25,7 +25,7 @@
   'use strict';
 
   const {
-    ABI_VERSION,
+    MAX_DELAY,
     ModuleFailure,
     Refusal,
     refusal,
@@ -37,7 +37,13 @@
     requireFunction,
     jsonConfig,
     fsError,
+    noCopies,
     tally,
+    poolOptions,
+    deadReply,
+    compiles,
+    Catalogue,
+    fileClash,
     Instance,
     pathError,
     directories,
@@ -48,8 +54,6 @@
 
   // This API's version (API.md, "Versions").
   const HOST_VERSION = 1;
-  // The longest delay setTimeout keeps (a longer one fires at once).
-  const MAX_DELAY = 2 ** 31 - 1;
 
   // The instance in `instances` used most recently, or undefined.
   function mostRecent(instances) {
@@ -70,25 +74,22 @@
         throw new TypeError('options: {families, maxInstances, idleMs}');
       }
       onlyKeys('options', options, ['families', 'maxInstances', 'idleMs']);
-      const { families, maxInstances = 4, idleMs = 300000 } = options;
+      const { families } = options;
       if (typeof families !== 'object' || families === null || Object.keys(families).length === 0) {
         throw new TypeError('families: an object naming each family module, {<name>: {factory, wasm}}');
       }
-      if (!Number.isInteger(maxInstances) || maxInstances < 1) {
-        throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
-      }
-      if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
-        throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
-      }
+      const { maxInstances, idleMs } = poolOptions(options);
       this.maxInstances = maxInstances;
       this.idleMs = idleMs;
       this.families = new Map();
-      this.toolFamily = new Map();
-      this.descriptions = new Map();
+      // The families' tools and descriptions, read as each starts.
+      this.catalogue = new Catalogue();
+      this.toolFamily = this.catalogue.toolFamily;
+      this.descriptions = this.catalogue.descriptions;
       this.instances = [];
       this.uses = 0;
       // Running totals since the host was made.
-      this.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+      this.copies = noCopies();
       // The files the host put: path → its copy, in every instance.
       this.files = new Map();
       // The directories every instance starts with.
@@ -107,56 +108,16 @@
           throw new TypeError(`family ${family}: factory must be the module loader's createGplBoundary`);
         }
         const wasm = wasmBuffer(family, entry.wasm);
-        // Compiled here for its error: a module that does not compile fails
-        // to start, and the start's error reaches only the factory's
-        // promise.
-        try {
-          new WebAssembly.Module(wasm);
-        } catch (error) {
-          throw new Error(`family ${family}: ${error.message}`);
-        }
+        compiles(family, wasm);
         this.families.set(family, { factory: entry.factory, wasm });
       }
 
-      const tools = [];
-      let version;
       for (const family of this.families.keys()) {
         const instance = this.spawn(family);
         this.freshDirectories ??= directories(instance.module.FS);
-        const init = instance.ask({ init: {} });
-        if (!init.success) {
-          throw new Error(`family ${family}: init failed: ${init.error}`);
-        }
-        if (version !== undefined && init.gpl_boundary_version !== version) {
-          throw new Error(
-            `family ${family} is gpl-boundary ${init.gpl_boundary_version}; another family is ${version}`,
-          );
-        }
-        version = init.gpl_boundary_version;
-        for (const tool of init.tools) {
-          const other = this.toolFamily.get(tool.name);
-          if (other !== undefined) {
-            throw new Error(`tool ${tool.name} is in two families: ${other} and ${family}`);
-          }
-          this.toolFamily.set(tool.name, family);
-          // A build's descriptions do not change, so they are kept, and
-          // describe starts no instance.
-          const description = instance.ask({ describe: { tool: tool.name } });
-          if (!description.success) {
-            throw new Error(`family ${family}: describe ${tool.name} failed: ${description.error}`);
-          }
-          this.descriptions.set(tool.name, description);
-          tools.push(tool);
-        }
+        this.catalogue.add(family, instance);
       }
-      tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      this.initReply = {
-        success: true,
-        host_version: HOST_VERSION,
-        abi_version: ABI_VERSION,
-        gpl_boundary_version: version,
-        tools,
-      };
+      this.initReply = this.catalogue.initReply(HOST_VERSION);
       this.arm();
     }
 
@@ -455,13 +416,7 @@
           this.discard(instance);
         }
         if (error instanceof ModuleFailure) {
-          const reply = {
-            success: false,
-            error: `the module failed, and its instance is discarded: ${error.message}`,
-            ...echo,
-            dead: true,
-          };
-          return { reply, failed: true };
+          return { reply: deadReply(error.message, echo), failed: true };
         }
         if (error instanceof Refusal) {
           return { reply: refusal(error.message, echo), failed: true };
@@ -513,16 +468,9 @@
     // Why a file cannot be put at `path`, or null: a clash with the host's
     // files, a directory every instance has, or what a live instance holds.
     clash(path) {
-      for (const file of this.files.keys()) {
-        if (path.startsWith(`${file}/`)) {
-          return `${file} is a file the host put`;
-        }
-        if (file.startsWith(`${path}/`)) {
-          return `${path} is a directory of files the host put`;
-        }
-      }
-      if (this.freshDirectories.has(path)) {
-        return `${path} is a directory in every instance`;
+      const clash = fileClash(this.files, this.freshDirectories, path);
+      if (clash !== null) {
+        return clash;
       }
       for (const instance of this.instances) {
         const found = blocker(instance.module.FS, path);

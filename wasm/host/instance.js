@@ -1,9 +1,12 @@
 // What a host of gpl-boundary's modules needs, whichever thread it runs an
 // instance on: an instance of a family's module and the calls into it
-// (wasm/ABI.md), the checks on what a caller passes, and the helpers for an
-// instance's file system. Both hosts are built on it: the inline host
-// (wasm/host/inline/host.js), and the Worker host's coordinator and
-// instance Workers (wasm/host/worker/).
+// (wasm/ABI.md), the checks on what a caller passes, the helpers for an
+// instance's file system, and what both hosts answer alike: the families'
+// tools and the reply to init (Catalogue), the pool's options, a dead
+// reply, a file put where the host's files or every instance's directories
+// are. Both hosts are built on it: the inline host
+// (wasm/host/inline/host.js), and the Worker host's coordinator, pool
+// policy and instance Workers (wasm/host/worker/).
 //
 // A plain script: under CommonJS it is the module's exports; otherwise it
 // sets globalThis.GplBoundaryInstance, which a host loaded after it reads.
@@ -113,6 +116,11 @@
     return error instanceof Error ? error.message : String(error);
   }
 
+  // Copy counts, none yet (tally counts into them).
+  function noCopies() {
+    return { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+  }
+
   function tally(copies, direction, size) {
     if (direction === 'in') {
       copies.in += 1;
@@ -121,6 +129,109 @@
       copies.out += 1;
       copies.bytesOut += size;
     }
+  }
+
+  // The longest delay a timer takes (a longer one fires at once).
+  const MAX_DELAY = 2 ** 31 - 1;
+
+  // A host's pool options, their defaults filled in: at most `maxInstances`
+  // instances alive, each ended once idle for `idleMs`.
+  function poolOptions({ maxInstances = 4, idleMs = 300000 } = {}) {
+    if (!Number.isInteger(maxInstances) || maxInstances < 1) {
+      throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
+    }
+    if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
+      throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
+    }
+    return { maxInstances, idleMs };
+  }
+
+  // The reply to a call whose module failed: its instance is discarded.
+  function deadReply(why, echo) {
+    return { success: false, error: `the module failed, and its instance is discarded: ${why}`, ...echo, dead: true };
+  }
+
+  // Compile a family's module for its error: a module that does not compile
+  // fails to start, and the start's error reaches only the factory's
+  // promise.
+  function compiles(family, wasm) {
+    try {
+      new WebAssembly.Module(wasm);
+    } catch (error) {
+      throw new Error(`family ${family}: ${error.message}`);
+    }
+  }
+
+  // The tools a host's families serve, read from an instance of each family
+  // as it starts (add), and the reply to init (initReply).
+  class Catalogue {
+    constructor() {
+      this.toolFamily = new Map();
+      this.descriptions = new Map();
+      this.tools = [];
+      this.version = undefined;
+    }
+
+    // Read `family`'s tools from `instance`. Refused: a failed init or
+    // describe, a gpl-boundary version other than an earlier family's, a
+    // tool another family serves. A build's descriptions do not change, so
+    // they are kept, and describe starts no instance.
+    add(family, instance) {
+      const init = instance.ask({ init: {} });
+      if (!init.success) {
+        throw new Error(`family ${family}: init failed: ${init.error}`);
+      }
+      if (this.version !== undefined && init.gpl_boundary_version !== this.version) {
+        throw new Error(
+          `family ${family} is gpl-boundary ${init.gpl_boundary_version}; another family is ${this.version}`,
+        );
+      }
+      this.version = init.gpl_boundary_version;
+      for (const tool of init.tools) {
+        const other = this.toolFamily.get(tool.name);
+        if (other !== undefined) {
+          throw new Error(`tool ${tool.name} is in two families: ${other} and ${family}`);
+        }
+        this.toolFamily.set(tool.name, family);
+        const description = instance.ask({ describe: { tool: tool.name } });
+        if (!description.success) {
+          throw new Error(`family ${family}: describe ${tool.name} failed: ${description.error}`);
+        }
+        this.descriptions.set(tool.name, description);
+        this.tools.push(tool);
+      }
+    }
+
+    // The host's reply to init: its version (`hostVersion`), the ABI's, and
+    // every family's tools, by name.
+    initReply(hostVersion) {
+      const tools = [...this.tools].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return {
+        success: true,
+        host_version: hostVersion,
+        abi_version: ABI_VERSION,
+        gpl_boundary_version: this.version,
+        tools,
+      };
+    }
+  }
+
+  // Why a file cannot be put at `path`, or null: a clash with the host's
+  // files (`files`, by path), or a directory every instance has
+  // (`freshDirectories`).
+  function fileClash(files, freshDirectories, path) {
+    for (const file of files.keys()) {
+      if (path.startsWith(`${file}/`)) {
+        return `${file} is a file the host put`;
+      }
+      if (file.startsWith(`${path}/`)) {
+        return `${path} is a directory of files the host put`;
+      }
+    }
+    if (freshDirectories.has(path)) {
+      return `${path} is a directory in every instance`;
+    }
+    return null;
   }
 
   // One instance of a family's module, with its own memory and file system.
@@ -463,7 +574,14 @@
     requireFunction,
     jsonConfig,
     fsError,
+    noCopies,
     tally,
+    MAX_DELAY,
+    poolOptions,
+    deadReply,
+    compiles,
+    Catalogue,
+    fileClash,
     Instance,
     pathError,
     directories,
