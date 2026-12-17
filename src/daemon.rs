@@ -298,7 +298,9 @@ fn run_session() -> i32 {
     // also notices when the registry has fully drained.
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(60);
     while std::time::Instant::now() < drain_deadline {
-        if registry.in_flight_total() == 0 && registry.pending_count() == 0 {
+        // `pending` first: a batch being handed over to its worker is in
+        // `in_flight` before it leaves `pending`, so it is never in neither.
+        if registry.pending_count() == 0 && registry.in_flight_total() == 0 {
             break;
         }
         match recv_event(&event_rx, 100) {

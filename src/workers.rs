@@ -36,15 +36,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::batch::Guarded;
+use crate::frontend;
+use crate::protocol::{BatchRequest, Response};
+use crate::shm;
+use crate::tools::{self, Runner};
 
 /// What a subprocess worker calls once a batch has left its `in_flight`:
 /// the registry wakes its sweeper, so a batch queued for a slot is
 /// dispatched as one frees, not at the sweeper's next tick.
 pub type SlotFreed = Arc<dyn Fn() + Send + Sync>;
-use crate::frontend;
-use crate::protocol::{BatchRequest, Response};
-use crate::shm;
-use crate::tools::{self, Runner};
+
+/// A subprocess worker's batch has ended (answered, failed by a crash, or
+/// never written): it leaves `in_flight`, then the sweeper is woken.
+fn batch_left(in_flight: &AtomicU32, slot_freed: &SlotFreed) {
+    in_flight.fetch_sub(1, Ordering::AcqRel);
+    slot_freed();
+}
 
 /// Channel the coordinator listens on for completed batch responses. Every
 /// `Worker` impl is constructed with a clone of this sender. The coordinator
@@ -599,8 +606,7 @@ fn subprocess_reader_main(
                         max_forwarded_output.max(shm::output_number(&output.name, child_pid));
                 }
                 let send_result = response_tx.send(resp);
-                in_flight.fetch_sub(1, Ordering::AcqRel);
-                slot_freed();
+                batch_left(&in_flight, &slot_freed);
                 if send_result.is_err() {
                     break;
                 }
@@ -636,8 +642,7 @@ fn subprocess_reader_main(
         });
         r.batch_id = inf.batch_id;
         let _ = response_tx.send(r);
-        in_flight.fetch_sub(1, Ordering::AcqRel);
-        slot_freed();
+        batch_left(&in_flight, &slot_freed);
     }
     if !was_closed_by_parent {
         sweep_orphan_shm_for_pid(child_pid, max_forwarded_output);
@@ -778,8 +783,7 @@ impl Worker for SubprocessWorker {
             if !withdraw(&self.in_flight_ids, seq) {
                 return;
             }
-            self.in_flight.fetch_sub(1, Ordering::AcqRel);
-            (self.slot_freed)();
+            batch_left(&self.in_flight, &self.slot_freed);
             let mut r = Response::error(format!(
                 "Failed to send batch to worker '{}': {e}",
                 self.tool_name
