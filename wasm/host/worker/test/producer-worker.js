@@ -39,13 +39,20 @@
 // cancel-posted, cancel-sized, hold, request-outside, reply-outside,
 // output-outside, next-outside, next-unaligned, next-self (pushed with a
 // `next` that names no mailbox), cancel-queued (cancelled, still posted,
-// once the job it is posted after is sized) or late (buffered LATE_MS after
-// it is seen sized; the js producer only); `then: 'fail'` sends the
+// once the job it is posted after is sized), late (buffered LATE_MS after
+// it is seen sized) or push-late (buffered once seen sized, pushed LATE_MS
+// later; its result's `pushedAt` is the state the mailbox was in then);
+// late and push-late are the js producer's only. `then: 'fail'` sends the
 // coordinator a message it does not know once a held job is sized; `after`
 // names a job to post this one after (the js producer posts every job in
-// order). A job ends {outcome, failure, cancelledAt, reply, outputs,
-// mailbox, order}: outcome done, failed, refused or timeout; order, 1 + how
-// many of the step's jobs had ended before it.
+// order). The js producer's only: `reuse` names a job in whose mailbox this
+// one is posted as soon as that job ends (DONE or FAILED; a refused push
+// leaves it POSTED, the producer's, and it ends `watchMs` later, refused,
+// with `later` the state its mailbox is in then); `rides` names a job this
+// one is posted with, linked after it in the push that moves that job out
+// of SIZED (one list). A job ends {outcome, failure, cancelledAt, reply,
+// outputs, mailbox, order}: outcome done, failed, refused or timeout;
+// order, 1 + how many of the step's jobs had ended before it.
 
 'use strict';
 
@@ -117,7 +124,8 @@
     'cancel-queued',
   ];
   const OUTCOMES = [null, 'done', 'failed', 'refused', 'timeout'];
-  // How long a `late` job stays sized before it is buffered.
+  // How long a `late` job stays sized before it is buffered, and a
+  // `push-late` job buffered before it is pushed.
   const LATE_MS = 500;
   // How long a job may take before it is reported timed out.
   const JOB_TIMEOUT_MS = 30_000;
@@ -199,14 +207,18 @@
     // posted), so a list followed would end there.
     const nextFor = (mode, at, old) =>
       ({ 'next-outside': OUTSIDE, 'next-unaligned': at + 32, 'next-self': at })[mode] ?? old;
-    const push = (at, mode = 'normal') => {
+    // Push `at`, and `rider` linked after it in the same compare-exchange.
+    const push = (at, mode = 'normal', rider = null) => {
       for (;;) {
         const old = Atomics.load(region.words, head) >>> 0;
         if (old === HEAD_CLOSED) {
           return false;
         }
         store(at, MAILBOX.next, nextFor(mode, at, old));
-        if (Atomics.compareExchange(region.words, head, old, at) >>> 0 === old) {
+        if (rider !== null) {
+          store(rider, MAILBOX.next, at);
+        }
+        if (Atomics.compareExchange(region.words, head, old, rider ?? at) >>> 0 === old) {
           Atomics.notify(region.words, head);
           return true;
         }
@@ -219,49 +231,81 @@
       }
       live.cancelledAt = STATE_NAMES[from];
       if (from === SIZED) {
-        push(live.at);
+        pushOut(live);
       }
       return CANCELLED;
     };
 
     const deadline = now() + JOB_TIMEOUT_MS;
     let ended = 0;
-    const lives = jobs.map((job) => {
-      const live = { job, mode: job.mode ?? 'normal', result: null, cancelledAt: null };
-      const request = requestBytes(job.request);
-      const payload = job.payload ? new Uint8Array(job.payload) : new Uint8Array(0);
-      live.at = region.alloc(MAILBOX_SIZE);
-      region.bytes.fill(0, live.at, live.at + MAILBOX_SIZE);
+    const lives = jobs.map((job, index) => ({
+      job,
+      index,
+      mode: job.mode ?? 'normal',
+      result: null,
+      cancelledAt: null,
+      at: null,
+    }));
+    // Write a job's request (and payload) into mailbox `at`, and store
+    // POSTED.
+    const post = (live, at) => {
+      const request = requestBytes(live.job.request);
+      const payload = live.job.payload ? new Uint8Array(live.job.payload) : new Uint8Array(0);
+      live.at = at;
+      region.bytes.fill(0, at, at + MAILBOX_SIZE);
       const requestAt = region.copyIn(request);
-      store(live.at, MAILBOX.request, live.mode === 'request-outside' ? OUTSIDE : requestAt);
-      store(live.at, MAILBOX.requestLength, request.length);
-      store(live.at, MAILBOX.payload, payload.length > 0 ? region.copyIn(payload) : 0);
-      store(live.at, MAILBOX.payloadLength, payload.length);
-      Atomics.store(region.words, (live.at + MAILBOX.state) >>> 2, POSTED);
+      store(at, MAILBOX.request, live.mode === 'request-outside' ? OUTSIDE : requestAt);
+      store(at, MAILBOX.requestLength, request.length);
+      store(at, MAILBOX.payload, payload.length > 0 ? region.copyIn(payload) : 0);
+      store(at, MAILBOX.payloadLength, payload.length);
+      Atomics.store(region.words, (at + MAILBOX.state) >>> 2, POSTED);
       live.state = POSTED;
-      return live;
-    });
+    };
+    // A refused push leaves the mailbox the producer's: a reused one stays
+    // POSTED and is watched (an answer to it would answer a mailbox the host
+    // never took); any other is set FREE.
     const refuse = (live) => {
+      if (live.job.reuse !== undefined) {
+        live.refusedAt = now();
+        return;
+      }
       Atomics.store(region.words, (live.at + MAILBOX.state) >>> 2, FREE);
       live.result = { outcome: 'refused' };
     };
+    // Push a job's mailbox out of SIZED, with the job that rides with it
+    // posted and linked after it.
+    function pushOut(live) {
+      const rider = lives.find((other) => other.job.rides === live.index && other.at === null);
+      if (rider !== undefined) {
+        post(rider, region.alloc(MAILBOX_SIZE));
+      }
+      if (!push(live.at, 'normal', rider?.at ?? null) && rider !== undefined) {
+        refuse(rider);
+      }
+    }
+    for (const live of lives) {
+      if (live.job.reuse === undefined && live.job.rides === undefined) {
+        post(live, region.alloc(MAILBOX_SIZE));
+      }
+    }
+    const posted = lives.filter((live) => live.at !== null);
     if (chain) {
       // Each mailbox's `next` the one before it, the first's the old head.
       for (;;) {
         const old = Atomics.load(region.words, head) >>> 0;
         if (old === HEAD_CLOSED) {
-          lives.forEach(refuse);
+          posted.forEach(refuse);
           break;
         }
-        lives.forEach((live, i) => store(live.at, MAILBOX.next, i === 0 ? old : lives[i - 1].at));
-        const last = lives[lives.length - 1].at;
+        posted.forEach((live, i) => store(live.at, MAILBOX.next, i === 0 ? old : posted[i - 1].at));
+        const last = posted[posted.length - 1].at;
         if (Atomics.compareExchange(region.words, head, old, last) >>> 0 === old) {
           Atomics.notify(region.words, head);
           break;
         }
       }
     }
-    for (const live of lives) {
+    for (const live of posted) {
       if (live.result !== null) {
         continue;
       }
@@ -275,6 +319,14 @@
     // Act on a job's state: true if it moved on.
     const act = (live) => {
       const state = live.state;
+      if (live.bufferedAt !== undefined && live.pushedAt === undefined) {
+        if (now() - live.bufferedAt < LATE_MS) {
+          return false;
+        }
+        live.pushedAt = STATE_NAMES[state];
+        pushOut(live);
+        return true;
+      }
       if (state === POSTED && live.mode === 'cancel-queued') {
         const first = lives[live.job.after];
         if (first.state !== POSTED) {
@@ -311,8 +363,12 @@
           live.state = was;
           return true;
         }
-        push(live.at);
         live.state = BUFFERED;
+        if (live.mode === 'push-late') {
+          live.bufferedAt = now();
+        } else {
+          pushOut(live);
+        }
         return true;
       }
       if (state === DONE || state === FAILED) {
@@ -323,10 +379,21 @@
         } else {
           result.failure = word(live.at, MAILBOX.failure);
         }
+        if (live.pushedAt !== undefined) {
+          result.pushedAt = live.pushedAt;
+        }
         result.mailbox = live.at;
         ended += 1;
         result.order = ended;
         live.result = result;
+        for (const next of lives) {
+          if (next.job.reuse === live.index) {
+            post(next, live.at);
+            if (!push(next.at)) {
+              refuse(next);
+            }
+          }
+        }
         return true;
       }
       return false;
@@ -335,12 +402,19 @@
     for (;;) {
       let moved = false;
       for (const live of lives) {
-        if (live.result !== null) {
+        if (live.result !== null || live.at === null) {
           continue;
         }
         const state = word(live.at, MAILBOX.state);
         if (state !== live.state) {
           live.state = state;
+        }
+        if (live.refusedAt !== undefined) {
+          if (now() - live.refusedAt >= (live.job.watchMs ?? 0)) {
+            live.result = { outcome: 'refused', later: STATE_NAMES[state], mailbox: live.at };
+            moved = true;
+          }
+          continue;
         }
         const before = live.state;
         if (act(live)) {
@@ -356,7 +430,9 @@
       if (waiting.length === 0) {
         break;
       }
-      if (now() > deadline) {
+      // A job still to be posted waits on one that is posted.
+      const watched = waiting.find((live) => live.at !== null);
+      if (now() > deadline || watched === undefined) {
         for (const live of waiting) {
           live.result = { outcome: 'timeout', state: STATE_NAMES[live.state] };
         }
@@ -364,7 +440,7 @@
         break;
       }
       if (!moved) {
-        Atomics.wait(region.words, (waiting[0].at + MAILBOX.state) >>> 2, waiting[0].state, 5);
+        Atomics.wait(region.words, (watched.at + MAILBOX.state) >>> 2, watched.state, 5);
       }
     }
     return lives.map((live) => live.result);

@@ -482,6 +482,26 @@ const CHECKS = [
     },
   },
 
+  // A Worker lost while its batch's mailbox is BUFFERED but not yet pushed
+  // fails the batch 6 as the host takes the mailbox, not under the producer
+  // (it is still BUFFERED as the producer pushes it), and once: a batch
+  // posted in that mailbox at once runs on the key's new Worker. The js
+  // producer's only (push-late and reuse are its modes).
+  {
+    name: 'lostBuffered',
+    title: "js producer: a Worker lost while its batch is buffered, not yet pushed, fails it 6 once taken; the mailbox's next batch runs",
+    where: BOTH,
+    skip: skipFor(['fasttree']),
+    options: { producer: 'js', threads: threadsVariant },
+    check([lost, reused]) {
+      failed(lost, INSTANCE_FAILED, 'buffered when its Worker faulted');
+      assert.equal(lost.pushedAt, 'BUFFERED', 'the mailbox as the producer pushed it');
+      assert.equal(reused.mailbox, lost.mailbox);
+      const reply = done(reused, 'the batch posted in its mailbox');
+      assert.equal(reply.success, true, reply.error);
+    },
+  },
+
   // A Worker that exits within a call is answered as a trap is. Node only:
   // a browser Worker cannot end itself within a call.
   ...each(
@@ -780,14 +800,16 @@ const CHECKS = [
 
   // A host that fails while a cancelled batch's reply is being freed fails
   // that mailbox as it fails the others it holds (2), once the free is
-  // answered. Chained posting is the js producer's only.
+  // answered, and once: a request posted in it then is refused, and nothing
+  // answers it after the free. Chained posting and reuse are the js
+  // producer's only.
   {
     name: 'freeing',
     title: "js producer: a host that fails while a cancelled batch's reply is freed fails that mailbox 2",
     where: BOTH,
     skip: skipFor(['fasttree']),
     options: { producer: 'js', threads: threadsVariant },
-    check({ seen: [first, cancelled, slow, held], header, runs: [freed, failing] }) {
+    check({ seen: [first, cancelled, slow, held, reused], header, runs: [freed, failing] }) {
       // The host failed as the held batch was sized, just after its run's end
       // (so `failing.end` bounds the failure from below), inside the 2 s
       // (2 * the loader's SLOW_MS) the cancelled batch's free is held from
@@ -797,6 +819,28 @@ const CHECKS = [
       failed(cancelled, HOST_FAILED, 'cancelled as it ran, its reply being freed as the host failed');
       assert.equal(done(slow, 'the slow batch').success, true);
       failed(held, HOST_FAILED, 'held');
+      assert.deepEqual(reused, { outcome: 'refused', later: 'POSTED', mailbox: cancelled.mailbox });
+      assert.equal(header.state, FAILED);
+      assert.equal(header.failure, COORDINATOR_EXCEPTION);
+    },
+  },
+
+  // A host that fails in the pass that discards a cancelled reply no
+  // instance holds (a request after it in the list throws in the
+  // coordinator) fails that mailbox 2, once: a request posted in it then is
+  // refused and stays POSTED. Node only (the poisoned coordinator is
+  // node's); the js producer's only (rides and reuse are its modes).
+  {
+    name: 'slotlessFreeing',
+    title: 'js producer: a host that fails as it discards a cancelled stats reply fails that mailbox 2, once',
+    where: ['node'],
+    skip: skipFor(['fasttree']),
+    options: { producer: 'js', threads: threadsVariant },
+    check({ seen: [cancelled, poison, reused], header }) {
+      failed(cancelled, HOST_FAILED, 'cancelled once sized');
+      assert.equal(cancelled.cancelledAt, 'SIZED');
+      failed(poison, HOST_FAILED, 'the request the coordinator threw on');
+      assert.deepEqual(reused, { outcome: 'refused', later: 'POSTED', mailbox: cancelled.mailbox });
       assert.equal(header.state, FAILED);
       assert.equal(header.failure, COORDINATOR_EXCEPTION);
     },

@@ -13,10 +13,13 @@ const FASTTREE_LOADER = new URL('./fasttree-loader.js', import.meta.url);
 // The fasttree loader whose starts fail in instance Workers.
 const UNSTARTABLE_LOADER = new URL('./unstartable-loader.js', import.meta.url);
 const COORDINATOR = new URL('../coordinator.js', import.meta.url);
-// A coordinator without Atomics.waitAsync, and one whose second instance
-// Worker cannot start (node only).
+// A coordinator without Atomics.waitAsync, one whose second instance
+// Worker cannot start, and one that throws as it answers a request of the
+// kind POISON (node only).
 const FALLBACK = new URL('./fallback-coordinator.js', import.meta.url);
 const THROWING = new URL('./throwing-coordinator.js', import.meta.url);
+const POISONED = new URL('./poisoned-coordinator.js', import.meta.url);
+const POISON = 'gpl-boundary-test-poison';
 // The batch_id, and the config seed, an instance started by the fasttree
 // loader traps on (as a batch, as a fingerprint); the first batch_id it
 // holds for a second before running the batch; the channel it posts each
@@ -34,6 +37,8 @@ const EVENTS = 'gpl-boundary-test-events';
 // Worker, exits its Worker (node), answers dead, and cannot free its reply;
 // the size of block it has no room for.
 const FAULT = 0xfa17;
+// The batch_id on which it faults in its Worker 100 ms after the call.
+const FAULT_LATER = 0xfa18;
 const EXIT = 0xe417;
 const DEAD = 0xd1ed;
 const FREE_FAILS = 0xf4ee;
@@ -523,12 +528,28 @@ const CASES = {
   async lateFault(options) {
     const input = await payload('fasttree', 'alignment');
     const [ended, [idle], , [after]] = await drive(options, ['fasttree'], [
-      { jobs: [{ request: fasttreeBatch(0xfa18), payload: input, mode: 'late' }, { request: fasttreeBatch(17), payload: input }] },
-      { jobs: [{ request: fasttreeBatch(0xfa18), payload: input }] },
+      { jobs: [{ request: fasttreeBatch(FAULT_LATER), payload: input, mode: 'late' }, { request: fasttreeBatch(17), payload: input }] },
+      { jobs: [{ request: fasttreeBatch(FAULT_LATER), payload: input }] },
       { wait: { ms: 500 } },
       { jobs: [{ request: fasttreeBatch(18), payload: input }] },
     ]);
     return [...ended, idle, after].map((r) => seen(r));
+  },
+
+  // A batch whose instance's Worker faults while the producer has moved it
+  // to BUFFERED but not yet pushed it (push-late), and a batch posted in its
+  // mailbox as soon as it fails.
+  async lostBuffered(options) {
+    const input = await payload('fasttree', 'alignment');
+    const [ended] = await drive(options, ['fasttree'], [
+      {
+        jobs: [
+          { request: fasttreeBatch(FAULT_LATER), payload: input, mode: 'push-late' },
+          { request: fasttreeBatch(19), payload: input, reuse: 0 },
+        ],
+      },
+    ]);
+    return ended.map((r) => seen(r, true));
   },
 
   // A batch on which the instance's Worker exits (node), and the key's next
@@ -800,13 +821,40 @@ const CASES = {
           { request: fasttreeBatch(SLOW_FREE), payload: input, mode: 'cancel-queued', after: 0 },
           { request: slowBatch(1, other), payload: input },
           { request: slowBatch(2, other), payload: input, mode: 'hold', then: 'fail' },
+          // Posted in the cancelled batch's mailbox once it fails; watched
+          // past the free's end.
+          { request: { init: {} }, reuse: 1, watchMs: 2000 },
         ],
         chain: true,
       },
       { header: { waitMs: 0 } },
     ]));
     const [, ended, header] = result;
-    return { seen: ended.map((one) => seen(one)), header, runs };
+    return { seen: ended.map((one) => seen(one, true)), header, runs };
+  },
+
+  // A stats request cancelled once sized, pushed in one list with a request
+  // the coordinator throws on as it answers it (the poisoned coordinator):
+  // the host fails in the pass that is discarding the stats reply, which no
+  // instance holds. Then a request posted in the stats request's mailbox
+  // once it fails, watched for 300 ms; and the header.
+  async slotlessFreeing(options) {
+    const [ended, header] = await drive(
+      options,
+      ['fasttree'],
+      [
+        {
+          jobs: [
+            { ...STATS, mode: 'cancel-sized' },
+            { request: { [POISON]: {} }, rides: 0 },
+            { ...STATS, reuse: 0, watchMs: 300 },
+          ],
+        },
+        { header: { waitMs: 0 } },
+      ],
+      { coordinator: POISONED },
+    );
+    return { seen: ended.map((one) => seen(one, true)), header };
   },
 
   // A batch, a close posted after it, and a batch posted while the close
