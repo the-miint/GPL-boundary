@@ -32,7 +32,7 @@
 })(globalThis, (shared) => {
   'use strict';
 
-  const { MAX_DELAY, poolOptions } = shared;
+  const { MAX_DELAY, checkPoolOptions } = shared;
 
   class Pool {
     // `clock`: {now() (ms), setTimeout(fn, ms), clearTimeout(handle)}.
@@ -44,7 +44,7 @@
     //     (the slot's next runs).
     //   terminate(slot): end the slot's Worker.
     constructor({ maxInstances, idleMs, clock, spawn, dispatch, terminate }) {
-      ({ maxInstances, idleMs } = poolOptions({ maxInstances, idleMs }));
+      checkPoolOptions({ maxInstances, idleMs });
       this.maxInstances = maxInstances;
       this.idleMs = idleMs;
       this.clock = clock;

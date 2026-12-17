@@ -379,6 +379,9 @@ test('the Pool refuses options it cannot use, naming them', () => {
     [{ maxInstances: 1.5, idleMs: 1 }, /^TypeError: maxInstances: an integer of at least 1 \(got 1.5\)/],
     [{ maxInstances: 1, idleMs: -1 }, /^TypeError: idleMs: a number of milliseconds, at least 0, or Infinity \(got -1\)/],
     [{ maxInstances: 1, idleMs: NaN }, /^TypeError: idleMs: .* \(got NaN\)/],
+    // The hosts fill in the defaults; the Pool takes none.
+    [{ idleMs: 1 }, /^TypeError: maxInstances: an integer of at least 1 \(got undefined\)/],
+    [{ maxInstances: 1 }, /^TypeError: idleMs: .* \(got undefined\)/],
   ]) {
     assert.throws(() => new Pool({ ...options, clock, ...effects }), (error) => message.test(`${error.name}: ${error.message}`));
   }

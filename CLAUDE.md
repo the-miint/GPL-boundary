@@ -347,8 +347,7 @@ scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check
                      # check-wasm-hosts.sh)
 wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
-wasm/host/instance.js # What both hosts share: an instance of a module, the calls into it, file helpers,
-                     # the families' tools (init, describe), pool options, the dead reply
+wasm/host/instance.js # What both hosts share (its header lists it): an instance of a module, the calls into it
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node
 wasm/host/worker/    # The Worker host: host.js starts it, coordinator.js routes, pool.js its routing and pool
                      # policy, instance-worker.js runs an instance; its spec (PROTOCOL.md); tests in node and

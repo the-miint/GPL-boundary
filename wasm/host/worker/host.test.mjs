@@ -485,20 +485,37 @@ const CHECKS = [
   // A Worker lost while its batch's mailbox is BUFFERED but not yet pushed
   // fails the batch 6 as the host takes the mailbox, not under the producer
   // (it is still BUFFERED as the producer pushes it), and once: a batch
-  // posted in that mailbox at once runs on the key's new Worker. The js
-  // producer's only (push-late and reuse are its modes).
+  // posted in that mailbox at once runs on the key's new Worker. The stats
+  // taken with the buffered mailbox show the key's Worker already ended: the
+  // Worker was lost before the host took the mailbox. The js producer's only
+  // (push-late, reuse and rides are its modes).
   {
     name: 'lostBuffered',
     title: "js producer: a Worker lost while its batch is buffered, not yet pushed, fails it 6 once taken; the mailbox's next batch runs",
     where: BOTH,
     skip: skipFor(['fasttree']),
     options: { producer: 'js', threads: threadsVariant },
-    check([lost, reused]) {
+    check([lost, reused, stats]) {
+      assert.deepEqual(done(stats, 'stats taken with the buffered mailbox').instances, [], 'the lost Worker ended');
       failed(lost, INSTANCE_FAILED, 'buffered when its Worker faulted');
       assert.equal(lost.pushedAt, 'BUFFERED', 'the mailbox as the producer pushed it');
       assert.equal(reused.mailbox, lost.mailbox);
       const reply = done(reused, 'the batch posted in its mailbox');
       assert.equal(reply.success, true, reply.error);
+    },
+  },
+
+  // The c producer refuses what only the js producer has, so a case gated
+  // to the js producer cannot pass on the c producer's other path.
+  {
+    name: 'jsOnly',
+    title: 'c producer: a step asking for a js-only mode or job field is refused',
+    where: BOTH,
+    skip: skipFor(['fasttree']),
+    options: { producer: 'c', threads: threadsVariant },
+    check([mode, field]) {
+      assert.match(mode, /the c producer has no mode late\n/);
+      assert.match(field, /the c producer has no job field reuse\n/);
     },
   },
 

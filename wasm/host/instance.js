@@ -134,9 +134,9 @@
   // The longest delay a timer takes (a longer one fires at once).
   const MAX_DELAY = 2 ** 31 - 1;
 
-  // A host's pool options, their defaults filled in: at most `maxInstances`
-  // instances alive, each ended once idle for `idleMs`.
-  function poolOptions({ maxInstances = 4, idleMs = 300000 } = {}) {
+  // A pool's options: at most `maxInstances` instances alive, each ended
+  // once idle for `idleMs`; both required.
+  function checkPoolOptions({ maxInstances, idleMs }) {
     if (!Number.isInteger(maxInstances) || maxInstances < 1) {
       throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
     }
@@ -144,6 +144,11 @@
       throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
     }
     return { maxInstances, idleMs };
+  }
+
+  // A host's pool options, their defaults filled in.
+  function poolOptions({ maxInstances = 4, idleMs = 300000 } = {}) {
+    return checkPoolOptions({ maxInstances, idleMs });
   }
 
   // The reply to a call whose module failed: its instance is discarded.
@@ -154,7 +159,7 @@
   // Compile a family's module for its error: a module that does not compile
   // fails to start, and the start's error reaches only the factory's
   // promise.
-  function compiles(family, wasm) {
+  function requireCompiled(family, wasm) {
     try {
       new WebAssembly.Module(wasm);
     } catch (error) {
@@ -577,9 +582,10 @@
     noCopies,
     tally,
     MAX_DELAY,
+    checkPoolOptions,
     poolOptions,
     deadReply,
-    compiles,
+    requireCompiled,
     Catalogue,
     fileClash,
     Instance,

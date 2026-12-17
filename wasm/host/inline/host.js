@@ -41,7 +41,7 @@
     tally,
     poolOptions,
     deadReply,
-    compiles,
+    requireCompiled,
     Catalogue,
     fileClash,
     Instance,
@@ -108,7 +108,7 @@
           throw new TypeError(`family ${family}: factory must be the module loader's createGplBoundary`);
         }
         const wasm = wasmBuffer(family, entry.wasm);
-        compiles(family, wasm);
+        requireCompiled(family, wasm);
         this.families.set(family, { factory: entry.factory, wasm });
       }
 

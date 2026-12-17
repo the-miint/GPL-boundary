@@ -537,8 +537,9 @@ const CASES = {
   },
 
   // A batch whose instance's Worker faults while the producer has moved it
-  // to BUFFERED but not yet pushed it (push-late), and a batch posted in its
-  // mailbox as soon as it fails.
+  // to BUFFERED but not yet pushed it (push-late); a batch posted in its
+  // mailbox as soon as it fails; and stats pushed in one list with the
+  // batch, so taken in the same pass, after it: the instances then.
   async lostBuffered(options) {
     const input = await payload('fasttree', 'alignment');
     const [ended] = await drive(options, ['fasttree'], [
@@ -546,10 +547,29 @@ const CASES = {
         jobs: [
           { request: fasttreeBatch(FAULT_LATER), payload: input, mode: 'push-late' },
           { request: fasttreeBatch(19), payload: input, reuse: 0 },
+          { ...STATS, rides: 0 },
         ],
       },
     ]);
     return ended.map((r) => seen(r, true));
+  },
+
+  // Steps asking for what only the js producer has (a mode, a job field):
+  // each one's error, or 'ran'.
+  async jsOnly(options) {
+    const opened = await session(options, ['fasttree']);
+    try {
+      const outcomes = [];
+      for (const step of [
+        { jobs: [{ ...STATS, mode: 'late' }] },
+        { jobs: [STATS, { ...STATS, reuse: 0 }] },
+      ]) {
+        outcomes.push(await opened.steps([step]).then(() => 'ran', (error) => error.message));
+      }
+      return outcomes;
+    } finally {
+      await opened.close();
+    }
   },
 
   // A batch on which the instance's Worker exits (node), and the key's next

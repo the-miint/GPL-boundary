@@ -32,7 +32,7 @@
     noCopies,
     tally,
     deadReply,
-    compiles,
+    requireCompiled,
     Catalogue,
     fileClash,
   } = node ? require('../instance.js') : self.GplBoundaryInstance;
@@ -975,7 +975,7 @@
       });
       for (const [name, { loader, wasm }] of Object.entries(entries)) {
         const family = { loader, wasm: await moduleBytes(name, wasm) };
-        compiles(name, family.wasm);
+        requireCompiled(name, family.wasm);
         family.factory = loadFactory(name, loader);
         family.control = control(name, family);
         freshDirectories ??= directories(family.control.module.FS);

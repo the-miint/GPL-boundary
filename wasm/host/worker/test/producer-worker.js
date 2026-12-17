@@ -69,7 +69,7 @@
   if (!node) {
     importScripts(here('../../instance.js'), here('../host.js'));
   }
-  const { Instance, loadFactory, moduleBytes } = node ? require('../../instance.js') : self.GplBoundaryInstance;
+  const { Instance, loadFactory, moduleBytes, noCopies } = node ? require('../../instance.js') : self.GplBoundaryInstance;
   const { startWorkerHost } = node ? require('../host.js') : self.GplBoundaryWorkerHost;
   const cLoader = node ? threads.workerData?.loader : new URL(self.location.href).searchParams.get('loader');
 
@@ -446,6 +446,22 @@
     return lives.map((live) => live.result);
   }
 
+  // Refuse a step that asks the c producer for a job mode or field that
+  // only the js producer has: run otherwise, the step would not take the
+  // path its case names. (`chain` is how the js producer posts its jobs at
+  // once; the c producer posts them at once on its pthreads.)
+  function refuseJsOnly(step) {
+    for (const job of step.jobs) {
+      if (!MODES.includes(job.mode ?? 'normal')) {
+        throw new Error(`producer: the c producer has no mode ${job.mode}`);
+      }
+      const field = ['reuse', 'rides', 'watchMs'].find((name) => job[name] !== undefined);
+      if (field !== undefined) {
+        throw new Error(`producer: the c producer has no job field ${field}`);
+      }
+    }
+  }
+
   // The c producer: producer.c's exports, its memory the region.
   class CProducer {
     constructor(module, header) {
@@ -597,7 +613,7 @@
   // The module's reply to `request` on an instance in this Worker, with its
   // outputs' bytes.
   async function oracle({ loader, wasm, request, payload }) {
-    const copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+    const copies = noCopies();
     const entry = { factory: loadFactory('oracle', loader), wasm: await moduleBytes('oracle', wasm) };
     const instance = new Instance('oracle', entry, copies);
     return instance.call(request, new Uint8Array(payload ?? 0), (reply) => ({
@@ -739,6 +755,7 @@
       if (step.jobs) {
         let ended;
         if (c !== null) {
+          refuseJsOnly(step);
           ended = await c.run(host, step.jobs, step.threads ?? 1, opened.grownMailboxes);
         } else {
           ended = runJs(host, region, step.jobs, step.chain === true);
