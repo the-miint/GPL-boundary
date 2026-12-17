@@ -24,15 +24,17 @@
 //!    `max_workers`, the registry tries to evict the LRU idle subprocess
 //!    worker. If none are idle (every existing worker has an in-flight
 //!    batch), the new submit is queued into `pending` and dispatched
-//!    later when a slot frees up.
+//!    later when a slot frees up. A batch whose fingerprint has a batch
+//!    in `pending` queues behind it, so batches of one fingerprint run in
+//!    the order they came.
 //!
 //! In-process workers are not subject to the budget cap (their resource
 //! footprint is small), but they still respect the idle deadline.
 //!
-//! The sweeper thread ticks every 100ms. It also runs on demand when
-//! the response forwarder calls `notify_response_received` after a
-//! response lands — this keeps queued submits responsive to a freed slot
-//! without paying the full tick latency.
+//! The sweeper thread ticks every 100ms. It also runs on demand when the
+//! daemon calls `notify_response_received` as it writes a response while
+//! batches are pending — this keeps queued submits responsive to a freed
+//! slot without paying the full tick latency.
 //!
 //! ## Fingerprint
 //!
@@ -80,8 +82,9 @@ pub struct EvictionConfig {
     /// Sweeper tick interval. The plan calls for 30s in production, but
     /// the responsiveness of pending dispatch on a freed slot depends
     /// on this — lower in tests via the env var
-    /// `GPL_BOUNDARY_SWEEPER_TICK_MS`. The forwarder also nudges the
-    /// sweeper on every response, so the tick is mostly a safety net.
+    /// `GPL_BOUNDARY_SWEEPER_TICK_MS`. The daemon also wakes the sweeper
+    /// as it writes a response while batches are pending, so the tick is
+    /// mostly a safety net.
     pub sweeper_tick_ms: u64,
 }
 
@@ -119,17 +122,7 @@ pub struct Registry {
 
 impl Registry {
     pub fn new(response_tx: ResponseTx, config: EvictionConfig) -> Arc<Self> {
-        let r = Arc::new(Self {
-            workers: Mutex::new(HashMap::new()),
-            pending: Mutex::new(VecDeque::new()),
-            sweeper_cv: Condvar::new(),
-            sweeper_lock: Mutex::new(()),
-            sweeper_shutdown: AtomicBool::new(false),
-            sweeper_handle: Mutex::new(None),
-            response_tx,
-            config,
-        });
-
+        let r = Self::unstarted(response_tx, config);
         let r_for_thread = Arc::clone(&r);
         let handle = thread::Builder::new()
             .name("gb-sweeper".to_string())
@@ -139,11 +132,42 @@ impl Registry {
         r
     }
 
+    /// The registry without its sweeper thread: nothing evicts or
+    /// dispatches pending batches but an explicit call.
+    fn unstarted(response_tx: ResponseTx, config: EvictionConfig) -> Arc<Self> {
+        Arc::new(Self {
+            workers: Mutex::new(HashMap::new()),
+            pending: Mutex::new(VecDeque::new()),
+            sweeper_cv: Condvar::new(),
+            sweeper_lock: Mutex::new(()),
+            sweeper_shutdown: AtomicBool::new(false),
+            sweeper_handle: Mutex::new(None),
+            response_tx,
+            config,
+        })
+    }
+
     /// Get-or-create the worker for `batch.fingerprint()` and submit. The
     /// over-budget path queues the batch for later dispatch when a slot
     /// frees up.
     pub fn submit(&self, batch: BatchRequest) {
         let fp = Fingerprint::new(&batch.tool, &batch.config);
+
+        // A batch of a fingerprint with a batch waiting in `pending` queues
+        // behind it: batches of one fingerprint run in the order they came,
+        // even when a slot frees before the waiting one is dispatched.
+        // `try_flush_pending` keeps a batch in `pending` until its worker
+        // holds it.
+        {
+            let mut pending = self.pending.lock().expect("pending mutex");
+            if pending
+                .iter()
+                .any(|queued| Fingerprint::new(&queued.tool, &queued.config) == fp)
+            {
+                pending.push_back(batch);
+                return;
+            }
+        }
 
         // Fast path: existing worker.
         if let Some(existing) = self.lookup(&fp) {
@@ -353,8 +377,7 @@ impl Registry {
 
             // Existing worker for this fingerprint? Dispatch immediately.
             if let Some(existing) = self.lookup(&fp) {
-                self.pending.lock().expect("pending mutex").pop_front();
-                existing.submit(batch);
+                self.hand_over(existing.as_ref(), batch);
                 continue;
             }
 
@@ -367,14 +390,16 @@ impl Registry {
                 return; // can't dispatch right now
             }
 
-            // Pop the batch and dispatch directly — bypassing submit()
+            // Build the worker and dispatch directly — bypassing submit()
             // so we never re-queue and risk an infinite loop with the
-            // sweeper undoing eviction decisions mid-flush.
-            self.pending.lock().expect("pending mutex").pop_front();
-
+            // sweeper undoing eviction decisions mid-flush. The batch stays
+            // at the front of `pending` until its worker holds it, so a
+            // batch of its fingerprint that arrives meanwhile queues behind
+            // it (submit) instead of building a worker and running first.
             let worker_arc: Arc<dyn Worker> = match self.build_worker(&batch.tool, &batch.config) {
                 Ok(w) => w,
                 Err(mut response) => {
+                    self.pending.lock().expect("pending mutex").pop_front();
                     response.batch_id = batch.batch_id;
                     let _ = self.response_tx.send(response);
                     continue;
@@ -395,16 +420,22 @@ impl Registry {
                     worker_arc
                 }
             };
-            dispatch_target.submit(batch);
+            self.hand_over(dispatch_target.as_ref(), batch);
         }
     }
 
-    /// Wakes the sweeper out of its tick wait. Called when something
-    /// happens that the sweeper might want to react to immediately
-    /// (responses landing, new submits queueing). Currently called only
-    /// from `close_all`; step 5 will hook the response forwarder so
-    /// pending dispatch latency drops below the tick interval.
-    #[allow(dead_code)]
+    /// Take the front of `pending` (`batch`) off and submit it to `worker`
+    /// under the pending lock: a batch of its fingerprint that `submit`
+    /// meanwhile finds no longer waiting is submitted after it.
+    fn hand_over(&self, worker: &dyn Worker, batch: BatchRequest) {
+        let mut pending = self.pending.lock().expect("pending mutex");
+        pending.pop_front();
+        worker.submit(batch);
+    }
+
+    /// Wakes the sweeper out of its tick wait, to dispatch pending batches
+    /// now: the daemon calls it as it writes a response while batches are
+    /// pending (the response's worker may have freed a slot).
     pub fn notify_response_received(self: &Arc<Self>) {
         self.sweeper_cv.notify_all();
     }
@@ -514,6 +545,35 @@ mod tests {
             worker_idle_ms: idle_ms,
             sweeper_tick_ms: 25,
         }
+    }
+
+    #[test]
+    fn test_a_batch_runs_after_a_pending_batch_of_its_fingerprint() {
+        // A batch whose fingerprint has a batch waiting in `pending` (queued
+        // while every subprocess slot was busy) runs after it, even when a
+        // slot is free by the time it arrives. The state is set up directly
+        // (the queued batch, no worker for its fingerprint) on a registry
+        // without a sweeper, so pending batches are dispatched only when the
+        // test flushes them.
+        let (tx, rx) = make_response_channel();
+        let reg = Registry::unstarted(tx, fast_eviction_config(60_000));
+        let batch = |id: u64| BatchRequest {
+            tool: "fasttree".to_string(),
+            config: serde_json::json!({"seq_type": "nucleotide"}),
+            shm_input: format!("/gb-does-not-exist-{id}"),
+            shm_input_size: 0,
+            batch_id: Some(id),
+            metrics: false,
+            received_at: None,
+        };
+        reg.pending.lock().unwrap().push_back(batch(1));
+        reg.submit(batch(2));
+        reg.try_flush_pending();
+        let order: Vec<Option<u64>> = (0..2)
+            .map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap().batch_id)
+            .collect();
+        assert_eq!(order, [Some(1), Some(2)]);
+        reg.close_all();
     }
 
     #[test]

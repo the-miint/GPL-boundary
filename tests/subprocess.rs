@@ -1583,3 +1583,65 @@ fn test_subprocess_max_workers_bounds_resident_children() {
         })
         .collect::<Vec<_>>();
 }
+
+/// A batch queued because every subprocess slot is busy is dispatched as
+/// the busy slot's batch is answered, not at the sweeper's next tick (a
+/// minute here; the daemon's stdin idle timeout is a minute too).
+#[test]
+fn test_subprocess_queued_batch_dispatched_when_its_slot_frees() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx_a = tmp
+        .path()
+        .join("idx-queued-a")
+        .to_string_lossy()
+        .into_owned();
+    let idx_b = tmp
+        .path()
+        .join("idx-queued-b")
+        .to_string_lossy()
+        .into_owned();
+    build_index(&idx_a, "refA", REF_A);
+    build_index(&idx_b, "refB", REF_B);
+    let read_a: String = REF_A.chars().skip(10).take(30).collect();
+    let read_b: String = REF_B.chars().skip(10).take(30).collect();
+    let shm_a = ShmGuard::create_with_batch("queued-a", &make_align_batch("a", &read_a));
+    let shm_b = ShmGuard::create_with_batch("queued-b", &make_align_batch("b", &read_b));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gpl-boundary"))
+        .env("GPL_BOUNDARY_SWEEPER_TICK_MS", "60000")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("Failed to spawn gpl-boundary");
+    let lines = stdout_lines(&mut child);
+    {
+        // One subprocess slot: batch 2 (another fingerprint) arrives while
+        // batch 1 runs, and is queued.
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(init_with_eviction(1, 1, 60_000).as_bytes())
+            .unwrap();
+        for (idx, shm, id) in [(&idx_a, &shm_a, 1), (&idx_b, &shm_b, 2)] {
+            stdin
+                .write_all(align_batch_line(idx, shm.name(), shm.size(), id).as_bytes())
+                .unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+    let init = next_line(&lines);
+    assert!(init["success"].as_bool().unwrap(), "{init}");
+    let first = next_line(&lines);
+    assert_eq!(first["batch_id"].as_u64(), Some(1), "{first}");
+    let _first_outputs = answered_outputs(&first);
+    let second = lines
+        .recv_timeout(Duration::from_secs(20))
+        .expect("batch 2 was not dispatched as batch 1's slot freed");
+    assert_eq!(second["batch_id"].as_u64(), Some(2), "{second}");
+    let _second_outputs = answered_outputs(&second);
+
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"{\"shutdown\":true}\n").unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
