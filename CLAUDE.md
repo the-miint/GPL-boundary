@@ -58,8 +58,8 @@ per-fingerprint order).
   evicted. Required for bowtie2 since loaded indexes are hundreds of MB.
 - Budget pressure: a new subprocess fingerprint over `max_workers` evicts
   the LRU idle subprocess; if all workers are in-flight, the new submit is
-  queued and dispatched when a slot frees up (the daemon wakes the sweeper
-  as it writes a response while batches are queued). A batch whose
+  queued and dispatched when a slot frees up (a subprocess worker wakes the
+  sweeper as a batch of its ends). A batch whose
   fingerprint has a batch queued queues behind it.
 - In-flight batches are protected from eviction.
 

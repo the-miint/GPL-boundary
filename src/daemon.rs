@@ -7,7 +7,6 @@ use crate::{frontend, rusage, shm, tools};
 use std::io::{self, BufRead};
 use std::process;
 use std::sync::mpsc::{self, Sender};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -281,7 +280,6 @@ fn run_session() -> i32 {
                     break;
                 }
                 deregister_outputs(&response);
-                wake_for_pending(&registry);
             }
         }
     }
@@ -309,7 +307,6 @@ fn run_session() -> i32 {
                     pipe_broken = true;
                 }
                 deregister_outputs(&response);
-                wake_for_pending(&registry);
             }
             Ok(Some(_)) => continue, // ignore stdin events after shutdown
             Ok(None) => continue,    // 100ms tick — re-check counters
@@ -540,15 +537,6 @@ fn spawn_stdin_reader(tx: Sender<Event>) -> thread::JoinHandle<()> {
             }
         })
         .expect("failed to spawn stdin reader thread")
-}
-
-/// Wake the registry's sweeper to dispatch pending batches, if any wait: a
-/// response's worker may have freed the slot one waits for, and the sweeper
-/// would otherwise wait for its next tick.
-fn wake_for_pending(registry: &Arc<Registry>) {
-    if registry.pending_count() > 0 {
-        registry.notify_response_received();
-    }
 }
 
 /// Bridge worker `Response`s into the coordinator's `Event` stream. Exits

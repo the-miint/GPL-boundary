@@ -31,10 +31,10 @@
 //! In-process workers are not subject to the budget cap (their resource
 //! footprint is small), but they still respect the idle deadline.
 //!
-//! The sweeper thread ticks every 100ms. It also runs on demand when the
-//! daemon calls `notify_response_received` as it writes a response while
-//! batches are pending — this keeps queued submits responsive to a freed
-//! slot without paying the full tick latency.
+//! The sweeper thread ticks every 100ms. A subprocess worker also wakes it
+//! as a batch of its ends (after the batch leaves `in_flight`) — this keeps
+//! queued submits responsive to a freed slot without paying the full tick
+//! latency.
 //!
 //! ## Fingerprint
 //!
@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use crate::fingerprint::Fingerprint;
 use crate::protocol::{BatchRequest, Response};
-use crate::workers::{InProcessSlot, ResponseTx, SubprocessWorker, Worker, WorkerKind};
+use crate::workers::{InProcessSlot, ResponseTx, SlotFreed, SubprocessWorker, Worker, WorkerKind};
 
 /// Knobs that control eviction. Defaults match the plan.
 ///
@@ -82,9 +82,8 @@ pub struct EvictionConfig {
     /// Sweeper tick interval. The plan calls for 30s in production, but
     /// the responsiveness of pending dispatch on a freed slot depends
     /// on this — lower in tests via the env var
-    /// `GPL_BOUNDARY_SWEEPER_TICK_MS`. The daemon also wakes the sweeper
-    /// as it writes a response while batches are pending, so the tick is
-    /// mostly a safety net.
+    /// `GPL_BOUNDARY_SWEEPER_TICK_MS`. A subprocess worker also wakes the
+    /// sweeper as a batch of its ends, so the tick is mostly a safety net.
     pub sweeper_tick_ms: u64,
 }
 
@@ -108,12 +107,9 @@ impl Default for EvictionConfig {
 pub struct Registry {
     workers: Mutex<HashMap<Fingerprint, Arc<dyn Worker>>>,
     pending: Mutex<VecDeque<BatchRequest>>,
-    /// Notifies the sweeper to wake up early (e.g. on response arrival).
-    sweeper_cv: Condvar,
-    /// Sweeper-state mutex — the sweeper holds this while sleeping on
-    /// `sweeper_cv`. We don't store data inside; the lock just gives
-    /// `Condvar::wait_timeout` something to bind to.
-    sweeper_lock: Mutex<()>,
+    /// Wakes the sweeper before its tick: shared with each subprocess
+    /// worker, which wakes it as a batch of its ends.
+    wake: Arc<SweeperWake>,
     sweeper_shutdown: AtomicBool,
     sweeper_handle: Mutex<Option<JoinHandle<()>>>,
     response_tx: ResponseTx,
@@ -138,8 +134,7 @@ impl Registry {
         Arc::new(Self {
             workers: Mutex::new(HashMap::new()),
             pending: Mutex::new(VecDeque::new()),
-            sweeper_cv: Condvar::new(),
-            sweeper_lock: Mutex::new(()),
+            wake: Arc::new(SweeperWake::default()),
             sweeper_shutdown: AtomicBool::new(false),
             sweeper_handle: Mutex::new(None),
             response_tx,
@@ -241,7 +236,9 @@ impl Registry {
         config: &serde_json::Value,
     ) -> Result<Arc<dyn Worker>, Response> {
         if tool_name == "bowtie2-align" {
-            let w = SubprocessWorker::new(tool_name, config, self.response_tx.clone())?;
+            let wake = Arc::clone(&self.wake);
+            let slot_freed: SlotFreed = Arc::new(move || wake.wake());
+            let w = SubprocessWorker::new(tool_name, config, self.response_tx.clone(), slot_freed)?;
             Ok(Arc::new(w))
         } else {
             let w = InProcessSlot::new(tool_name, config, self.response_tx.clone())?;
@@ -424,20 +421,13 @@ impl Registry {
         }
     }
 
-    /// Take the front of `pending` (`batch`) off and submit it to `worker`
-    /// under the pending lock: a batch of its fingerprint that `submit`
-    /// meanwhile finds no longer waiting is submitted after it.
+    /// Submit the front of `pending` (`batch`) to `worker`, then take it
+    /// off: while the worker takes it (a subprocess's stdin write, which can
+    /// block, with no lock held), a batch of its fingerprint that arrives
+    /// still finds it waiting and queues behind it.
     fn hand_over(&self, worker: &dyn Worker, batch: BatchRequest) {
-        let mut pending = self.pending.lock().expect("pending mutex");
-        pending.pop_front();
         worker.submit(batch);
-    }
-
-    /// Wakes the sweeper out of its tick wait, to dispatch pending batches
-    /// now: the daemon calls it as it writes a response while batches are
-    /// pending (the response's worker may have freed a slot).
-    pub fn notify_response_received(self: &Arc<Self>) {
-        self.sweeper_cv.notify_all();
+        self.pending.lock().expect("pending mutex").pop_front();
     }
 
     /// Close every worker and stop the sweeper. Blocking — drains queued
@@ -450,7 +440,7 @@ impl Registry {
         // Stop the sweeper first to avoid races where it's evicting
         // while we're draining.
         self.sweeper_shutdown.store(true, Ordering::Release);
-        self.sweeper_cv.notify_all();
+        self.wake.wake();
         if let Ok(mut handle_guard) = self.sweeper_handle.lock() {
             if let Some(h) = handle_guard.take() {
                 let _ = h.join();
@@ -524,8 +514,35 @@ fn sweeper_loop(registry: Arc<Registry>) {
         registry.evict_excess_idle();
         registry.try_flush_pending();
 
-        let lock = registry.sweeper_lock.lock().expect("sweeper lock");
-        let _ = registry.sweeper_cv.wait_timeout(lock, tick);
+        registry.wake.wait(tick);
+    }
+}
+
+/// The sweeper's wake-up: `woken` keeps a wake that comes while the sweeper
+/// is not waiting (mid-pass) for its next wait, so none is lost.
+#[derive(Default)]
+struct SweeperWake {
+    woken: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl SweeperWake {
+    fn wake(&self) {
+        *self.woken.lock().expect("sweeper wake mutex") = true;
+        self.cv.notify_all();
+    }
+
+    /// Wait up to `tick`, unless woken since the last wait.
+    fn wait(&self, tick: Duration) {
+        let mut woken = self.woken.lock().expect("sweeper wake mutex");
+        if !*woken {
+            woken = self
+                .cv
+                .wait_timeout(woken, tick)
+                .expect("sweeper wake mutex")
+                .0;
+        }
+        *woken = false;
     }
 }
 
@@ -574,6 +591,28 @@ mod tests {
             .collect();
         assert_eq!(order, [Some(1), Some(2)]);
         reg.close_all();
+    }
+
+    #[test]
+    fn test_a_wake_before_the_sweeper_waits_is_kept() {
+        // A wake that comes while the sweeper is mid-pass (not waiting) ends
+        // its next wait at once, and is used up by it.
+        let wake = SweeperWake::default();
+        wake.wake();
+        let start = Instant::now();
+        wake.wait(Duration::from_secs(60));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        let start = Instant::now();
+        wake.wait(Duration::from_millis(50));
+        assert!(
+            start.elapsed() >= Duration::from_millis(50),
+            "{:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

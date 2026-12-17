@@ -36,6 +36,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::batch::Guarded;
+
+/// What a subprocess worker calls once a batch has left its `in_flight`:
+/// the registry wakes its sweeper, so a batch queued for a slot is
+/// dispatched as one frees, not at the sweeper's next tick.
+pub type SlotFreed = Arc<dyn Fn() + Send + Sync>;
 use crate::frontend;
 use crate::protocol::{BatchRequest, Response};
 use crate::shm;
@@ -404,6 +409,7 @@ pub struct SubprocessWorker {
     /// The next submit's `InFlight::seq`.
     next_seq: AtomicU64,
     tool_name: String,
+    slot_freed: SlotFreed,
 }
 
 impl SubprocessWorker {
@@ -420,6 +426,7 @@ impl SubprocessWorker {
         tool_name: &str,
         config: &serde_json::Value,
         response_tx: ResponseTx,
+        slot_freed: SlotFreed,
     ) -> Result<Self, Response> {
         let exe = std::env::current_exe().map_err(|e| {
             Response::error(format!("Failed to locate gpl-boundary executable: {e}"))
@@ -468,6 +475,7 @@ impl SubprocessWorker {
         let fingerprint_dead_for_thread = Arc::clone(&fingerprint_dead);
         let closed = Arc::new(AtomicBool::new(false));
         let closed_for_thread = Arc::clone(&closed);
+        let slot_freed_for_thread = Arc::clone(&slot_freed);
         let reader = thread::Builder::new()
             .name(format!("gb-sub-rd-{tool_name}"))
             .spawn(move || {
@@ -480,6 +488,7 @@ impl SubprocessWorker {
                     fingerprint_dead_for_thread,
                     closed_for_thread,
                     child_pid,
+                    slot_freed_for_thread,
                 );
             })
             .expect("failed to spawn SubprocessWorker reader thread");
@@ -497,6 +506,7 @@ impl SubprocessWorker {
             in_flight,
             next_seq: AtomicU64::new(0),
             tool_name: tool_name.to_string(),
+            slot_freed,
         })
     }
 }
@@ -524,6 +534,7 @@ fn subprocess_reader_main(
     fingerprint_dead: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     child_pid: u32,
+    slot_freed: SlotFreed,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
@@ -589,6 +600,7 @@ fn subprocess_reader_main(
                 }
                 let send_result = response_tx.send(resp);
                 in_flight.fetch_sub(1, Ordering::AcqRel);
+                slot_freed();
                 if send_result.is_err() {
                     break;
                 }
@@ -625,6 +637,7 @@ fn subprocess_reader_main(
         r.batch_id = inf.batch_id;
         let _ = response_tx.send(r);
         in_flight.fetch_sub(1, Ordering::AcqRel);
+        slot_freed();
     }
     if !was_closed_by_parent {
         sweep_orphan_shm_for_pid(child_pid, max_forwarded_output);
@@ -766,6 +779,7 @@ impl Worker for SubprocessWorker {
                 return;
             }
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            (self.slot_freed)();
             let mut r = Response::error(format!(
                 "Failed to send batch to worker '{}': {e}",
                 self.tool_name
@@ -1060,6 +1074,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(true)),
             child_pid,
+            Arc::new(|| {}),
         );
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
         response_rx.try_iter().collect()
@@ -1145,6 +1160,7 @@ mod tests {
             in_flight: Arc::new(AtomicU32::new(0)),
             next_seq: AtomicU64::new(0),
             tool_name: "child-tool".to_string(),
+            slot_freed: Arc::new(|| {}),
         };
         worker.submit(BatchRequest {
             tool: "child-tool".to_string(),
