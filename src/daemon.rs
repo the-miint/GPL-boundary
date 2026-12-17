@@ -299,7 +299,8 @@ fn run_session() -> i32 {
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(60);
     while std::time::Instant::now() < drain_deadline {
         // `pending` first: a batch being handed over to its worker is in
-        // `in_flight` before it leaves `pending`, so it is never in neither.
+        // `in_flight`, or answered, before it leaves `pending`, so it is
+        // never in neither while it runs.
         if registry.pending_count() == 0 && registry.in_flight_total() == 0 {
             break;
         }

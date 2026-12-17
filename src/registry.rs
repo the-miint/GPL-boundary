@@ -25,16 +25,16 @@
 //!    worker. If none are idle (every existing worker has an in-flight
 //!    batch), the new submit is queued into `pending` and dispatched
 //!    later when a slot frees up. A batch whose fingerprint has a batch
-//!    in `pending` queues behind it, so batches of one fingerprint run in
-//!    the order they came.
+//!    in `pending` queues behind it (see `pending`).
 //!
 //! In-process workers are not subject to the budget cap (their resource
 //! footprint is small), but they still respect the idle deadline.
 //!
-//! The sweeper thread ticks every 100ms. A subprocess worker also wakes it
-//! as one of its batches ends (after the batch leaves `in_flight`) — this keeps
-//! queued submits responsive to a freed slot without paying the full tick
-//! latency.
+//! The sweeper thread ticks every 100ms, and is woken sooner when a slot may
+//! have freed (`SweeperWake`): a subprocess worker wakes it as one of its
+//! batches ends (after the batch leaves `in_flight`), and a batch queued for
+//! a slot wakes it. This keeps queued submits responsive to a freed slot
+//! without paying the full tick latency.
 //!
 //! ## Fingerprint
 //!
@@ -81,9 +81,8 @@ pub struct EvictionConfig {
     /// AND `in_flight == 0` is evicted.
     pub worker_idle_ms: u64,
     /// Sweeper tick interval: 100 ms, or the env var
-    /// `GPL_BOUNDARY_SWEEPER_TICK_MS` (tests set it). A subprocess worker
-    /// also wakes the sweeper as one of its batches ends, so the tick is
-    /// mostly a safety net.
+    /// `GPL_BOUNDARY_SWEEPER_TICK_MS` (tests set it); mostly a safety net,
+    /// since the sweeper is also woken (see the module doc).
     pub sweeper_tick_ms: u64,
 }
 
@@ -107,13 +106,14 @@ impl Default for EvictionConfig {
 pub struct Registry {
     workers: Mutex<HashMap<Fingerprint, Arc<dyn Worker>>>,
     /// Batches waiting for a subprocess slot, with their fingerprints. A
-    /// batch stays here until its worker holds it (`hand_over`), and a later
+    /// batch stays here until its worker holds it (`hand_over`) or it is
+    /// answered (a failed build), and a later
     /// batch of its fingerprint queues behind it (`submit`), so batches of
     /// one fingerprint run in the order they came, even when a slot frees
     /// before the waiting one is dispatched.
     pending: Mutex<VecDeque<(Fingerprint, BatchRequest)>>,
-    /// Wakes the sweeper before its tick: shared with each subprocess
-    /// worker, which wakes it as one of its batches ends.
+    /// Wakes the sweeper before its tick (see the module doc); shared with
+    /// each subprocess worker.
     wake: Arc<SweeperWake>,
     sweeper_shutdown: AtomicBool,
     sweeper_handle: Mutex<Option<JoinHandle<()>>>,
@@ -147,9 +147,10 @@ impl Registry {
         })
     }
 
-    /// Get-or-create the worker for `batch.fingerprint()` and submit. The
-    /// over-budget path queues the batch for later dispatch when a slot
-    /// frees up.
+    /// Submit `batch` to the worker for its fingerprint, creating it on first
+    /// sight. The batch waits in `pending` instead when a batch of its
+    /// fingerprint waits there, or when it needs a new subprocess worker and
+    /// every slot is busy.
     pub fn submit(&self, batch: BatchRequest) {
         let fp = Fingerprint::new(&batch.tool, &batch.config);
 
@@ -352,7 +353,9 @@ impl Registry {
     }
 
     /// Try to dispatch as many pending batches as possible. Stops when
-    /// the head of the queue can't be dispatched.
+    /// the head of the queue can't be dispatched. Its one caller is the
+    /// sweeper thread (`close_all` joins it before it drains `pending`), so
+    /// the front of `pending` stays the batch it read until it takes it off.
     ///
     /// Important: we never call back into `submit()` here, because
     /// `submit()` re-queues on budget pressure — combined with this
@@ -423,7 +426,8 @@ impl Registry {
 
     /// Submit the front of `pending` (`batch`) to `worker`, then take it off
     /// (see `pending`). No lock is held while the worker takes it: a
-    /// subprocess's stdin write can block, and `submit` takes the lock.
+    /// subprocess's stdin write can block, and `Registry::submit` takes
+    /// `pending`'s lock.
     fn hand_over(&self, worker: &dyn Worker, batch: BatchRequest) {
         worker.submit(batch);
         self.pending.lock().expect("pending mutex").pop_front();
@@ -504,9 +508,8 @@ impl Registry {
 }
 
 /// Background sweeper. Wakes every `sweeper_tick_ms`, or sooner when woken
-/// (`SweeperWake`: a subprocess worker's batch ended, a batch was queued for
-/// a slot, `close_all`), to evict expired idle workers and flush pending
-/// submits.
+/// (see the module doc; `close_all` wakes it to stop), to evict expired idle
+/// workers and flush pending submits.
 fn sweeper_loop(registry: Arc<Registry>) {
     let tick = Duration::from_millis(registry.config.sweeper_tick_ms);
     while !registry.sweeper_shutdown.load(Ordering::Acquire) {
@@ -551,6 +554,26 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
 
+    /// A batch of `tool` with `config`, numbered `id`, whose input segment
+    /// does not exist.
+    fn request(tool: &str, config: serde_json::Value, id: u64) -> BatchRequest {
+        BatchRequest {
+            tool: tool.to_string(),
+            config,
+            shm_input: format!("/gb-does-not-exist-{id}"),
+            shm_input_size: 0,
+            batch_id: Some(id),
+            metrics: false,
+            received_at: None,
+        }
+    }
+
+    /// Put `batch` in `pending` with its fingerprint, as `submit` queues it.
+    fn queue(reg: &Registry, batch: BatchRequest) {
+        let fp = Fingerprint::new(&batch.tool, &batch.config);
+        reg.pending.lock().unwrap().push_back((fp, batch));
+    }
+
     fn make_response_channel() -> (ResponseTx, mpsc::Receiver<Response>) {
         mpsc::channel()
     }
@@ -576,17 +599,14 @@ mod tests {
         // needs no child or index.
         let (tx, rx) = make_response_channel();
         let reg = Registry::unstarted(tx, fast_eviction_config(60_000));
-        let batch = |id: u64| BatchRequest {
-            tool: "fasttree".to_string(),
-            config: serde_json::json!({"seq_type": "nucleotide"}),
-            shm_input: format!("/gb-does-not-exist-{id}"),
-            shm_input_size: 0,
-            batch_id: Some(id),
-            metrics: false,
-            received_at: None,
+        let batch = |id| {
+            request(
+                "fasttree",
+                serde_json::json!({"seq_type": "nucleotide"}),
+                id,
+            )
         };
-        let fp = Fingerprint::new(&batch(1).tool, &batch(1).config);
-        reg.pending.lock().unwrap().push_back((fp, batch(1)));
+        queue(&reg, batch(1));
         reg.submit(batch(2));
         reg.try_flush_pending();
         let order: Vec<Option<u64>> = (0..2)
@@ -612,9 +632,11 @@ mod tests {
         assert!(!*wake.woken.lock().unwrap(), "the wait used the wake up");
     }
 
-    /// A worker whose first `submit` takes the batch only once the test
-    /// releases it, as a subprocess's stdin write that blocks does; it
-    /// records the batches in the order it took them.
+    /// A worker whose first `submit` takes its batch only once the test
+    /// releases it, as `SubprocessWorker::submit` runs its closed, dead and
+    /// serialization checks before the batch takes its place in the worker's
+    /// order (under its stdin lock); it records the batches in the order it
+    /// took them.
     struct HeldWorker {
         entered: mpsc::Sender<u64>,
         release: Mutex<mpsc::Receiver<()>>,
@@ -627,7 +649,8 @@ mod tests {
             let id = batch.batch_id.unwrap();
             if self.hold.swap(false, Ordering::AcqRel) {
                 self.entered.send(id).unwrap();
-                self.release.lock().unwrap().recv().unwrap();
+                let release = self.release.lock().unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
             }
             self.taken.lock().unwrap().push(id);
         }
@@ -650,14 +673,12 @@ mod tests {
         // it rather than reaching the worker first.
         let (tx, _rx) = make_response_channel();
         let reg = Registry::unstarted(tx, fast_eviction_config(60_000));
-        let batch = |id: u64| BatchRequest {
-            tool: "bowtie2-align".to_string(),
-            config: serde_json::json!({"index_path": "/gb-no-index"}),
-            shm_input: format!("/gb-does-not-exist-{id}"),
-            shm_input_size: 0,
-            batch_id: Some(id),
-            metrics: false,
-            received_at: None,
+        let batch = |id| {
+            request(
+                "bowtie2-align",
+                serde_json::json!({"index_path": "/gb-no-index"}),
+                id,
+            )
         };
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -667,10 +688,11 @@ mod tests {
             hold: AtomicBool::new(true),
             taken: Mutex::new(Vec::new()),
         });
-        let fp = Fingerprint::new(&batch(1).tool, &batch(1).config);
+        let first = batch(1);
         let held: Arc<dyn Worker> = worker.clone();
-        reg.workers.lock().unwrap().insert(fp.clone(), held);
-        reg.pending.lock().unwrap().push_back((fp, batch(1)));
+        let fp = Fingerprint::new(&first.tool, &first.config);
+        reg.workers.lock().unwrap().insert(fp, held);
+        queue(&reg, first);
         let flushing = {
             let reg = Arc::clone(&reg);
             thread::spawn(move || reg.try_flush_pending())
@@ -681,6 +703,27 @@ mod tests {
         flushing.join().unwrap();
         assert_eq!(*worker.taken.lock().unwrap(), [1, 2]);
         assert_eq!(reg.pending_count(), 0);
+        reg.close_all();
+    }
+
+    #[test]
+    fn test_a_batch_queued_for_a_slot_wakes_the_sweeper() {
+        // A bowtie2-align batch with no slot to take (`max_workers` 0, so no
+        // child starts) is queued and wakes the sweeper: the busy batch it
+        // waits for may have ended as it queued, that batch's wake spent.
+        let (tx, _rx) = make_response_channel();
+        let config = EvictionConfig {
+            max_workers: 0,
+            ..fast_eviction_config(60_000)
+        };
+        let reg = Registry::unstarted(tx, config);
+        reg.submit(request(
+            "bowtie2-align",
+            serde_json::json!({"index_path": "/gb-no-index"}),
+            1,
+        ));
+        assert_eq!(reg.pending_count(), 1);
+        assert!(*reg.wake.woken.lock().unwrap(), "the sweeper was woken");
         reg.close_all();
     }
 

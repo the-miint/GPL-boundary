@@ -46,8 +46,8 @@ use crate::tools::{self, Runner};
 /// dispatched as one frees, not at the sweeper's next tick.
 pub type SlotFreed = Arc<dyn Fn() + Send + Sync>;
 
-/// A subprocess worker's batch has ended (answered, failed by a crash, or
-/// never written): it leaves `in_flight`, then the sweeper is woken.
+/// A subprocess worker's batch has ended, however it ended: it leaves
+/// `in_flight`, then `SlotFreed` is called.
 fn batch_left(in_flight: &AtomicU32, slot_freed: &SlotFreed) {
     in_flight.fetch_sub(1, Ordering::AcqRel);
     slot_freed();
