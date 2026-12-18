@@ -16,17 +16,23 @@ tool's thread knobs above 1 are refused by the modules it serves
 ## Versions
 
 `HOST_VERSION` is 1. `init` reports it as `host_version`, beside the module
-ABI's `abi_version` (`wasm/ABI.md`). It is bumped on any change to a call's
-arguments or meaning, to a field of a reply or of `stats`, to an option, or
-to a rule below (routing, copies, files, the pool, failures). The fields a
-tool fills (a description, a batch's `result` and outputs) are the tool's,
-versioned by its `describe_version` and `schema_version`.
+ABI's `abi_version` (`wasm/ABI.md`). Once a release that ships the WebAssembly
+artifacts has shipped a version (none has yet), it is bumped on any change to
+a call's arguments or meaning, to a field of a reply or of `stats`, to an
+option, or to a rule below (routing, copies, files, the pool, failures). The
+fields a tool fills (a description, a batch's `result` and outputs) are the
+tool's, versioned by its `describe_version` and `schema_version`.
 
 ## Loading
 
-`host.js` is a plain script. Under CommonJS it is the module's exports;
-otherwise it sets `globalThis.GplBoundaryInlineHost`. Either way it holds
-`HOST_VERSION` and `createInlineHost`.
+`host.js` is a plain script, and so is `../instance.js` (what both hosts
+share: the instance of a module and the calls into it). Under CommonJS,
+`host.js` is the module's exports and requires `../instance.js` itself.
+Otherwise `../instance.js` is loaded first (it sets
+`globalThis.GplBoundaryInstance`), then `host.js`, which sets
+`globalThis.GplBoundaryInlineHost`; loaded alone, `host.js` throws, naming
+`instance.js`. Either way the host holds `HOST_VERSION` and
+`createInlineHost`.
 
 ```js
 const host = createInlineHost({

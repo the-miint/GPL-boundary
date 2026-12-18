@@ -5,109 +5,55 @@
 // output into memory the caller allocates. API.md specifies it, and the
 // module it calls is specified by wasm/ABI.md.
 //
-// A plain script: under CommonJS it is the module's exports; otherwise it
-// sets globalThis.GplBoundaryInlineHost.
+// A plain script: under CommonJS it is the module's exports, and it
+// requires ../instance.js; otherwise it sets globalThis.GplBoundaryInlineHost,
+// and ../instance.js must have been loaded before it.
 
 (function (root, define) {
-  const api = define();
-  if (typeof module === 'object' && module !== null && module.exports) {
+  const commonjs = typeof module === 'object' && module !== null && module.exports;
+  const shared = commonjs ? require('../instance.js') : root.GplBoundaryInstance;
+  if (shared === undefined) {
+    throw new Error('gpl-boundary inline host: load wasm/host/instance.js first (it sets GplBoundaryInstance)');
+  }
+  const api = define(shared);
+  if (commonjs) {
     module.exports = api;
   } else {
     root.GplBoundaryInlineHost = api;
   }
-})(globalThis, () => {
+})(globalThis, (shared) => {
   'use strict';
+
+  const {
+    MAX_DELAY,
+    ModuleFailure,
+    Refusal,
+    refusal,
+    unknownTool,
+    copyOf,
+    onlyKeys,
+    requireString,
+    requireBytes,
+    requireFunction,
+    jsonConfig,
+    fsError,
+    noCopies,
+    tally,
+    poolOptions,
+    deadReply,
+    requireCompiled,
+    Catalogue,
+    fileClash,
+    Instance,
+    pathError,
+    directories,
+    blocker,
+    mount,
+    wasmBuffer,
+  } = shared;
 
   // This API's version (API.md, "Versions").
   const HOST_VERSION = 1;
-  // The module ABI this host speaks.
-  const ABI_VERSION = 1;
-  // The module's exports it calls, as the loader names them.
-  const EXPORTS = [
-    '_gb_abi_version',
-    '_gb_alloc',
-    '_gb_dealloc',
-    '_gb_call',
-    '_gb_reply_json',
-    '_gb_reply_json_len',
-    '_gb_reply_free',
-  ];
-
-  const EMPTY = new Uint8Array(0);
-  const encoder = new TextEncoder();
-  const decoder = new TextDecoder();
-  // The instance's device and process trees, which no file may shadow.
-  const RESERVED = ['/dev', '/proc'];
-  // The longest delay setTimeout keeps (a longer one fires at once).
-  const MAX_DELAY = 2 ** 31 - 1;
-
-  // What a gb_* call threw: a trap, or an exception (emscripten's abort).
-  // The instance is unusable from then on, and none of its exports is
-  // called again.
-  class ModuleFailure extends Error {
-    constructor(cause, aborted) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      super(aborted ? `${message} (aborted: ${aborted})` : message);
-      this.cause = cause;
-    }
-  }
-
-  // A failure the caller gets as an error reply.
-  class Refusal extends Error {}
-
-  function refusal(error, echo) {
-    return { success: false, error, ...echo };
-  }
-
-  function unknownTool(tool, echo) {
-    return refusal(`Unknown tool: ${tool}`, echo);
-  }
-
-  function copyOf(value) {
-    return JSON.parse(JSON.stringify(value));
-  }
-
-  // Throw, naming the key, if `object` has a key not in `known`.
-  function onlyKeys(what, object, known) {
-    for (const key of Object.keys(object)) {
-      if (!known.includes(key)) {
-        throw new TypeError(`${what}: unknown key ${JSON.stringify(key)} (it takes ${known.join(', ')})`);
-      }
-    }
-  }
-
-  function requireString(what, value) {
-    if (typeof value !== 'string') {
-      throw new TypeError(`${what}: a string (got ${typeof value})`);
-    }
-  }
-
-  function requireBytes(what, value) {
-    if (!(value instanceof Uint8Array)) {
-      throw new TypeError(`${what}: a Uint8Array`);
-    }
-  }
-
-  function requireFunction(what, value) {
-    if (typeof value !== 'function') {
-      throw new TypeError(`${what}: a function (size, name) giving a Uint8Array of size bytes`);
-    }
-  }
-
-  // `config` as the module gets it: the JSON JSON.stringify writes of it (a
-  // missing config is null), parsed. Throws for a value it cannot write.
-  function jsonConfig(config) {
-    let json;
-    try {
-      json = JSON.stringify(config === undefined ? null : config);
-    } catch (error) {
-      throw new TypeError(`config: not a JSON value (${error.message})`);
-    }
-    if (json === undefined) {
-      throw new TypeError(`config: not a JSON value (a ${typeof config})`);
-    }
-    return JSON.parse(json);
-  }
 
   // The instance in `instances` used most recently, or undefined.
   function mostRecent(instances) {
@@ -122,296 +68,28 @@
     }
   }
 
-  // A file-system error, as words: emscripten's ErrnoError carries its
-  // errno and name, and no message.
-  function fsError(error) {
-    if (error?.errno !== undefined) {
-      return `${error.name ?? 'ErrnoError'} ${error.errno}`;
-    }
-    return error instanceof Error ? error.message : String(error);
-  }
-
-  function tally(copies, direction, size) {
-    if (direction === 'in') {
-      copies.in += 1;
-      copies.bytesIn += size;
-    } else {
-      copies.out += 1;
-      copies.bytesOut += size;
-    }
-  }
-
-  // One instance of a family's module, with its own memory and file system.
-  class Instance {
-    constructor(family, entry, copies) {
-      this.family = family;
-      // The fingerprint of the first batch sent to it, whatever came of
-      // the batch; it is sent no other.
-      this.fingerprint = null;
-      // When it started, last ran a batch or last gave up a file of its own
-      // (Date.now(), for the idle limit), and the order of those uses among
-      // all instances (for the least recently used).
-      this.lastUsed = Date.now();
-      this.recency = 0;
-      // The host's copy counters, which this instance adds to.
-      this.copies = copies;
-      this.failed = false;
-      this.aborted = undefined;
-      let started = false;
-      const module = {
-        wasmBinary: entry.wasm,
-        onRuntimeInitialized() {
-          started = true;
-        },
-        onAbort: (what) => {
-          this.aborted = what;
-        },
-      };
-      // The module starts within this call (a build with synchronous
-      // compilation): its runtime is initialized, and the object passed is
-      // the instance, when the call returns, or the start failed. The
-      // promise settles later, with the start's error if it failed.
-      Promise.resolve(entry.factory(module)).catch((error) => {
-        globalThis.console?.error(`gpl-boundary inline host: family ${family} did not start: ${error}`);
-      });
-      // The memory exists once the module is compiled, before its runtime
-      // starts.
-      if (module.wasmMemory !== undefined && !(module.wasmMemory.buffer instanceof ArrayBuffer)) {
-        throw new Refusal(
-          `family ${family}: a build with threads (its memory is shared); the inline host runs one thread`,
-        );
-      }
-      if (!started) {
-        throw new Refusal(
-          `family ${family}: the module did not start${this.aborted ? `: ${this.aborted}` : ''}`,
-        );
-      }
-      let abi = 'none';
-      if (typeof module._gb_abi_version === 'function') {
-        try {
-          abi = module._gb_abi_version() >>> 0;
-        } catch (error) {
-          throw new Refusal(`family ${family}: the module failed as it started: ${error?.message ?? error}`);
-        }
-      }
-      if (abi !== ABI_VERSION) {
-        throw new Refusal(`family ${family}: the module speaks ABI ${abi}; this host speaks ${ABI_VERSION}`);
-      }
-      const missing = EXPORTS.filter((name) => typeof module[name] !== 'function');
-      if (module.wasmMemory === undefined) {
-        missing.push('wasmMemory');
-      }
-      if (missing.length > 0) {
-        throw new Refusal(`family ${family}: the module lacks ${missing.join(', ')}`);
-      }
-      this.module = module;
-    }
-
-    // The instance's memory, viewed afresh: growing it replaces its buffer.
-    memory() {
-      return new Uint8Array(this.module.wasmMemory.buffer);
-    }
-
-    // Call an export. What it throws ends the instance.
-    run(name, ...args) {
-      try {
-        return this.module[name](...args);
-      } catch (error) {
-        this.failed = true;
-        throw new ModuleFailure(error, this.aborted);
-      }
-    }
-
-    // A new block holding `bytes`, or 0 when the instance's memory cannot
-    // hold it.
-    write(bytes) {
-      const block = this.run('_gb_alloc', bytes.length) >>> 0;
-      if (block !== 0) {
-        this.memory().set(bytes, block);
-      }
-      return block;
-    }
-
-    // Send `request` with `payload` (copied in: the input's one copy) and
-    // pass the reply, parsed, to `use`; the reply is freed when `use`
-    // returns or throws. Returns what `use` returns. What `use` throws goes
-    // on even if the reply's free then fails (which ends the instance).
-    call(request, payload, use) {
-      const json = encoder.encode(JSON.stringify(request));
-      const requestBlock = this.write(json);
-      if (requestBlock === 0) {
-        throw new Refusal(`module memory is full: no room for a request of ${json.length} bytes`);
-      }
-      let payloadBlock = 0;
-      if (payload.length > 0) {
-        payloadBlock = this.write(payload);
-        if (payloadBlock === 0) {
-          this.run('_gb_dealloc', requestBlock, json.length);
-          throw new Refusal(`module memory is full: no room for an input of ${payload.length} bytes`);
-        }
-        tally(this.copies, 'in', payload.length);
-      }
-      // The payload block is the module's from here on, whatever the call
-      // does.
-      const reply = this.run('_gb_call', requestBlock, json.length, payloadBlock, payload.length) >>> 0;
-      this.run('_gb_dealloc', requestBlock, json.length);
-      let result;
-      try {
-        const at = this.run('_gb_reply_json', reply) >>> 0;
-        const length = this.run('_gb_reply_json_len', reply) >>> 0;
-        let parsed;
-        try {
-          parsed = JSON.parse(decoder.decode(this.memory().subarray(at, at + length)));
-        } catch (error) {
-          // A reply that is not JSON says the module's memory is not as the
-          // ABI has it: its reply is not freed, since freeing it could
-          // corrupt that memory further, and the instance ends.
-          this.failed = true;
-          throw new ModuleFailure(new Error(`its reply is not JSON: ${error.message}`), this.aborted);
-        }
-        result = use(parsed);
-      } catch (error) {
-        if (!this.failed) {
-          try {
-            this.run('_gb_reply_free', reply);
-          } catch {
-            // The instance has ended (run marked it), and `error` goes on.
-          }
-        }
-        throw error;
-      }
-      this.run('_gb_reply_free', reply);
-      return result;
-    }
-
-    // A request without a payload, and its reply.
-    ask(request) {
-      return this.call(request, EMPTY, (reply) => reply);
-    }
-
-    // Copy `size` bytes at `ptr` into `target`: an output's one copy.
-    copyOut(ptr, size, target) {
-      target.set(this.memory().subarray(ptr, ptr + size));
-      tally(this.copies, 'out', size);
-    }
-  }
-
-  // Why `path` cannot name a file the host puts or takes, or null: it must be
-  // absolute, with no empty, `.` or `..` segment, and not in a reserved
-  // tree.
-  function pathError(path) {
-    if (!path.startsWith('/') || path === '/') {
-      return `${JSON.stringify(path)} is not an absolute path to a file`;
-    }
-    if (path.slice(1).split('/').some((part) => part === '' || part === '.' || part === '..')) {
-      return `${JSON.stringify(path)} is not a plain path (an empty, . or .. segment)`;
-    }
-    if (RESERVED.some((tree) => path === tree || path.startsWith(`${tree}/`))) {
-      return `${path}: a path under ${RESERVED.join(' or ')}, the instance's own`;
-    }
-    return null;
-  }
-
-  // The directories of `FS`, an instance's file system as it starts, but
-  // for the reserved trees' contents.
-  function directories(FS, dir = '/', found = new Set()) {
-    for (const name of FS.readdir(dir)) {
-      if (name === '.' || name === '..') {
-        continue;
-      }
-      const path = dir === '/' ? `/${name}` : `${dir}/${name}`;
-      if (FS.isDir(FS.stat(path).mode)) {
-        found.add(path);
-        if (!RESERVED.includes(path)) {
-          directories(FS, path, found);
-        }
-      }
-    }
-    return found;
-  }
-
-  // Why a file cannot be put at `path` in the instance whose file system is
-  // `FS`, or null: a file where a directory of the path is, or a directory
-  // that holds anything where the file would be. A file there is replaced,
-  // and so is an empty directory.
-  function blocker(FS, path) {
-    const parts = path.slice(1).split('/');
-    let prefix = '';
-    for (const [i, part] of parts.entries()) {
-      prefix += `/${part}`;
-      const found = FS.analyzePath(prefix);
-      if (!found.exists) {
-        return null;
-      }
-      const directory = FS.isDir(found.object.mode);
-      if (i < parts.length - 1 && !directory) {
-        return `${prefix} is a file in an instance`;
-      }
-      // An empty directory (one a removed put file left) is replaced.
-      if (i === parts.length - 1 && directory && FS.readdir(prefix).length > 2) {
-        return `${prefix} is a directory in an instance`;
-      }
-    }
-    return null;
-  }
-
-  // Put `bytes` at `path` in the file system `FS`: shared, not copied
-  // (canOwn), and read-only, so a tool cannot change the host's copy (it
-  // can still replace the file in its instance, by renaming another over
-  // it).
-  function mount(FS, path, bytes) {
-    const parent = path.slice(0, path.lastIndexOf('/'));
-    if (parent !== '') {
-      FS.mkdirTree(parent);
-    }
-    const found = FS.analyzePath(path);
-    if (found.exists) {
-      if (FS.isDir(found.object.mode)) {
-        FS.rmdir(path);
-      } else {
-        FS.unlink(path);
-      }
-    }
-    FS.writeFile(path, bytes, { canOwn: true, mode: 0o444 });
-  }
-
-  // A family's module bytes: an ArrayBuffer is held as given, a view is
-  // copied.
-  function wasmBuffer(family, wasm) {
-    if (wasm instanceof ArrayBuffer) {
-      return wasm;
-    }
-    if (ArrayBuffer.isView(wasm)) {
-      return wasm.buffer.slice(wasm.byteOffset, wasm.byteOffset + wasm.byteLength);
-    }
-    throw new TypeError(`family ${family}: wasm must be the module's bytes, an ArrayBuffer or a view of one`);
-  }
-
   class InlineHost {
     constructor(options) {
       if (typeof options !== 'object' || options === null) {
         throw new TypeError('options: {families, maxInstances, idleMs}');
       }
       onlyKeys('options', options, ['families', 'maxInstances', 'idleMs']);
-      const { families, maxInstances = 4, idleMs = 300000 } = options;
+      const { families } = options;
       if (typeof families !== 'object' || families === null || Object.keys(families).length === 0) {
         throw new TypeError('families: an object naming each family module, {<name>: {factory, wasm}}');
       }
-      if (!Number.isInteger(maxInstances) || maxInstances < 1) {
-        throw new TypeError(`maxInstances: an integer of at least 1 (got ${maxInstances})`);
-      }
-      if (typeof idleMs !== 'number' || Number.isNaN(idleMs) || idleMs < 0) {
-        throw new TypeError(`idleMs: a number of milliseconds, at least 0, or Infinity (got ${idleMs})`);
-      }
+      const { maxInstances, idleMs } = poolOptions(options);
       this.maxInstances = maxInstances;
       this.idleMs = idleMs;
       this.families = new Map();
-      this.toolFamily = new Map();
-      this.descriptions = new Map();
+      // The families' tools and descriptions, read as each starts.
+      this.catalogue = new Catalogue();
+      this.toolFamily = this.catalogue.toolFamily;
+      this.descriptions = this.catalogue.descriptions;
       this.instances = [];
       this.uses = 0;
       // Running totals since the host was made.
-      this.copies = { in: 0, bytesIn: 0, out: 0, bytesOut: 0 };
+      this.copies = noCopies();
       // The files the host put: path → its copy, in every instance.
       this.files = new Map();
       // The directories every instance starts with.
@@ -430,56 +108,16 @@
           throw new TypeError(`family ${family}: factory must be the module loader's createGplBoundary`);
         }
         const wasm = wasmBuffer(family, entry.wasm);
-        // Compiled here for its error: a module that does not compile fails
-        // to start, and the start's error reaches only the factory's
-        // promise.
-        try {
-          new WebAssembly.Module(wasm);
-        } catch (error) {
-          throw new Error(`family ${family}: ${error.message}`);
-        }
+        requireCompiled(family, wasm);
         this.families.set(family, { factory: entry.factory, wasm });
       }
 
-      const tools = [];
-      let version;
       for (const family of this.families.keys()) {
         const instance = this.spawn(family);
         this.freshDirectories ??= directories(instance.module.FS);
-        const init = instance.ask({ init: {} });
-        if (!init.success) {
-          throw new Error(`family ${family}: init failed: ${init.error}`);
-        }
-        if (version !== undefined && init.gpl_boundary_version !== version) {
-          throw new Error(
-            `family ${family} is gpl-boundary ${init.gpl_boundary_version}; another family is ${version}`,
-          );
-        }
-        version = init.gpl_boundary_version;
-        for (const tool of init.tools) {
-          const other = this.toolFamily.get(tool.name);
-          if (other !== undefined) {
-            throw new Error(`tool ${tool.name} is in two families: ${other} and ${family}`);
-          }
-          this.toolFamily.set(tool.name, family);
-          // A build's descriptions do not change, so they are kept, and
-          // describe starts no instance.
-          const description = instance.ask({ describe: { tool: tool.name } });
-          if (!description.success) {
-            throw new Error(`family ${family}: describe ${tool.name} failed: ${description.error}`);
-          }
-          this.descriptions.set(tool.name, description);
-          tools.push(tool);
-        }
+        this.catalogue.add(family, instance);
       }
-      tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      this.initReply = {
-        success: true,
-        host_version: HOST_VERSION,
-        abi_version: ABI_VERSION,
-        gpl_boundary_version: version,
-        tools,
-      };
+      this.initReply = this.catalogue.initReply(HOST_VERSION);
       this.arm();
     }
 
@@ -778,13 +416,7 @@
           this.discard(instance);
         }
         if (error instanceof ModuleFailure) {
-          const reply = {
-            success: false,
-            error: `the module failed, and its instance is discarded: ${error.message}`,
-            ...echo,
-            dead: true,
-          };
-          return { reply, failed: true };
+          return { reply: deadReply(error.message, echo), failed: true };
         }
         if (error instanceof Refusal) {
           return { reply: refusal(error.message, echo), failed: true };
@@ -836,16 +468,9 @@
     // Why a file cannot be put at `path`, or null: a clash with the host's
     // files, a directory every instance has, or what a live instance holds.
     clash(path) {
-      for (const file of this.files.keys()) {
-        if (path.startsWith(`${file}/`)) {
-          return `${file} is a file the host put`;
-        }
-        if (file.startsWith(`${path}/`)) {
-          return `${path} is a directory of files the host put`;
-        }
-      }
-      if (this.freshDirectories.has(path)) {
-        return `${path} is a directory in every instance`;
+      const clash = fileClash(this.files, this.freshDirectories, path);
+      if (clash !== null) {
+        return clash;
       }
       for (const instance of this.instances) {
         const found = blocker(instance.module.FS, path);

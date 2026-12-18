@@ -6,7 +6,7 @@ use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
     config_bool, config_cint, config_i64, config_knobs_known, config_str, holds_nul, non_null,
-    thread_count, utf8_column, ConfigParam, FieldDescription, GplTool, ToolDescription, ToolOutput,
+    utf8_column, ConfigParam, FieldDescription, GplTool, ToolDescription, ToolOutput,
     ToolRegistration,
 };
 
@@ -48,7 +48,7 @@ extern "C" {
     pub fn bt2_build_last_error(ctx: *const bt2_build_ctx_t) -> *const c_char;
 }
 
-use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK, HAS_THREADS};
+use crate::tools::bowtie2_ffi::{bt2_strerror, nthreads, BOWTIE2_VERSION, BT2_OK};
 
 const INDEX_SUFFIXES_SMALL: &[&str] = &[
     ".1.bt2",
@@ -205,6 +205,15 @@ impl GplTool for Bowtie2BuildTool {
         BOWTIE2_VERSION.to_string()
     }
 
+    /// At `nthreads` = N, a pool of N - 1.
+    #[cfg(any(target_os = "emscripten", test))]
+    fn threads(&self, config: &serde_json::Value) -> u32 {
+        match nthreads(config) {
+            Ok(Some(n)) => n.unsigned_abs() - 1,
+            _ => 0,
+        }
+    }
+
     fn schema_version(&self) -> u32 {
         1
     }
@@ -317,9 +326,7 @@ impl GplTool for Bowtie2BuildTool {
             .to_string();
 
         let verbose = config_bool(config, "verbose")?.unwrap_or(false);
-        let nthreads = (config_cint(config, "nthreads")?)
-            .map(|n| thread_count("nthreads", n, HAS_THREADS))
-            .transpose()?;
+        let nthreads = nthreads(config)?;
         let seed = config_i64(config, "seed")?;
         let offrate = config_cint(config, "offrate")?;
         let packed = config_bool(config, "packed")?;
@@ -459,6 +466,7 @@ mod tests {
         assert_simulated_index, build_index, scratch_dir, simulated_reference,
         SIMULATED_INDEX_SHA256,
     };
+    use crate::tools::ThreadLimit;
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field, Schema};
     use arrow::record_batch::RecordBatch;
@@ -533,6 +541,24 @@ mod tests {
             err.contains("nthreads") && err.contains("WebAssembly"),
             "expected the knob and the build named, got: {err}"
         );
+    }
+
+    /// A build at `nthreads` = N starts a pool of N - 1 threads: none at
+    /// one thread or at a thread count it refuses (without threads, above
+    /// 1).
+    #[test]
+    fn test_threads_a_run_starts() {
+        let threads = |config| Bowtie2BuildTool.threads(&config);
+        assert_eq!(threads(serde_json::json!({"index_path": "/x"})), 0);
+        assert_eq!(threads(serde_json::json!({"nthreads": 1})), 0);
+        assert_eq!(threads(serde_json::json!({"nthreads": 0})), 0);
+        assert_eq!(threads(serde_json::json!({"nthreads": "3"})), 0);
+        let expected = if ThreadLimit::for_build(true) == ThreadLimit::One {
+            0
+        } else {
+            2
+        };
+        assert_eq!(threads(serde_json::json!({"nthreads": 3})), expected);
     }
 
     /// The index of the simulated reference (`simulated_reference`) at the

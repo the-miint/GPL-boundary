@@ -8,6 +8,7 @@
 //! diverge between modules and corrupt the stack on call. Centralizing the
 //! shared declarations here makes that impossible.
 
+use crate::tools::{config_cint, thread_count, ThreadLimit};
 use std::os::raw::{c_char, c_int};
 
 /// bowtie2 **software** version reported by `GplTool::version()` for both
@@ -22,13 +23,12 @@ use std::os::raw::{c_char, c_int};
 /// symbol, prefer querying it at runtime.
 pub const BOWTIE2_VERSION: &str = env!("BOWTIE2_VERSION");
 
-/// Whether this build of bowtie2 has threads: not a WebAssembly build without
-/// the `atomics` target feature (`build.rs` adds `-pthread` with it). Both
-/// tools refuse `nthreads` above 1 without them.
-pub const HAS_THREADS: bool = !cfg!(all(
-    target_os = "emscripten",
-    not(target_feature = "atomics")
-));
+/// Both tools' `nthreads`, checked (`thread_count`); `None` when unset.
+pub fn nthreads(config: &serde_json::Value) -> Result<Option<c_int>, String> {
+    (config_cint(config, "nthreads")?)
+        .map(|n| thread_count("nthreads", n, ThreadLimit::for_build(true)))
+        .transpose()
+}
 
 /// Success return code shared by every bt2_*_run function.
 pub const BT2_OK: c_int = 0;

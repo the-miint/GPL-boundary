@@ -12,7 +12,7 @@ use arrow::record_batch::RecordBatch;
 
 use crate::tools::{
     c_optional_strings, c_strings, config_bool, config_cint, config_i64, config_knobs_known,
-    config_str, holds_nul, non_null, optional_utf8_column, thread_count, utf8_column, ConfigParam,
+    config_str, holds_nul, non_null, optional_utf8_column, utf8_column, ConfigParam,
     FieldDescription, GplTool, OutputDescription, StreamingContext, ToolDescription, ToolOutput,
     ToolRegistration,
 };
@@ -155,7 +155,7 @@ extern "C" {
     fn bt2_align_last_error(ctx: *const bt2_align_ctx_t) -> *const c_char;
 }
 
-use crate::tools::bowtie2_ffi::{bt2_strerror, BOWTIE2_VERSION, BT2_OK, HAS_THREADS};
+use crate::tools::bowtie2_ffi::{bt2_strerror, nthreads, BOWTIE2_VERSION, BT2_OK};
 
 // Preset constants
 const BT2_PRESET_VERY_FAST: c_int = 0;
@@ -707,8 +707,8 @@ fn build_config(config: &serde_json::Value) -> Result<(Bt2AlignConfig, Vec<CStri
     if let Some(v) = config_i64(config, "seed")? {
         bt2.seed = v;
     }
-    if let Some(v) = config_cint(config, "nthreads")? {
-        bt2.nthreads = thread_count("nthreads", v, HAS_THREADS)?;
+    if let Some(v) = nthreads(config)? {
+        bt2.nthreads = v;
     }
     if let Some(s) = config_str(config, "preset")? {
         let (preset, local) = parse_preset(s)?;
@@ -1417,6 +1417,16 @@ impl GplTool for Bowtie2AlignTool {
         BOWTIE2_VERSION.to_string()
     }
 
+    /// At `nthreads` = N above 1, N + 2: N aligning, the read-ahead reader
+    /// and the output writer; at one thread a run uses the calling one.
+    #[cfg(any(target_os = "emscripten", test))]
+    fn threads(&self, config: &serde_json::Value) -> u32 {
+        match nthreads(config) {
+            Ok(Some(n)) if n > 1 => n.unsigned_abs() + 2,
+            _ => 0,
+        }
+    }
+
     fn schema_version(&self) -> u32 {
         2
     }
@@ -1880,6 +1890,7 @@ mod tests {
         bt2_build_config_init, bt2_build_create, bt2_build_destroy, bt2_build_run, Bt2BuildConfig,
         Bt2BuildStats,
     };
+    use crate::tools::ThreadLimit;
 
     /// Every knob is parsed strictly, before the input is read or the context opened.
     #[test]
@@ -2181,6 +2192,47 @@ GCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAGCTAG";
             err.contains("nthreads") && err.contains("WebAssembly"),
             "expected the knob and the build named, got: {err}"
         );
+    }
+
+    /// A WebAssembly build with threads runs each on a Worker: `nthreads`
+    /// past the cores the host reports is refused, naming the knob and the
+    /// cores, and such a run starts none.
+    #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
+    #[test]
+    fn test_config_nthreads_past_the_cores_refused() {
+        let ThreadLimit::Cores(cores) = ThreadLimit::for_build(true) else {
+            panic!("a build with threads allows up to the cores");
+        };
+        let at = serde_json::json!({"index_path": "/tmp/test", "nthreads": cores});
+        assert_eq!(build_config(&at).unwrap().0.nthreads, cores);
+        let past = serde_json::json!({"index_path": "/tmp/test", "nthreads": cores + 1});
+        let Err(err) = build_config(&past) else {
+            panic!("nthreads={} accepted", cores + 1);
+        };
+        assert!(
+            err.contains("nthreads") && err.contains(&format!("at most {cores}")),
+            "expected the knob and the cores named, got: {err}"
+        );
+        assert_eq!(Bowtie2AlignTool.threads(&past), 0);
+    }
+
+    /// An alignment at `nthreads` = N above 1 starts N + 2 threads: N
+    /// aligning, the read-ahead reader and the output writer. At one thread
+    /// it runs on the calling thread, and at a thread count it refuses
+    /// (without threads, above 1) it starts none.
+    #[test]
+    fn test_threads_a_run_starts() {
+        let threads = |config| Bowtie2AlignTool.threads(&config);
+        assert_eq!(threads(serde_json::json!({"index_path": "/x"})), 0);
+        assert_eq!(threads(serde_json::json!({"nthreads": 1})), 0);
+        assert_eq!(threads(serde_json::json!({"nthreads": -2})), 0);
+        assert_eq!(threads(serde_json::json!({"nthreads": 2.5})), 0);
+        let expected = if ThreadLimit::for_build(true) == ThreadLimit::One {
+            0
+        } else {
+            4
+        };
+        assert_eq!(threads(serde_json::json!({"nthreads": 2})), expected);
     }
 
     /// `nthreads` below 1 is refused, naming the knob, before a context is

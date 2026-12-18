@@ -26,7 +26,14 @@ spawns it as a long-lived daemon (one per DuckDB instance).
   exports (`src/module/`). The inline host (`wasm/host/inline/host.js`) is
   that host for a caller in the same thread, synchronously: it is for
   miint's bridge, in the Worker that runs DuckDB. Its `API.md` specifies it
-  (routing by fingerprint, the pool, files, copies, failures).
+  (routing by fingerprint, the pool, files, copies, failures). The Worker
+  host (`wasm/host/worker/host.js`) is for cross-origin-isolated pages: a
+  coordinator Worker and an instance Worker per (session, fingerprint), at
+  most `maxInstances` of them (as the inline host's pool), to which
+  producers on any thread that can block post requests through mailboxes in
+  shared memory. Its `PROTOCOL.md` specifies the layout, the states, the
+  requests, the pool and the files, for miint to implement its producers
+  from.
 
 **Transport-free tools**: a tool (`GplTool`) takes its input as Arrow record
 batches and returns its outputs as labelled record batches (`ToolOutput`)
@@ -205,7 +212,7 @@ cargo build          # builds fasttree C lib via cc crate + links it
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
 make check-features  # each tool family built alone (its cargo feature): clippy + its tool and module tests
-make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module, the inline host and the parity replays, under node; then the host on every family
+make check-wasm      # each variant's unit tests for wasm32-unknown-emscripten, then its module, the inline host and the parity replays, under node (the Worker host's also in Chrome); then the hosts on every family
 make test-scripts    # shell tests for the review tooling and the build lanes (no Rust toolchain needed)
 ```
 
@@ -224,19 +231,34 @@ in `default`): a build with one compiles and registers only that family.
 `scripts/check-wasm.sh <variant>` builds a variant's unit tests for
 `wasm32-unknown-emscripten` and runs them under node, then builds its module
 (`scripts/build-wasm.sh <variant>`, into `target/wasm-dist/<variant>/`) and
-runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it,
-under node; `make check-wasm` runs every variant, then
-`scripts/check-wasm-hosts.sh`, the inline host serving every family's module
-at once (it needs node and `timeout`, no build toolchain). CI's `wasm` job runs each variant and uploads
-its module; its `wasm-hosts` job runs the hosts script on them.
+runs the JavaScript tests in `wasm/test/` and `wasm/host/inline/` on it, under
+node, and the Worker host's replay of the parity cases under node and in
+Chrome; `make check-wasm` runs every variant, then
+`scripts/check-wasm-hosts.sh`: the inline host serving every family's module
+at once, and the Worker host driven by its two test producers
+(`wasm/host/worker/host.test.mjs`: a JavaScript one, and a C one on pthreads,
+`test/producer.c`, which `check-wasm.sh` builds beside the module with
+threads), its pool policy (`wasm/host/worker/pool.test.mjs`, in one thread
+with a test clock), its instance Worker (`wasm/host/worker/instance.test.mjs`,
+with the module built with threads) and the probes of what a Worker host rests
+on (`wasm/host/worker/probes.test.mjs`), in node's Workers and in Chrome's (a
+test says where it runs in one only), on a page served cross-origin isolated
+(`wasm/host/worker/browser/`: a COOP/COEP server and a DevTools-protocol
+driver over a pipe). The hosts script needs node, `timeout` and Chrome
+(`$CHROME` or on PATH: `find_chrome` in `wasm-env.sh`), no build toolchain;
+`check-wasm.sh` needs Chrome too. CI's `wasm` job runs each variant and
+uploads its module and the C producer; its `wasm-hosts` job runs the hosts
+script on them.
 `wasm/ABI.md` specifies the module's ABI, and `wasm/host/inline/API.md` the
 inline host's. The parity cases (`src/module/parity.rs`) are each tool
 through the module, checked against the oracles its own tests use (the
 CLI's output, native Linux's): the unit tests run them in-process and write
 them out, `wasm/test/replay.test.mjs` replays each twice through the module
 and `wasm/host/inline/replay.test.mjs` twice through the inline host (not
-in the threads variant), and the script then runs the unit test that checks
-the replays, on each. There is a
+in the threads variant), `wasm/host/worker/replay.test.mjs` twice through
+the Worker host under node and twice in Chrome (the page driven over the
+DevTools protocol, `test/remote.mjs`), and the script then runs the unit
+test that checks the replays, on each. There is a
 variant per tool family, and `bowtie2-threads` (bowtie2 with WebAssembly
 threads: the `atomics` and `bulk-memory` target features). The toolchain is
 miint's: `scripts/wasm-env.sh`, which the WebAssembly scripts source, pins emsdk
@@ -248,8 +270,9 @@ target's flags (`. scripts/wasm-env.sh --node` checks node alone, for the
 hosts script). `tests/shell/check_build_lanes.sh` holds `make
 check-features`, `make check-wasm` and CI's matrix and pins to the families
 and `wasm-env.sh`; the exports `build-wasm.sh` links, `wasm/test/module.mjs`
-checks and `wasm/host/inline/host.js` calls to those `src/module/exports.rs`
-defines; and the hosts run to `make check-wasm` and CI's `wasm-hosts` job.
+checks and the hosts call (`wasm/host/instance.js`) to those `src/module/exports.rs`
+defines; the hosts run to `make check-wasm` and CI's `wasm-hosts` job; and
+every JavaScript test under `wasm/` to `check-wasm.sh` or the hosts script.
 
 - Flags every emscripten link of this crate needs live in `build.rs`
   (`emscripten_flags` on every C/C++ object: `-fwasm-exceptions`, and
@@ -257,8 +280,10 @@ defines; and the hosts run to `make check-wasm` and CI's `wasm-hosts` job.
   below static data, where an overflow traps, a heap that grows to 2 GiB,
   `-pthread` with `atomics`). The module's own link flags (a factory, its exports, no
   `main`, `wasmMemory` and `FS` for the host, and a start within the factory
-  call, `WASM_ASYNC_COMPILATION=0`, for a host that cannot wait) are in
-  `build-wasm.sh`;
+  call, `WASM_ASYNC_COMPILATION=0`, for a host that cannot wait; with
+  threads, a pool of Workers for pthreads that the host sizes,
+  `gbPoolSize`, loaded after the start, and a thread past it refused:
+  `wasm/ABI.md`, "Loading") are in `build-wasm.sh`;
   test-only flags (NODERAWFS, EXIT_RUNTIME, the `timeout` runner) in
   `check-wasm.sh`.
 - The native front end (`daemon.rs`, `frontend.rs`, `registry.rs`,
@@ -267,9 +292,11 @@ defines; and the hosts run to `make check-wasm` and CI's `wasm-hosts` job.
   module (`src/module/`, built natively too, for its tests) answers the
   host's calls, and `main` is not run.
 - A knob the build cannot honour is refused, naming it: FastTree `threads`
-  above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics`, bowtie2
-  `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false there and
-  `--describe` says so). The describe surface is otherwise the same.
+  above 1 (no OpenMP), bowtie2 `nthreads` above 1 without `atomics` and,
+  with them, above the logical cores the host reports (one if it reports
+  none), bowtie2 `memory_mapped: true` (no `BOWTIE_MM`; it defaults to false
+  there and `--describe` says so). The describe surface is otherwise the
+  same.
 - A test that cannot run on a target is gated with its reason. Under node the
   test binaries see the host's file system (NODERAWFS), cannot start
   processes (the FastTree fixture is extracted by the script) and have no
@@ -322,7 +349,11 @@ scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check
                      # check-wasm-hosts.sh)
 wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
 wasm/test/           # JavaScript tests of the WebAssembly module, run under node (make check-wasm)
+wasm/host/instance.js # What both hosts share (its header lists it): an instance of a module, the calls into it
 wasm/host/inline/    # The inline host (host.js), its spec (API.md) and its tests, run under node
+wasm/host/worker/    # The Worker host: host.js starts it, coordinator.js routes, pool.js its routing and pool
+                     # policy, instance-worker.js runs an instance; its spec (PROTOCOL.md); tests in node and
+                     # Chrome (test/: the producers, probes, instance Workers; browser/: server, driver)
 .claude/
   skills/gpl-boundary-review/      # The review loop (see "Reviewing a branch")
   agents/gpl-boundary-reviewer.md  # The reviewer's rules
@@ -427,8 +458,8 @@ thread.
 - **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,
   `cargo clippy --all-targets`, `make check-features`, `cargo fmt --check`,
   `make test-scripts` and, on Linux, the `wasm` job (one per
-  `scripts/check-wasm.sh` variant) and `wasm-hosts` (the inline host on every
-  family's module); `review-loop-check` reads the PR
+  `scripts/check-wasm.sh` variant) and `wasm-hosts` (the hosts on every
+  family's module, the Worker host in node and Chrome); `review-loop-check` reads the PR
   description (see "Reviewing a branch").
 - **No Newick output**: fasttree returns SOA tree structure as Arrow columnar
   data, not Newick strings.

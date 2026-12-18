@@ -88,7 +88,7 @@ cargo build          # debug build
 cargo test           # unit + integration tests (uses real POSIX shared memory)
 make check           # fmt + clippy + test + test-scripts
 make check-features  # each tool family (a cargo feature) built and tested alone
-make check-wasm      # the tools' unit tests built for WebAssembly, then the module, the inline host and the parity replays, under node
+make check-wasm      # the tools' unit tests built for WebAssembly, then the module, both hosts and the parity replays, under node and in Chrome
 ```
 
 The tools also build for WebAssembly (`wasm32-unknown-emscripten`), without
@@ -96,10 +96,15 @@ the daemon, which needs POSIX shared memory: there gpl-boundary is a module a
 JavaScript host calls (`scripts/build-wasm.sh <variant>` builds it;
 `wasm/ABI.md` is its ABI). The inline host (`wasm/host/inline/host.js`;
 `wasm/host/inline/API.md` is its API) serves the modules to a caller in the
-same thread, synchronously. `make check-wasm` also replays the parity cases
-through the module and through the inline host: each tool's outputs,
-checked against the CLI's or native Linux's. It needs emsdk's `emcc` on PATH, rustup and node, at the
-versions `scripts/wasm-env.sh` pins; it checks each.
+same thread, synchronously. The Worker host (`wasm/host/worker/host.js`;
+`wasm/host/worker/PROTOCOL.md` is its protocol) serves them to producers on
+any thread of a cross-origin-isolated page, through mailboxes in shared
+memory, each key (a session and a fingerprint) on an instance Worker of its
+own. `make check-wasm` also replays the parity cases through the module and
+through both hosts: each tool's outputs, checked against the CLI's or native
+Linux's. It needs emsdk's `emcc` on PATH, rustup and node, at the versions
+`scripts/wasm-env.sh` pins (it checks each), coreutils' `timeout` (not on
+macOS by default) and Chrome.
 
 ## Introspection
 

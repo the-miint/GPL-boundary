@@ -55,9 +55,9 @@ test('the factory leaves its argument a ready instance before it returns', async
   });
   await worker.terminate();
   assert.equal(seen.exports, 'function', 'the exports, when the factory returns');
-  assert.equal(seen.abiVersion, 1);
+  assert.equal(seen.abiVersion, 2);
   assert.equal(seen.init.success, true, seen.init.error);
-  assert.equal(seen.init.abi_version, 1);
+  assert.equal(seen.init.abi_version, 2);
   assert.equal(seen.rejected, undefined);
   assert.equal(seen.resolvedToIt, true, 'the promise resolves to the same object');
 });

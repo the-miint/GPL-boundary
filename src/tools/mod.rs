@@ -240,19 +240,72 @@ pub(crate) fn config_i64(config: &serde_json::Value, name: &str) -> Result<Optio
         .transpose()
 }
 
-/// A thread-count knob's value, checked: below 1 is refused, and so is
-/// above 1 in a build without threads (`has_threads` false: a WebAssembly
-/// build without them), each naming the knob.
-pub(crate) fn thread_count(name: &str, n: c_int, has_threads: bool) -> Result<c_int, String> {
+/// The values a build allows a library's thread-count knob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadLimit {
+    /// Any count: a native build.
+    Any,
+    /// One: a WebAssembly build in which the library has no threads.
+    One,
+    /// Up to this many, the logical cores the JavaScript host reports: a
+    /// WebAssembly build with threads, where each thread is a Worker.
+    #[cfg_attr(
+        not(all(target_os = "emscripten", target_feature = "atomics")),
+        allow(dead_code)
+    )]
+    Cores(c_int),
+}
+
+impl ThreadLimit {
+    /// The limit in this build for a library whose threads are pthreads
+    /// (`pthreads`: bowtie2's are, FastTree's OpenMP is not), which a
+    /// WebAssembly build has only with the `atomics` target feature.
+    pub(crate) fn for_build(pthreads: bool) -> Self {
+        if cfg!(not(target_os = "emscripten")) {
+            return Self::Any;
+        }
+        #[cfg(all(target_os = "emscripten", target_feature = "atomics"))]
+        if pthreads {
+            extern "C" {
+                /// navigator.hardwareConcurrency (under node, os.cpus()'s
+                /// length).
+                fn emscripten_num_logical_cores() -> c_int;
+            }
+            // SAFETY: takes nothing and reads a value of the JavaScript host.
+            return Self::of_cores(unsafe { emscripten_num_logical_cores() });
+        }
+        let _ = pthreads;
+        Self::One
+    }
+
+    /// The limit where the host reports `reported` logical cores: one that
+    /// reports none (node's `os.cpus()` is empty in some sandboxes, and a
+    /// browser may lack `navigator.hardwareConcurrency`) still runs one.
+    #[cfg_attr(
+        not(all(target_os = "emscripten", target_feature = "atomics")),
+        allow(dead_code)
+    )]
+    pub(crate) fn of_cores(reported: c_int) -> Self {
+        Self::Cores(reported.max(1))
+    }
+}
+
+/// A thread-count knob's value, checked against `limit`: below 1 is
+/// refused, and so is above what the build allows, each naming the knob.
+pub(crate) fn thread_count(name: &str, n: c_int, limit: ThreadLimit) -> Result<c_int, String> {
     if n < 1 {
         return Err(format!("{name} must be >= 1 (got {n})"));
     }
-    if n > 1 && !has_threads {
-        return Err(format!(
+    match limit {
+        ThreadLimit::One if n > 1 => Err(format!(
             "{name} must be 1 in a WebAssembly build, which has no threads (got {n})"
-        ));
+        )),
+        ThreadLimit::Cores(cores) if n > cores => Err(format!(
+            "{name} must be at most {cores}, the logical cores the host reports, \
+             each thread running on a Worker of its own (got {n})"
+        )),
+        _ => Ok(n),
     }
-    Ok(n)
 }
 
 /// An integer knob, which must also fit a C int.
@@ -387,6 +440,17 @@ pub trait GplTool: Send {
         let _ = config;
         Ok(None)
     }
+
+    /// The threads a run with `config` starts besides the calling thread, in
+    /// a WebAssembly build with threads, where each runs on a Worker from a
+    /// pool the JavaScript host sizes from this before the instance starts.
+    /// 0 for a tool that starts none (the default), and for a config whose
+    /// thread count the tool refuses: that run fails before it starts any.
+    #[cfg(any(target_os = "emscripten", test))]
+    fn threads(&self, config: &serde_json::Value) -> u32 {
+        let _ = config;
+        0
+    }
 }
 
 /// Registration entry for the tool registry. Each tool module calls
@@ -462,6 +526,14 @@ pub fn list_tools() -> Vec<String> {
 /// Describe a specific tool, or None if not found.
 pub fn describe_tool(name: &str) -> Option<ToolDescription> {
     find_tool(name).map(|t| t.describe())
+}
+
+/// The threads a run of `name` with `config` starts (`GplTool::threads`):
+/// none for a tool this build does not have. The WebAssembly module's (the
+/// native daemon's workers are processes and threads of their own).
+#[cfg(any(target_os = "emscripten", test))]
+pub fn tool_threads(name: &str, config: &serde_json::Value) -> u32 {
+    find_tool(name).map_or(0, |t| t.threads(config))
 }
 
 /// (name, schema_version) for every registered tool, sorted by name for
@@ -596,15 +668,60 @@ mod tests {
         let err = config_cint(&past_cint, "k").unwrap_err();
         assert!(err.contains("k=") && err.contains("C int"), "{err}");
 
-        assert_eq!(thread_count("nthreads", 1, false), Ok(1));
-        assert_eq!(thread_count("nthreads", 4, true), Ok(4));
-        let err = thread_count("nthreads", 0, true).unwrap_err();
+        assert_eq!(thread_count("nthreads", 1, ThreadLimit::One), Ok(1));
+        assert_eq!(thread_count("nthreads", 4, ThreadLimit::Any), Ok(4));
+        let err = thread_count("nthreads", 0, ThreadLimit::Any).unwrap_err();
         assert!(err.contains("nthreads") && err.contains(">= 1"), "{err}");
-        let err = thread_count("threads", 2, false).unwrap_err();
+        let err = thread_count("threads", 2, ThreadLimit::One).unwrap_err();
         assert!(
             err.contains("threads") && err.contains("WebAssembly"),
             "{err}"
         );
+    }
+
+    /// In a WebAssembly build with threads a thread-count knob may ask for
+    /// up to the cores the host reports, and is refused past them, naming
+    /// the knob and the cores.
+    #[test]
+    fn test_thread_counts_up_to_the_cores() {
+        assert_eq!(thread_count("nthreads", 4, ThreadLimit::Cores(4)), Ok(4));
+        let err = thread_count("nthreads", 5, ThreadLimit::Cores(4)).unwrap_err();
+        assert!(
+            err.contains("nthreads") && err.contains("at most 4") && err.contains("got 5"),
+            "{err}"
+        );
+        let err = thread_count("nthreads", 0, ThreadLimit::Cores(4)).unwrap_err();
+        assert!(err.contains(">= 1"), "{err}");
+    }
+
+    /// A host that reports no logical cores (node's `os.cpus()` is empty in
+    /// some sandboxes) still runs one thread: one is allowed, two are not.
+    #[test]
+    fn test_no_cores_reported_allows_one_thread() {
+        assert_eq!(ThreadLimit::of_cores(8), ThreadLimit::Cores(8));
+        assert_eq!(ThreadLimit::of_cores(0), ThreadLimit::Cores(1));
+        assert_eq!(ThreadLimit::of_cores(-1), ThreadLimit::Cores(1));
+        assert_eq!(thread_count("nthreads", 1, ThreadLimit::of_cores(0)), Ok(1));
+        assert!(thread_count("nthreads", 2, ThreadLimit::of_cores(0)).is_err());
+    }
+
+    /// Natively a library's threads are any count; a WebAssembly build
+    /// allows a library without pthreads one, and one with them the host's
+    /// cores where the build has threads.
+    #[test]
+    fn test_thread_limit_of_this_build() {
+        let (openmp, pthreads) = (ThreadLimit::for_build(false), ThreadLimit::for_build(true));
+        if cfg!(not(target_os = "emscripten")) {
+            assert_eq!((openmp, pthreads), (ThreadLimit::Any, ThreadLimit::Any));
+        } else if cfg!(target_feature = "atomics") {
+            assert_eq!(openmp, ThreadLimit::One);
+            assert!(
+                matches!(pthreads, ThreadLimit::Cores(n) if n >= 1),
+                "{pthreads:?}"
+            );
+        } else {
+            assert_eq!((openmp, pthreads), (ThreadLimit::One, ThreadLimit::One));
+        }
     }
 
     #[test]
@@ -738,6 +855,14 @@ mod tests {
         let result = fasttree.create_streaming_context(&serde_json::json!({}));
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    /// A tool without threads starts none, whatever the config.
+    #[cfg(feature = "prodigal")]
+    #[test]
+    fn test_default_threads_is_none() {
+        let prodigal = find_tool("prodigal").unwrap();
+        assert_eq!(prodigal.threads(&serde_json::json!({"nthreads": 4})), 0);
     }
 
     #[test]

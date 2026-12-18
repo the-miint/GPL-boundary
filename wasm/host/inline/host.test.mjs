@@ -53,10 +53,12 @@ test('the host refuses a build with threads, naming its family', { skip: !thread
   assert.throws(() => host(), new RegExp(`family ${variant}: a build with threads`));
 });
 
-test('host.js sets globalThis.GplBoundaryInlineHost where there is no CommonJS module', () => {
-  const source = readFileSync(require.resolve('./host.js'), 'utf8');
+test('host.js sets globalThis.GplBoundaryInlineHost where there is no CommonJS module, after instance.js', () => {
+  const read = (path) => readFileSync(require.resolve(path), 'utf8');
   const context = vm.createContext({ TextEncoder, TextDecoder });
-  vm.runInContext(source, context);
+  assert.throws(() => vm.runInContext(read('./host.js'), context), /load wasm\/host\/instance\.js first/);
+  vm.runInContext(read('../instance.js'), context);
+  vm.runInContext(read('./host.js'), context);
   assert.equal(vm.runInContext('GplBoundaryInlineHost.HOST_VERSION', context), HOST_VERSION);
   assert.equal(vm.runInContext('typeof GplBoundaryInlineHost.createInlineHost', context), 'function');
 });
@@ -68,7 +70,7 @@ test('init reports the family\'s tools, the ABI and the host\'s version', served
   assert.equal(HOST_VERSION, 1);
   assert.equal(init.success, true);
   assert.equal(init.host_version, HOST_VERSION);
-  assert.equal(init.abi_version, 1);
+  assert.equal(init.abi_version, 2);
   assert.equal(init.gpl_boundary_version, module.gpl_boundary_version);
   assert.ok(init.tools.length > 0);
   assert.deepEqual(init.tools, module.tools, 'the module\'s tools, sorted by name');
@@ -300,10 +302,10 @@ test('createInlineHost throws for a module that does not compile, start or speak
     () =>
       hostWith((module) => {
         const started = factory(module);
-        module._gb_abi_version = () => 2;
+        module._gb_abi_version = () => 1;
         return started;
       }),
-    /speaks ABI 2; this host speaks 1/,
+    /speaks ABI 1; this host speaks 2/,
   );
   assert.throws(
     () => createInlineHost({ families: { one: { factory, wasm }, two: { factory, wasm } } }),

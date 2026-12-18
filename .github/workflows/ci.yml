@@ -74,9 +74,10 @@ jobs:
 
   # Each variant's unit tests built for wasm32-unknown-emscripten and run
   # under node, then its module, through the JavaScript tests and the parity
-  # replay (scripts/check-wasm.sh), with the toolchain scripts/wasm-env.sh
-  # pins (miint's); tests/shell/check_build_lanes.sh holds the matrix and the
-  # pins to it.
+  # replay (scripts/check-wasm.sh; the Worker host's replay runs under node
+  # and in the runner's Chrome, which ubuntu images have), with the toolchain
+  # scripts/wasm-env.sh pins (miint's); tests/shell/check_build_lanes.sh holds
+  # the matrix and the pins to it.
   wasm:
     strategy:
       fail-fast: false
@@ -106,7 +107,8 @@ jobs:
             . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-threads' || 'target/wasm' }}
             . -> ${{ matrix.variant == 'bowtie2-threads' && 'target/wasm-module-threads' || 'target/wasm-module' }}
       - run: scripts/check-wasm.sh ${{ matrix.variant }}
-      # The variant's module and the payloads beside it, for wasm-hosts.
+      # The variant's module and the payloads beside it, for wasm-hosts, and
+      # the Worker host's C test producer (the threads leg builds it).
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-dist-${{ matrix.variant }}
@@ -114,12 +116,15 @@ jobs:
             target/wasm-dist/${{ matrix.variant }}/gpl-boundary.js
             target/wasm-dist/${{ matrix.variant }}/gpl_boundary.wasm
             target/wasm-dist/${{ matrix.variant }}/payloads
+            target/wasm-dist/${{ matrix.variant }}/producer
           if-no-files-found: error
 
-  # The inline host serving every family's module at once
-  # (scripts/check-wasm-hosts.sh), on the modules the wasm job's legs built
-  # and uploaded: no leg has more than one family. It needs node (and
-  # coreutils' timeout), no build toolchain.
+  # The hosts on every family's module at once (scripts/check-wasm-hosts.sh):
+  # the inline host serving them all, and the Worker host driven by its two
+  # test producers, in node and in Chrome (the runner's), on the modules and
+  # the C test producer the wasm job's legs built and uploaded: no leg has
+  # more than one family. It needs node (and coreutils' timeout) and Chrome,
+  # no build toolchain.
   wasm-hosts:
     needs: wasm
     runs-on: ubuntu-latest
