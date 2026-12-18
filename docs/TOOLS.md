@@ -37,7 +37,7 @@ input row.
 | `pseudo` | bool | `false` | Gates `pseudo_weight` |
 | `pseudo_weight` | f64 ≥ 0 | `1.0` (when `pseudo=true`) | Requires `pseudo=true` |
 | `nni` | i64 ≥ 0 / null | auto (`4*log2(N)`) | ME-NNI rounds; null = library default |
-| `spr` | i64 ≥ 0 | `2` | SPR rounds. `nni=0` does NOT auto-imply `spr=0` (literal-not-CLI) |
+| `spr` | i64 ≥ 0 | `2` | SPR rounds. `nni=0` does not imply `spr=0` (literal-not-CLI) |
 | `mlnni` | i64 ≥ 0 / null | auto (`2*log2(N)`) | ML-NNI rounds; 0 disables ML NNI |
 | `mlacc` | i64 ≥ 1 | `1` | ML branch-length optimization rounds |
 | `cat` | i64 ≥ 1 | `20` | CAT rate categories |
@@ -54,13 +54,12 @@ input row.
 | `topm` | f64 > 0 | `1.0` | sqrt(N) top-hits multiplier; conflicts with `slow=true`/`notop=true` |
 | `quote` | bool | `false` | Sets `quote_names`. Not observable via the SOA→Arrow path; for future Newick-emitting clients |
 | `fastest` | bool | `false` | **Rejected when `true`** (returns a JSON error response, not a tree). Library API exposes only a subset of CLI's `-fastest` (missing `tophitsRefresh`/`useTopHits2nd`); revisit when upstream catches up. |
-| `gamma` | bool | `false` | Reports `gamma_log_lk` AND rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. FastTree fits the gamma model after ML NNI over the rate categories, so `gamma=true` with `noml=true`, `mlnni=0` or `cat=1` is refused. |
+| `gamma` | bool | `false` | Reports `gamma_log_lk` and rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. FastTree fits the gamma model after ML NNI over the rate categories, so `gamma=true` with `noml=true`, `mlnni=0` or `cat=1` is refused. |
 
 The JSON adapter is **literal**: it does not replicate CLI auto-derivations (e.g. CLI's `-nni 0` setting `spr=0`, or `-fastest` clamping `nni` to 2). Cross-knob conflicts are surfaced as JSON errors, not silently downgraded. `fasttree_config_init` is called immediately before `apply_json_to_config`, so any knob the user omits sits at its C-library default.
 
-**Not exposed** (require upstream `ext/fasttree` API additions; out
-of scope for this engagement). Listed with the load-bearing
-omission first:
+**Not exposed** (each needs an addition to `ext/fasttree`'s API). The one that
+matters most comes first:
 
 - **`intree`** — the most consequential cut. miint's
   `phylogeny_fasttree` integration cannot ship a "refine an
@@ -195,7 +194,7 @@ range bowtie2 reads (Phred+33's `!` to `~`, and DEL), and a tab in
 - `tag_md: Utf8` (nullable) -- MD:Z mismatch string
 - `tag_sa: Utf8` (nullable) -- SA:Z chimeric alignment; always NULL — bowtie2 does not emit SA. Carried for parity with HTSlib-based schemas.
 
-Schema v2 (2026-05) added 7 columns to match the prior HTSlib-derived 21-column schema in `duckdb-miint`: `stop_position` (Rust-side CIGAR derive), `tag_sa` (always-null stub), and the five SAM tags `YS`/`XN`/`XM`/`XO`/`XG` that bowtie2 ships through `bt2_align_output_t` as of `ext/bowtie2` commit `7e3f900` (BT2 API v0.3).
+The 21 columns match the HTSlib-derived schema in `duckdb-miint`: `stop_position` is derived in Rust from the CIGAR, `tag_sa` is always NULL, and the five SAM tags `YS`/`XN`/`XM`/`XO`/`XG` come through bowtie2's `bt2_align_output_t` (BT2 API v0.3, `ext/bowtie2` at or after `7e3f900`).
 
 Bowtie2-align requires `index_path` (path to pre-built `.bt2` index files) in
 the config JSON. The output does not include `seq` or `qual` columns (caller
@@ -223,7 +222,7 @@ worker's lifetime (caller-owned, already true).
 On WebAssembly, see `CLAUDE.md`, "WebAssembly".
 
 Commit `d35e377` (bt2 C API v0.4) also added four seeding knobs, now exposed
-as config params (`describe_version=4`, later bumped to 5 — see below):
+as config params (since `describe_version=4`):
 `lowseeds` (string, `-l/--lowseeds`),
 `no_exact_upfront`, `no_1mm_upfront`, and `deterministic_seeds`
 (`-d/--deterministic-seeds`). `deterministic_seeds` is the reproducible-seed

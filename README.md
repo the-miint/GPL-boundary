@@ -194,7 +194,7 @@ Init knobs (all optional, JSON values on the `init` line):
 |---|---|---|
 | `idle_timeout_ms` | 60_000 | Auto-shutdown after this much stdin silence; `0` disables. |
 | `max_workers` | 4 | Soft cap on resident subprocess workers. |
-| `workers_per_fingerprint` | 1 | Per-fingerprint subprocess cap (today: 1; bowtie2's global mutex makes >1 useless). |
+| `workers_per_fingerprint` | 1 | Accepted and not used: a fingerprint has one worker, which keeps its batches in order. |
 | `max_idle_workers` | 4 | Idle subprocess workers retained after a burst. |
 | `worker_idle_ms` | 300_000 | Per-worker idle deadline in ms. |
 

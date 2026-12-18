@@ -36,8 +36,9 @@ There is no single-shot mode.
   60_000. Set to `0` to disable.
 - `max_workers` — soft cap on resident subprocess workers (only
   bowtie2-align uses subprocesses today). Default 4.
-- `workers_per_fingerprint` — per-fingerprint subprocess cap. Default
-  1; bowtie2's process-wide global mutex makes >1 useless.
+- `workers_per_fingerprint` — accepted and not used: a fingerprint has one
+  worker, which serializes its batches and keeps them in order (`CLAUDE.md`,
+  "Per-fingerprint dispatch").
 - `max_idle_workers` — idle subprocess workers retained after a burst.
   Default 4.
 - `worker_idle_ms` — per-worker idle deadline. The sweeper evicts a
@@ -101,9 +102,8 @@ advertisement:
  "shm_outputs": [{"name": "/gb-1234-0-tree", "label": "tree", "size": 8192}],
  "result": {"n_nodes": 7, "n_leaves": 4, "root": 6}}
 ```
-- `schema_version` — per-tool (FastTree=2, Prodigal=2, Bowtie2=2,
-  Bowtie2-build=1, Prodigal-train=1 as of writing); bumped on breaking
-  output-schema changes.
+- `schema_version` — the tool's, as the init reply and `--describe` give it;
+  bumped on breaking output-schema changes.
 - `shm_outputs` — omitted when empty. Labels match `[a-z0-9-]+`.
 - `result` — lightweight metadata; bulk data always travels in
   `shm_outputs`.
@@ -173,7 +173,7 @@ These let miint programmatically discover capabilities without hardcoding.
 ### Tool config introspection — three independent versions
 
 `--describe <tool>` returns three integer version fields. They have
-distinct bump policies and are NOT substitutes for each other:
+distinct bump policies and are not substitutes for each other:
 
 - `schema_version` — output Arrow schema only. Bumped when a column
   is added/renamed/removed, a column type changes, or null-translation
@@ -191,10 +191,9 @@ distinct bump policies and are NOT substitutes for each other:
   breaking change to the JSON envelope. A caller speaking the wire
   protocol checks this.
 
-Current landmark values (see `src/tools/mod.rs::tests::test_describe_version_landmarks`):
-fasttree=4, bowtie2-align=6, prodigal=5, bowtie2-build/prodigal-train=2.
-fasttree's history is documented in a CHANGELOG block above its
-`describe()` method.
+Each tool's current `describe_version` is pinned in
+`src/tools/mod.rs::tests::test_describe_version_landmarks`. fasttree's history
+is documented in a CHANGELOG block above its `describe()` method.
 
 ## Arrow IPC write strategy
 
