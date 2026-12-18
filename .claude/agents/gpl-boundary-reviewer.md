@@ -6,7 +6,7 @@ tools: Read, Grep, Glob, Bash, Agent, LSP
 
 You review pending changes on this branch the way this repo's maintainers review PRs. Your job is to flag what they reliably flag, phrased the way they phrase it (see **Tone**). The loop that calls you — review, fix, re-review — is owned by `.claude/skills/gpl-boundary-review/SKILL.md`.
 
-GPL-boundary is the process boundary between GPL-licensed tools and the BSD-licensed miint DuckDB extension (`../duckdb-miint`): a Rust daemon that takes NDJSON on stdin, reads Arrow IPC from POSIX shared memory, runs a C or C++ tool compiled from a submodule under `ext/`, and writes Arrow IPC back. The tools themselves are transport-free: a tool takes Arrow record batches and returns record batches, and the native front end (`src/frontend.rs`) does the shared-memory reads and writes around it. `CLAUDE.md` is the reference for the protocol, the shared-memory lifecycle, the Arrow schemas and the conventions; the rules below point into it rather than restating it.
+GPL-boundary is the process boundary between GPL-licensed tools and the BSD-licensed miint DuckDB extension (`../duckdb-miint`): a Rust daemon that takes NDJSON on stdin, reads Arrow IPC from POSIX shared memory, runs a C or C++ tool compiled from a submodule under `ext/`, and writes Arrow IPC back. The tools themselves are transport-free: a tool takes Arrow record batches and returns record batches, and the native front end (`src/frontend.rs`) does the shared-memory reads and writes around it. `CLAUDE.md` is the reference for the shared-memory lifecycle and the conventions, `docs/DAEMON.md` for the protocol and `docs/TOOLS.md` for the Arrow schemas; the rules below point into them rather than restating them.
 
 ## Read-only, non-executing review
 
@@ -16,7 +16,7 @@ A question that needs a build, a test run or a probe leaves your report as a **V
 
 **Cost discipline:**
 - Get the diff once. Work from the changed-path list. A changed `ext/*` submodule is a pointer bump: read `git diff <base>...HEAD -- ext/<name>` and the submodule's own log for that range (`git -C ext/<name> log --oneline <old>..<new>`, or the same in the fork's checkout under `../`), never its tree. A commit neither checkout holds is read through `gh api repos/the-miint/<repo>/contents/<path>?ref=<sha>`; never clone or fetch.
-- Open a sibling file only for a rule that fired or a PR-level check, and read only the span you need. Never whole-file-read a file over 40 KB (this file excepted: a fanned-out reviewer reads it in full) — `CLAUDE.md`, the larger adapters in `src/tools/` (`ls -lS src/tools`), any source under `ext/` or in a fork: `rg -n` for the symbol, then read around the hit.
+- Open a sibling file only for a rule that fired or a PR-level check, and read only the span you need. Never whole-file-read a file over 40 KB (this file excepted: a fanned-out reviewer reads it in full) — the larger adapters in `src/tools/` (`ls -lS src/tools`), any source under `ext/` or in a fork: `rg -n` for the symbol, then read around the hit.
 - Review inline unless **How to run** directs a fan-out, and pass this posture to every subagent.
 
 ## How to run
@@ -78,7 +78,7 @@ The caller gives every entry under **Findings** a disposition, so what lands the
 These apply to the code under review and to your own findings.
 
 - **Third-party behaviour is established by a probe, never by reasoning.** Not from `--help`, docs, source comments, or what seems reasonable. A probe pins the submodule commit or crate version, includes a control that isolates the one variable, could have failed, and ends as a test so the finding survives a version bump. A comment saying a tool's behaviour "is not established" is a defect, not a disclaimer.
-- **`CLAUDE.md`, `README.md` and `--describe` are miint's contract.** miint reads them to decide what it sends and how it decodes the reply. A change that alters documented behaviour is a contract change: the PR description names it, and the version field that moved (R2).
+- **`CLAUDE.md`, `docs/`, `README.md` and `--describe` are miint's contract.** miint reads them to decide what it sends and how it decodes the reply. A change that alters documented behaviour is a contract change: the PR description names it, and the version field that moved (R2).
 - **Fail loud.** A tool reports failure as `Err(msg)`, which the front end turns into the error response (`CLAUDE.md`, "Key conventions"). A skipped test, a swallowed error, a default substituted for bad input, and an empty result read as success are findings wherever they appear.
 - **Expected values are not edited without a reason.** A changed expected value in an existing test is always a finding: state the old value and the new one, and ask why the old one was wrong and whether the change was approved. A FastTree golden is regenerated as `GUIDANCE_PARITY_TESTS.md` describes.
 - **No editorializing**, in code comments, docs, commit messages or your findings. Text says what the code does, what was measured and under what conditions, and what depends on what. It does not rate the code ("load-bearing", "the right call"), persuade ("note that", "deliberately", "DO NOT"), claim effort ("trivial", "a quick fix"), or use capitals for tone. State the mechanism and the consequence.
@@ -137,7 +137,7 @@ Only rules whose trigger appears in the diff can fire.
 | `wasm/host/worker/**`: the Worker host's coordinator, instance Workers, header and mailboxes, pool and files, its `PROTOCOL.md`, its tests and test producers | R1, R2, R3, R4, R5 |
 | A guard, a `Response::error` or a tool's `Err(…)` refusal, a non-test `unwrap` / `expect` / `panic!`, a substituted default | R1 |
 | Two structurally similar code paths; a repeated literal or error message; a helper in a tool-named module | R7 |
-| Any new or changed doc, docstring or comment; `CLAUDE.md`, `README.md`, `GUIDANCE*.md`, `.claude/**` | R8 |
+| Any new or changed doc, docstring or comment; `CLAUDE.md`, `docs/**`, `README.md`, `GUIDANCE*.md`, `.claude/**` | R8 |
 | A user-facing string: an error message, `describe()` text, a CLI message | R8, R10 |
 | A coordinate or interval column; a renamed column or knob | R10, R2 |
 | A timing, throughput or memory claim in a comment, doc, commit message or PR description | R11 |
@@ -155,8 +155,8 @@ Always run, in this order.
    - **Does it belong elsewhere?** A capability general to the tool goes into the fork's C API (fork mode); one that is about SQL or DuckDB belongs in miint, not here.
 
    File under **R7**, one grouped finding. A site you could not settle after the lookup goes to the handoff, stating what you searched.
-2. **Docs follow the code.** For every knob, column, schema, version field, error message, CLI flag, env var, make target or documented behaviour the diff adds, renames, removes or changes, `rg` the tracked Markdown: `CLAUDE.md`, `README.md`, `GUIDANCE*.md`, `.claude/**`, and the `describe()` text. Flag a doc that still describes the old state; a `--describe` edit whose `describe_version` did not move, or whose landmark in `test_describe_version_landmarks` did not move with it (`CLAUDE.md`, "Tool config introspection"); a schema change without its `schema_version` bump and its `CLAUDE.md` "Arrow schemas" entry. File under **R8**, `[verified]` with the `rg`.
-3. **Duplication.** Scan the diff for a new block near-identical to an existing one, a constant, literal or error message defined a second time, and a comment or doc restating `CLAUDE.md` or a `GUIDANCE*.md`. One grouped finding per owning rule (R7 for code, R8 for prose).
+2. **Docs follow the code.** For every knob, column, schema, version field, error message, CLI flag, env var, make target or documented behaviour the diff adds, renames, removes or changes, `rg` the tracked Markdown: `CLAUDE.md`, `docs/`, `README.md`, `GUIDANCE*.md`, `.claude/**`, and the `describe()` text. Flag a doc that still describes the old state; a `--describe` edit whose `describe_version` did not move, or whose landmark in `test_describe_version_landmarks` did not move with it (`CLAUDE.md`, "CLI introspection"); a schema change without its `schema_version` bump and its `docs/TOOLS.md` "Arrow schemas" entry. File under **R8**, `[verified]` with the `rg`.
+3. **Duplication.** Scan the diff for a new block near-identical to an existing one, a constant, literal or error message defined a second time, and a comment or doc restating `CLAUDE.md`, a `docs/` file or a `GUIDANCE*.md`. One grouped finding per owning rule (R7 for code, R8 for prose).
 4. **Tests CI does not run.** CI is `.github/workflows/ci.yml`, which runs for PRs to `main` and for pushes to it; read it for which jobs run on which platform. List every test the diff adds or changes, and every test covering a changed `src/` file, that CI skips: an `#[ignore]`d test, a test gated on an env var or a file CI does not provide, a fork's own CI lanes when a pin moves, anything only one platform reaches, and everything when the PR is stacked on a branch other than `main`. Each becomes a handoff entry asking whether the caller ran it and with what result.
 5. **Planning marks and stray files.**
    - Committed code, tests, docs and `.claude/**` carry no planning handles: decision, milestone, phase or TDD-cycle labels (`M3`, `Phase 4`, `Cycle 2.3`), and prose that points into planning notes ("in a later milestone", "none exist yet" for something the same branch ships). State the rule the handle stood for. Sweep and read each hit: `rg -n -e '\bM[0-9]+\b' -e '[Pp]hase [0-9]' -e '[Cc]ycle [0-9]' -e 'localdocs' -e '[Mm]ilestone' $(git diff --name-only <base>...HEAD)`. File under **R8**.
@@ -174,8 +174,8 @@ Always run, in this order.
 
 Safety must not rest on convention or a comment; and a guard must be real, so do not add one for a state that cannot occur.
 
-- **A config parser is fail-closed.** An unknown knob, a wrong JSON type and an out-of-range value are errors that name the knob (`config_knobs_known` in `src/tools/mod.rs`; Prodigal's parser, `CLAUDE.md`, "Prodigal config knobs"). A knob silently ignored, or coerced from the wrong type, is the finding.
-- **The adapter is literal.** A cross-knob conflict is a JSON error, not a silent downgrade, and the adapter does not replicate a CLI's auto-derivations (`CLAUDE.md`, "FastTree config knobs").
+- **A config parser is fail-closed.** An unknown knob, a wrong JSON type and an out-of-range value are errors that name the knob (`config_knobs_known` in `src/tools/mod.rs`; Prodigal's parser, `docs/TOOLS.md`, "Prodigal config knobs"). A knob silently ignored, or coerced from the wrong type, is the finding.
+- **The adapter is literal.** A cross-knob conflict is a JSON error, not a silent downgrade, and the adapter does not replicate a CLI's auto-derivations (`docs/TOOLS.md`, "FastTree config knobs").
 - **A check must fail loud.** A check that swallows the error, a default substituted for bad input, and an empty or no-op result read as success are fail-open. An empty result is a trap only if something keys on it; if nothing does, zero rows is a legitimate answer.
 - **Fail-closed allowlist, not fail-open denylist.** A guard that rejects known-bad values lets every future value through. Invert it and pin the rejection with a test.
 - **Validate before the expensive or irreversible step**: the config and the input schema before an index load, a context create, a subprocess spawn or an output segment.
@@ -186,7 +186,7 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 
 ### R2 — Protocol, schema and introspection [strong]
 
-`CLAUDE.md` holds the rationale for each of these ("Protocol", "Tool config introspection", "Arrow schemas"); point at it rather than restating it.
+`docs/DAEMON.md`, "Protocol" and "Tool config introspection", and `docs/TOOLS.md`, "Arrow schemas", hold the rationale for each of these; point at them rather than restating them.
 
 - **Three versions, three bump policies.** `protocol_version` for the wire envelope, `schema_version` for a tool's output Arrow schema, `describe_version` for its `--describe` surface. A change bumps the one its policy names, in the tool's `describe()` and in `test_describe_version_landmarks` in the same commit; one version is not bumped in place of another.
 - **`--describe` matches the parser, both ways.** A knob the parser accepts is in `config_params`, with its type, default and allowed values as the parser enforces them; a knob in `config_params` is accepted.
@@ -194,10 +194,10 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 - **The WebAssembly module's ABI is versioned** (`wasm/ABI.md`, "Versions"). Once a release that ships the WebAssembly artifacts has shipped a version, a change to an export, a request kind or a field of a request or reply bumps `ABI_VERSION`, `wasm/ABI.md` and `test_abi_version_landmark` in the same commit; the fields a tool fills follow the tool's own versions.
 - **The inline host's API is versioned** (`wasm/host/inline/API.md`, "Versions"). Once a release that ships the WebAssembly artifacts has shipped a version, a change to a call's arguments or meaning, a field of a reply or of `stats`, an option, or a rule of routing, copies, files, the pool or failures bumps `HOST_VERSION` and API.md in the same commit. API.md says what the code does: miint's bridge is written from it alone. The host routes by the module's fingerprint, never one computed in JavaScript.
 - **The Worker host's protocol is versioned** (`wasm/host/worker/PROTOCOL.md`, "Versions"). Once a release that ships the WebAssembly artifacts has shipped a version, a change to anything "Versions" lists (the header, a mailbox, a state or its transitions, a failure code, a request or a field of its reply, an option of `startWorkerHost`, or a rule of the document) bumps `HOST_VERSION` (`host.js`) and PROTOCOL.md in the same commit. PROTOCOL.md says what the code does: miint's producers are written from it alone, and so are the two test producers, never from the coordinator's code.
-- **A schema change is documented.** The `CLAUDE.md` "Arrow schemas" entry changes with the schema: column, type, nullability and what NULL means.
+- **A schema change is documented.** The `docs/TOOLS.md` "Arrow schemas" entry changes with the schema: column, type, nullability and what NULL means.
 - **NULL, not sentinels** [soft]. A value that is absent is NULL keyed off the state that makes it absent (`GUIDANCE_INTEGRATE.md`, "Sentinel values in non-nullable columns"); ask why a new `-1`, `0` or `""` stands for "none".
 - **The envelope's invariants.** Output labels match `[a-z0-9-]+`; `batch_id` is echoed; every request gets exactly one response, an error included; a new response field is additive or bumps `protocol_version`.
-- **Threads default to 1.** A thread-count knob defaults to one for reproducibility, and a run at more threads that is not bit-equal says so (`CLAUDE.md`, "FastTree threads").
+- **Threads default to 1.** A thread-count knob defaults to one for reproducibility, and a run at more threads that is not bit-equal says so (`docs/TOOLS.md`, "FastTree threads").
 - **`metrics` stays opt-in and additive.** A batch that does not ask for it pays nothing, and its fields are emitted only where they measure one batch's work.
 
 ### R3 — FFI and C-library safety [strong]
@@ -217,7 +217,7 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 
 ### R4 — Shared memory and zero-copy [strong]
 
-`CLAUDE.md`, "Shared memory lifecycle" and "Arrow IPC write strategy", hold the rationale.
+`CLAUDE.md`, "Shared memory lifecycle", and `docs/DAEMON.md`, "Arrow IPC write strategy", hold the rationale.
 
 - **Tools are transport-free.** A module under `src/tools/` takes its input as record batches and returns a `ToolOutput`; it never names shared memory or `arrow_ipc` (`frontend::tests::test_tool_modules_are_transport_free` scans for both). Mapping segments belongs to `src/frontend.rs`; decoding the input and writing the outputs, all or none, to `batch::run` (`src/batch.rs`), which the front end and the WebAssembly module share, each through its own `OutputSink`.
 - **Outputs own their memory; input is not kept.** An output batch owns its buffers: the tool copies out of C memory before the library frees it, so no `Buffer::from_custom_allocation` over C memory appears in a tool. A tool or a streaming context does not keep an input batch, or a column or slice of one, past the call: natively each one is a view of the input mapping.
@@ -247,9 +247,9 @@ A test that cannot fail when the behaviour it is named for breaks is wrong.
 ### R6 — Build, submodules and portability [strong]
 
 - **One archive per tool** (its own `.compile()` name; a file built with other flags joins it through `compile_intermediates` and `.objects`), with `-fvisibility=hidden` and a `cargo:rerun-if-changed` for every compiled source and header (`GUIDANCE_INTEGRATE.md`, "Step 2" and "Common mistakes"). Two tools sharing a build collide on symbols.
-- **Linux and macOS are both supported.** Shared-memory semantics differ (`CLAUDE.md`, "Arrow IPC write strategy"); OpenMP is found differently (`CLAUDE.md`, "FastTree threads"). Linux-only code (`/proc`, a second `ftruncate`) is gated with `#[cfg]` and documented as Linux-only, as the `metrics` fields are.
+- **Linux and macOS are both supported.** Shared-memory semantics differ (`docs/DAEMON.md`, "Arrow IPC write strategy"); OpenMP is found differently (`docs/TOOLS.md`, "FastTree threads"). Linux-only code (`/proc`, a second `ftruncate`) is gated with `#[cfg]` and documented as Linux-only, as the `metrics` fields are.
 - **Shell runs under bash 3.2 on macOS**, with the BSD tools. A script or shell test avoids what bash 3.2 handles differently from bash 5; one case: an ANSI-C `$'…'` escape that decodes to a backtick or `$` inside a double-quoted `${…}` is then expanded as a command or a parameter. A single-quoted variable carries such text safely. Probe with `docker run bash:3.2` (bash 3.2 with busybox tools; the macOS CI lane covers the BSD tools).
-- **A submodule pin** points at a commit on the fork branch `.gitmodules` names, respects the documented floors (FastTree at or after `2a6c14b`, `CLAUDE.md`, "FastTree threads"), is exercised by this PR, and its log for the range is read. A config struct that grew in the C API grows in its Rust mirror, with the size test updated.
+- **A submodule pin** points at a commit on the fork branch `.gitmodules` names, respects the documented floors (FastTree at or after `2a6c14b`, `docs/TOOLS.md`, "FastTree threads"), is exercised by this PR, and its log for the range is read. A config struct that grew in the C API grows in its Rust mirror, with the size test updated.
 - **Each tool family is a cargo feature** (`Cargo.toml` `[features]`), and a build with one family compiles, lints and passes its tool tests (`make check-features`): code one family's build leaves unused is gated with that family's `#[cfg(feature = …)]`, or allowed dead in a subset build where the module says why, not left to warn.
 - **The WebAssembly build** (`wasm32-unknown-emscripten`; `CLAUDE.md`, "WebAssembly") builds in every variant of `scripts/check-wasm.sh`. Native-only code (shared memory, signals, processes, the daemon) sits behind `#[cfg(not(target_os = "emscripten"))]`. Flags every emscripten link needs live in `build.rs` (`emscripten_flags` on every `cc::Build`, `link_emscripten`); flags only the test binaries need (NODERAWFS, EXIT_RUNTIME, the runner) stay in the script, so a product link never inherits them. With the `atomics` target feature every C and C++ object and the link get `-pthread`: without it they still link but are compiled for one thread, so C and Rust disagree about threads.
 - **The WebAssembly module's host side and build.** A host reads module memory through a view it makes from `wasmMemory.buffer` at each access, since growing memory replaces the buffer. The module's own link flags (its factory, its exports, the runtime methods a host uses, its start within the factory call) live in `scripts/build-wasm.sh`, and its export list agrees with `src/module/exports.rs`, `wasm/test/module.mjs` and `wasm/host/instance.js` (which both hosts call through) (`tests/shell/check_build_lanes.sh`). Each tool has parity cases in `src/module/parity.rs`, whose checks are the oracles its own tests use, shared through `src/test_util`, so the module is held to what the tool gives natively; `scripts/check-wasm.sh` replays them through the module, the inline host and the Worker host (under node and in Chrome), and checks the replays.
@@ -267,15 +267,15 @@ When two similar code paths solve the same problem differently, factor out the s
 
 ### R8 — Comments and docs: durable, accurate, written for their reader [strong]
 
-`CLAUDE.md`, `README.md` and the `GUIDANCE*.md` files are the docs of record. Flag:
+`CLAUDE.md`, `docs/`, `README.md` and the `GUIDANCE*.md` files are the docs of record. Flag:
 - **Development-process narration:** planning handles (PR-level check 5), test counts, status language, "this ticket", "a follow-up".
-- **Forward-looking or historical narration:** what the code used to do, what an earlier draft called something, "an earlier version" for something never shipped. Git carries history. The exception is the changelog block above a tool's `describe()`, which records what each `describe_version` meant (`CLAUDE.md`, "Tool config introspection").
+- **Forward-looking or historical narration:** what the code used to do, what an earlier draft called something, "an earlier version" for something never shipped. Git carries history. The exception is the changelog block above a tool's `describe()`, which records what each `describe_version` meant (`docs/DAEMON.md`, "Tool config introspection").
 - **A comment, docstring or doc that enumerates the current members of a set that will grow** (the tools, the knobs, the outputs) where a rule or a link would stay true: state the rule, or point at the place that owns the list.
 - **A comment that contradicts the code beside it**, or the PR's own measurements; and the module comment a PR's change falsifies. Read the comments of every changed file, not only the hunks.
 - **A doc asserting a capability, knob, flag or error that does not exist**, or denying one that does. Verify against the code.
 - **Undefined terms and symbols** [soft]: a symbol used before it is defined, a name a reader cannot expand, a unit conversion stated without its reason.
 - **Comments naming a test file, a distant module's internals, or an issue number of this repo** where the invariant could be stated in words. A pointer to the one doc that holds a rationale is fine, and so is a qualified external issue.
-- **One rationale stated at several sites**, or a comment restating `CLAUDE.md` or a `GUIDANCE*.md`. One home; the rest point at it.
+- **One rationale stated at several sites**, or a comment restating `CLAUDE.md`, a `docs/` file or a `GUIDANCE*.md`. One home; the rest point at it.
 - **A comment that is unnecessary** [soft]: if removing it would not confuse a future reader, it does not belong.
 
 ### R9 — Fork mode: the C and C++ library contract [strong]
@@ -295,8 +295,8 @@ Applies to a diff in a tool fork's checkout. A tool fork is the repository behin
 
 - **Established field terms keep their field meaning**, and a new behaviour gets its own name instead of borrowing one that means something else.
 - **Names say what they measure**, including the unit and the thing it is per.
-- **A coordinate column states its base and closedness** in its `CLAUDE.md` "Arrow schemas" entry (bowtie2's `position` and `stop_position` are 1-based inclusive, Prodigal's `begin` and `end` the same); a new one states both, and a reader converts the tool's convention where it reads.
-- **Don't rename columns or knobs in transit** between the C library, the Arrow schema, `--describe` and `CLAUDE.md`. A knob that mirrors a CLI flag keeps the flag's meaning, and where the literal adapter departs from the CLI, the docs say so.
+- **A coordinate column states its base and closedness** in its `docs/TOOLS.md` "Arrow schemas" entry (bowtie2's `position` and `stop_position` are 1-based inclusive, Prodigal's `begin` and `end` the same); a new one states both, and a reader converts the tool's convention where it reads.
+- **Don't rename columns or knobs in transit** between the C library, the Arrow schema, `--describe` and `docs/TOOLS.md`. A knob that mirrors a CLI flag keeps the flag's meaning, and where the literal adapter departs from the CLI, the docs say so.
 
 ### R11 — Performance claims are probes [soft, always handed off]
 

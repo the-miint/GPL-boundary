@@ -203,7 +203,7 @@ fn test_init_reply_carries_tool_registry() {
         );
     }
 
-    // bowtie2-align's schema_version, as CLAUDE.md documents it.
+    // bowtie2-align's schema_version, as docs/TOOLS.md documents it.
     let bt2 = tools.iter().find(|t| t["name"] == "bowtie2-align").unwrap();
     assert_eq!(bt2["schema_version"].as_u64().unwrap(), 2);
 }

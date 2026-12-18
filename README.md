@@ -108,7 +108,9 @@ macOS by default) and Chrome.
 
 ## Introspection
 
-The binary supports introspection flags for programmatic discovery:
+The binary supports introspection flags for programmatic discovery (what each
+version field covers and when it is bumped: `docs/DAEMON.md`, "CLI
+introspection"):
 
 ```bash
 # Version info (gpl-boundary + all tool versions)
@@ -137,7 +139,7 @@ handshake, a batch request, or a `shutdown` sentinel.
 // 1. Init handshake (required first line)
 {"init": {"idle_timeout_ms": 60000}}
 // gpl-boundary replies with the protocol version and each tool's
-// schema_version (see CLAUDE.md, "Protocol"):
+// schema_version (see docs/DAEMON.md, "Protocol"):
 {"success": true, "protocol_version": 3, "tools": [{"name": "fasttree", "schema_version": 2}, ...]}
 
 // 2. One or more batch requests — each carries its own (tool, config)
@@ -179,7 +181,7 @@ long-lived context across batches in the session.
   its mpsc input queue, distinct fingerprints run concurrently.
 
 A sweeper thread evicts workers that pass `worker_idle_ms` (default 5
-min) AND have no in-flight batch — required for bowtie2 since loaded
+min) and have no in-flight batch — required for bowtie2 since loaded
 indexes can be hundreds of MB and cannot stay resident indefinitely.
 When a new subprocess fingerprint arrives over the `max_workers`
 budget (default 4), the LRU idle subprocess is evicted; if every
@@ -192,7 +194,7 @@ Init knobs (all optional, JSON values on the `init` line):
 |---|---|---|
 | `idle_timeout_ms` | 60_000 | Auto-shutdown after this much stdin silence; `0` disables. |
 | `max_workers` | 4 | Soft cap on resident subprocess workers. |
-| `workers_per_fingerprint` | 1 | Per-fingerprint subprocess cap (today: 1; bowtie2's global mutex makes >1 useless). |
+| `workers_per_fingerprint` | 1 | Accepted and not used: a fingerprint has one worker, which keeps its batches in order. |
 | `max_idle_workers` | 4 | Idle subprocess workers retained after a burst. |
 | `worker_idle_ms` | 300_000 | Per-worker idle deadline in ms. |
 
@@ -245,7 +247,10 @@ miint (C++ DuckDB ext)                    gpl-boundary (Rust)
 ## Protocol reference
 
 This section specifies the protocol precisely enough for a clean-room client
-implementation (e.g., the BSD-licensed miint consumer).
+implementation (e.g., the BSD-licensed miint consumer). The longer reference
+(each init knob, the opt-in `metrics`, how output segments are written and
+sized) is [`docs/DAEMON.md`](docs/DAEMON.md), and each tool's Arrow schemas,
+config knobs and `result` JSON are in [`docs/TOOLS.md`](docs/TOOLS.md).
 
 The wire format is line-delimited JSON (NDJSON) on stdin/stdout. Every line
 on stdin is one of three envelopes; each line on stdout is one response.
