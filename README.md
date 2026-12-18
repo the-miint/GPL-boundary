@@ -137,7 +137,7 @@ handshake, a batch request, or a `shutdown` sentinel.
 // 1. Init handshake (required first line)
 {"init": {"idle_timeout_ms": 60000}}
 // gpl-boundary replies with the protocol version and each tool's
-// schema_version (see CLAUDE.md, "Protocol"):
+// schema_version (see docs/PROTOCOL.md, "Protocol"):
 {"success": true, "protocol_version": 3, "tools": [{"name": "fasttree", "schema_version": 2}, ...]}
 
 // 2. One or more batch requests — each carries its own (tool, config)

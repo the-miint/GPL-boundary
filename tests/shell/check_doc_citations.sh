@@ -1,0 +1,122 @@
+#!/bin/bash
+# Every citation of a section of a Markdown file names a section that file has.
+# A citation is a path ending in .md, a comma or a space, then a quoted name:
+# `CLAUDE.md`, "Key conventions" or `docs/TOOLS.md` "Arrow schemas", with more
+# names chained by a comma, "and", "or" or "under" ("WebAssembly" under
+# "Build"). The name must begin a heading of the file ("## Name ...") or a bold
+# label at a line's start ("**Name** ..."). The path is from the repository's
+# root, else from the citing file's directory. A citation may wrap across
+# lines, in Markdown or in comments (//, ///, #, *).
+#
+# It scans the repository's own text files (ext/ holds the submodules, which
+# git lists as commits, not files).
+#
+# Usage: bash tests/shell/check_doc_citations.sh
+
+set -u
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+FAILED=0
+
+report() {
+    local name="$1" why="$2" ok="$3" detail="${4:-}"
+    echo "Running: $name"
+    if [ "$ok" = 1 ]; then
+        echo "  PASS"
+    else
+        echo "  FAIL"
+        echo "  Why it matters: $why"
+        [ -n "$detail" ] && sed "s/^/  /" <<< "$detail"
+        FAILED=1
+    fi
+}
+
+# citations FILE: one "FILE<TAB>PATH<TAB>NAME" line per name FILE cites. Lines
+# are joined, each without its indent and comment marker, so a citation that
+# wraps is read whole.
+citations() {
+    awk '
+        {
+            l = $0
+            sub(/^[ \t]*(\/\/[\/!]?|#+|\*|>)?[ \t]*/, "", l)
+            text = text " " l
+        }
+        function name_of(m) { sub(/^[^"]*"/, "", m); sub(/"$/, "", m); return m }
+        END {
+            rest = text
+            while (match(rest, /[A-Za-z0-9_.\/-]+\.md`?,? "[^"]+"/)) {
+                m = substr(rest, RSTART, RLENGTH)
+                rest = substr(rest, RSTART + RLENGTH)
+                path = m
+                sub(/`?,? ".*/, "", path)
+                print FILENAME "\t" path "\t" name_of(m)
+                while (match(rest, /^(,| and| or| under) "[^"]+"/)) {
+                    m = substr(rest, 1, RLENGTH)
+                    rest = substr(rest, RLENGTH + 1)
+                    print FILENAME "\t" path "\t" name_of(m)
+                }
+            }
+        }
+    ' "$1"
+}
+
+# has_section FILE NAME: FILE has a heading or a line-start bold label that
+# begins with NAME, followed by neither a letter nor a digit.
+has_section() {
+    awk -v n="$2" '
+        function begins(s) {
+            return index(s, n) == 1 && substr(s, length(n) + 1, 1) !~ /[A-Za-z0-9]/
+        }
+        /^#+ / { l = $0; sub(/^#+ +/, "", l); if (begins(l)) found = 1 }
+        /^\*\*/ { if (begins(substr($0, 3))) found = 1 }
+        END { exit !found }
+    ' "$1"
+}
+
+cd "$ROOT" || exit 1
+files="$(git ls-files --cached --others --exclude-standard -- \
+    '*.md' '*.rs' '*.sh' '*.yml' '*.mjs' '*.js' '*.c' '*.h' '*.toml' 'Makefile' | sort -u)"
+
+found=""
+while IFS= read -r f; do
+    [ -f "$f" ] && found="$found$(citations "$f")"$'\n'
+done <<< "$files"
+found="$(sed '/^$/d' <<< "$found")"
+
+n="$(grep -c . <<< "$found")"
+ok=0
+[ "$n" -gt 0 ] && ok=1
+report "the scan finds section citations ($n)" \
+    "a scan that finds none would pass every check below without reading a citation" "$ok"
+
+bad=""
+while IFS=$'\t' read -r citing path name; do
+    [ -n "$citing" ] || continue
+    target=""
+    if [ -f "$path" ]; then
+        target="$path"
+    elif [ -f "$(dirname "$citing")/$path" ]; then
+        target="$(dirname "$citing")/$path"
+    fi
+    if [ -z "$target" ]; then
+        bad="$bad$citing cites $path, \"$name\": no such file"$'\n'
+    elif ! has_section "$target" "$name"; then
+        bad="$bad$citing cites $target, \"$name\": no heading or bold label begins with it"$'\n'
+    fi
+done <<< "$found"
+
+ok=0
+[ -z "$bad" ] && ok=1
+report "every cited section is in the file the citation names" \
+    "a citation whose section moved or was renamed sends the reader (a session, the reviewer, miint) to nothing" \
+    "$ok" "$(sed '/^$/d' <<< "$bad")"
+
+echo ""
+if [ $FAILED -eq 0 ]; then
+    echo "All tests passed!"
+    exit 0
+else
+    echo "Some tests failed!"
+    exit 1
+fi

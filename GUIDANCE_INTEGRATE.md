@@ -705,9 +705,11 @@ sibling column (e.g. bowtie2-align's XN/XM/XO/XG tags, NULL when the
 `flags` column has the unmapped bit 0x4) or on a documented
 out-of-range value (e.g. FastTree's `parent == -1` for root).
 
-## Updating CLAUDE.md
+## Updating the docs
 
-After integration, update `CLAUDE.md` to document:
-- The new submodule under "Submodules"
-- Input and output Arrow schemas
-- Any new protocol fields or conventions
+After integration, document:
+- The new submodule, in `CLAUDE.md`, "Submodules"
+- Its input and output Arrow schemas, config knobs and `result` JSON, in
+  `docs/TOOLS.md`, "Arrow schemas"
+- Any new protocol fields in `docs/PROTOCOL.md`, "Protocol", and any new
+  conventions in `CLAUDE.md`, "Key conventions"
