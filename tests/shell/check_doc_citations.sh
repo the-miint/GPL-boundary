@@ -1,16 +1,19 @@
 #!/bin/bash
 # Every citation of a section of a Markdown file names a section that file has.
-# A citation is a path ending in .md, a comma or none, spaces, then a quoted
-# name: `CLAUDE.md`, "Key conventions" or `docs/TOOLS.md` "Arrow schemas",
-# with more names chained by a comma, "and", "or" or "under" ("WebAssembly"
-# under "Build"). The name must begin a heading of the file ("## Name ...") or
-# a bold label at a line's start ("**Name** ..."), outside a fenced code block,
-# and end there or before a space and a mark ("Name — ...", "Name (...)"), not
-# before more of a word or another word. The file is one of the repository's
-# own (tracked, or untracked and not ignored: a draft is checked before it is
-# added), by its path from the root, else from the citing file's directory; a
-# file under ext/ is a submodule's, absent from CI's checkout. A citation may
-# wrap across lines, in Markdown or in comments (//, ///, #, *).
+# A citation is a path ending in .md (or a Markdown link to one), a comma or
+# none, spaces, then a quoted name: `CLAUDE.md`, "Key conventions",
+# `docs/TOOLS.md` "Arrow schemas" or [`docs/DAEMON.md`](docs/DAEMON.md),
+# "Protocol", with more names chained by a comma, "and", "or" or "under"
+# ("WebAssembly" under "Build"). The name must begin a heading of the file
+# ("## Name ...") or a bold label at a line's start ("**Name** ..."), outside a
+# fenced code block, and end there or before a space and a mark ("Name — ...",
+# "Name (...)"), not before more of a word (a hyphen, an underscore or an
+# apostrophe continues it) or another word. The file is one of the
+# repository's own (tracked, or untracked and not ignored: a draft is checked
+# before it is added), by its path from the root, else from the citing file's
+# directory, a ".." stepping up; a file under ext/ is a submodule's, absent
+# from CI's checkout. A citation may wrap across lines, in Markdown or in
+# comments (//, ///, //!, #, *).
 #
 # It scans the repository's own text files that mention ".md", this one aside
 # (its citations are fixtures). The first checks run the parser on fixtures, one
@@ -57,11 +60,11 @@ citations() {
         function name_of(m) { sub(/^[^"]*"/, "", m); sub(/"$/, "", m); return m }
         END {
             rest = text
-            while (match(rest, /[A-Za-z0-9_.\/-]+\.md`?,? +"[^"]+"/)) {
+            while (match(rest, /[A-Za-z0-9_.\/-]+\.md`?(\]\([^)]*\))?,? +"[^"]+"/)) {
                 m = substr(rest, RSTART, RLENGTH)
                 rest = substr(rest, RSTART + RLENGTH)
                 path = m
-                sub(/`?,? +".*/, "", path)
+                sub(/(`|\]|,? +").*/, "", path)
                 print FILENAME "\t" path "\t" name_of(m)
                 while (match(rest, /^(,| +and| +or| +under) +"[^"]+"/)) {
                     m = substr(rest, 1, RLENGTH)
@@ -77,11 +80,11 @@ citations() {
 # line-start bold label that begins with NAME, followed by its end, a mark, or a
 # space and a mark.
 has_section() {
-    awk -v n="$2" '
+    awk -v n="$2" -v word="[A-Za-z0-9_'-]" '
         function begins(s,   after) {
             if (index(s, n) != 1) return 0
             after = substr(s, length(n) + 1)
-            return after !~ /^[A-Za-z0-9]/ && after !~ /^ +[A-Za-z0-9]/
+            return after !~ ("^" word) && after !~ /^ +[A-Za-z0-9]/
         }
         /^[ \t]*```/ { fenced = !fenced; next }
         fenced { next }
@@ -91,15 +94,32 @@ has_section() {
     ' "$1"
 }
 
+# norm PATH: PATH without its "." steps and with each ".." taken back, as far
+# as PATH goes (a ".." past its start stays).
+norm() {
+    awk -v p="$1" 'BEGIN {
+        n = split(p, s, "/"); k = 0
+        for (i = 1; i <= n; i++) {
+            if (s[i] == "." || s[i] == "") continue
+            if (s[i] == ".." && k > 0 && o[k] != "..") { k--; continue }
+            o[++k] = s[i]
+        }
+        r = o[1]
+        for (i = 2; i <= k; i++) r = r "/" o[i]
+        print r
+    }'
+}
+
 # --- the parser, on fixtures ---
 
 F="$TMP_ROOT/fixture"
 mkdir -p "$F"
 printf '%s\n' '# Doc' '' '## Alpha section' '' '### Beta — subtitle' '' \
-    '**Gamma label** (bold) text' '' '## Protocol reference' '' '```bash' \
+    '**Gamma label** (bold) text' '' '## Protocol reference' '' '## Delta-ray' '' \
+    "**Epsilon's label**" '' '```bash' \
     '# Fenced heading' '```' > "$F/doc.md"
-# Each form: a wrap in //, ///, # and * comments, with trailing spaces, inside a
-# name in Markdown, and the chains.
+# Each form: a wrap in //, ///, //!, # and * comments, with trailing spaces,
+# inside a name in Markdown, a Markdown link, and the chains.
 printf '%s\n' \
     '// See `doc.md`,' \
     '// "Alpha section".' \
@@ -108,13 +128,17 @@ printf '%s\n' \
     '# `doc.md` "Alpha section" or "Beta"' \
     ' * doc.md, "Beta" under "Alpha section"' \
     'x `doc.md`,   ' \
-    '  "Gamma label"' > "$F/cite.rs"
+    '  "Gamma label"' \
+    '//! See `doc.md`,' \
+    '//! "Beta".' > "$F/cite.rs"
 printf '%s\n' \
     '- An item citing `doc.md`, "Alpha' \
     '  section", wrapped inside the name.' \
-    '> Quoted: doc.md, "Beta", "Gamma label"' > "$F/cite.md"
+    '> Quoted: doc.md, "Beta", "Gamma label"' \
+    'A link: [`doc.md`](doc.md), "Alpha section"; [doc.md](doc.md) "Beta".' > "$F/cite.md"
 want="$(printf 'doc.md\t%s\n' 'Alpha section' 'Beta' 'Gamma label' 'Alpha section' \
-    'Beta' 'Beta' 'Alpha section' 'Gamma label' 'Alpha section' 'Beta' 'Gamma label')"
+    'Beta' 'Beta' 'Alpha section' 'Gamma label' 'Beta' 'Alpha section' 'Beta' \
+    'Gamma label' 'Alpha section' 'Beta')"
 got="$({ citations "$F/cite.rs"; citations "$F/cite.md"; } | cut -f2-)"
 ok=0
 [ "$got" = "$want" ] && ok=1
@@ -126,12 +150,16 @@ wrong=""
 for name in 'Alpha section' 'Beta' 'Gamma label'; do
     has_section "$F/doc.md" "$name" || wrong="$wrong$name: not found"$'\n'
 done
-for name in 'Protocol' 'Alph' 'Fenced heading' 'Missing'; do
+for name in 'Protocol' 'Alph' 'Delta' 'Epsilon' 'Fenced heading' 'Missing'; do
     has_section "$F/doc.md" "$name" && wrong="$wrong$name: found"$'\n'
+done
+for case in 'a/b/../c.md a/c.md' './a/./b.md a/b.md' 'a/../../x.md ../x.md' '../../x.md ../../x.md'; do
+    set -- $case
+    [ "$(norm "$1")" = "$2" ] || wrong="${wrong}norm $1: $(norm "$1"), not $2"$'\n'
 done
 ok=0
 [ -z "$wrong" ] && ok=1
-report "a name resolves to a heading or bold label it begins, not to a longer one or a fenced line" \
+report "a name resolves to a heading or bold label it begins, not to a longer one or a fenced line; a path's .. steps up" \
     "a lenient match passes a citation whose section is gone (\"Protocol\" against \"Protocol reference\"); a strict one fails a good one" \
     "$ok" "$(sed '/^$/d' <<< "$wrong")"
 
@@ -156,10 +184,12 @@ bad=""
 while IFS=$'\t' read -r citing path name; do
     [ -n "$citing" ] || continue
     target=""
-    if grep -qxF -- "$path" <<< "$own"; then
-        target="$path"
-    elif grep -qxF -- "$(dirname "$citing")/$path" <<< "$own"; then
-        target="$(dirname "$citing")/$path"
+    from_root="$(norm "$path")"
+    from_dir="$(norm "$(dirname "$citing")/$path")"
+    if grep -qxF -- "$from_root" <<< "$own"; then
+        target="$from_root"
+    elif grep -qxF -- "$from_dir" <<< "$own"; then
+        target="$from_dir"
     fi
     if [ -z "$target" ]; then
         bad="$bad$citing cites $path, \"$name\": not a file of this repository"$'\n'

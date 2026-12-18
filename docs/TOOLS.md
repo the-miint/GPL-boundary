@@ -19,9 +19,9 @@ input row.
 - `parent_index: Int64` (nullable) -- parent node's `node_index`; NULL for the root
 - `edge_id: Int64` (nullable) -- inbound-edge join key (= `node_index` for non-root); NULL for the root. miint joins downstream tree-edge tables on this column.
 - `branch_length: Float64` (nullable) -- NULL when the C library emits NaN
-- `support: Float64` (nullable) -- SH-like local support [0, 1]; NULL when not computed (replaces the prior -1 sentinel)
+- `support: Float64` (nullable) -- SH-like local support [0, 1]; NULL when not computed
 - `n_children: Int32` -- 0 for tips
-- `is_tip: Boolean` -- whether node is a tip (renamed from `is_leaf`)
+- `is_tip: Boolean` -- whether node is a tip
 - `name: Utf8` (nullable) -- tip name, NULL for internal nodes
 
 **FastTree config knobs** (`describe_version=4`; full surface in
@@ -52,8 +52,8 @@ input row.
 | `top` | bool | `true` | Top-hits heuristic; conflicts with `notop=true` and `slow=true` |
 | `notop` | bool | `false` | Synthesizes `use_top_hits=0`; conflicts with explicit `topm` |
 | `topm` | f64 > 0 | `1.0` | sqrt(N) top-hits multiplier; conflicts with `slow=true`/`notop=true` |
-| `quote` | bool | `false` | Sets `quote_names`. Not observable via the SOA→Arrow path; for future Newick-emitting clients |
-| `fastest` | bool | `false` | **Rejected when `true`** (returns a JSON error response, not a tree). Library API exposes only a subset of CLI's `-fastest` (missing `tophitsRefresh`/`useTopHits2nd`); revisit when upstream catches up. |
+| `quote` | bool | `false` | Sets `quote_names`, which only Newick output shows; the Arrow output does not |
+| `fastest` | bool | `false` | **Rejected when `true`** (returns a JSON error response, not a tree). Library API exposes only a subset of CLI's `-fastest` (missing `tophitsRefresh`/`useTopHits2nd`). |
 | `gamma` | bool | `false` | Reports `gamma_log_lk` and rescales every branch length by the fitted gamma factor. Topology (clade structure) unchanged; downstream consumers mixing gamma and non-gamma output will see different branch length numerics on the same tree. FastTree fits the gamma model after ML NNI over the rate categories, so `gamma=true` with `noml=true`, `mlnni=0` or `cat=1` is refused. |
 
 The JSON adapter is **literal**: it does not replicate CLI auto-derivations (e.g. CLI's `-nni 0` setting `spr=0`, or `-fastest` clamping `nni` to 2). Cross-knob conflicts are surfaced as JSON errors, not silently downgraded. `fasttree_config_init` is called immediately before `apply_json_to_config`, so any knob the user omits sits at its C-library default.
@@ -69,8 +69,7 @@ matters most comes first:
 - The rest, alphabetically: `close`, `constraints`, `intree1`,
   `matrix`, `mllen`, `nocat`, `nomatrix`, `nome`, `rawdist`,
   `refresh`, `slownni`, `sprlength`, `trans`. None of these blocks
-  miint's MVP scope on its own; revisit when upstream API support
-  lands.
+  miint on its own.
 
 **Prodigal input** (written by miint to shm_input):
 - `name: Utf8` -- contig identifier
@@ -247,8 +246,8 @@ it); a sequence holding a newline or `>`; a NUL byte in either.
 
 Bowtie2-build requires `index_path` (output basename for `.bt2` files) in the
 config JSON. The tool materializes the input Arrow batches to a tempfile FASTA
-and then invokes bowtie2's C builder API on disk paths — the in-memory build
-path is not yet exposed by the bowtie2 C API. Caller must ensure the parent
+and then invokes bowtie2's C builder API on disk paths: the bowtie2 C API has
+no in-memory build. Caller must ensure the parent
 directory of `index_path` exists. Config knobs: `nthreads`, `seed`, `offrate`,
 `packed`, `verbose` — see `--describe bowtie2-build`.
 

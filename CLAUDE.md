@@ -62,7 +62,7 @@ per-fingerprint order).
 
 **Eviction (sweeper thread, default 100ms tick)**, by the init message's knobs
 (`docs/DAEMON.md`, "Init message"):
-- Idle deadline: workers past `worker_idle_ms` AND with `in_flight == 0` are
+- Idle deadline: workers past `worker_idle_ms` and with `in_flight == 0` are
   evicted. Required for bowtie2 since loaded indexes are hundreds of MB.
 - Budget pressure: a new subprocess fingerprint over `max_workers` evicts
   the LRU idle subprocess; if all workers are in-flight, the new submit is
@@ -408,8 +408,7 @@ commit.
   a silent downgrade (`docs/TOOLS.md`, "FastTree config knobs").
 - **Thread knobs default to 1**, whatever the C library's default, so output
   is reproducible; a tool whose output at more threads is not bit-equal says so
-  in its doc
-  (`docs/TOOLS.md`, "FastTree threads").
+  in its doc (`docs/TOOLS.md`, "FastTree threads").
 - **Tool registration**: tools self-register via `inventory::submit!`. No
   manual dispatch match arms. Duplicate names are caught at startup.
 - **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,

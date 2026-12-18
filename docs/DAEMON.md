@@ -34,15 +34,15 @@ There is no single-shot mode.
 ```
 - `idle_timeout_ms` — auto-exit after this much stdin silence. Default
   60_000. Set to `0` to disable.
-- `max_workers` — soft cap on resident subprocess workers (only
-  bowtie2-align uses subprocesses today). Default 4.
+- `max_workers` — soft cap on resident subprocess workers (the
+  subprocesses are bowtie2-align's). Default 4.
 - `workers_per_fingerprint` — accepted and not used: a fingerprint has one
   worker, which serializes its batches and keeps them in order (`CLAUDE.md`,
   "Per-fingerprint dispatch").
 - `max_idle_workers` — idle subprocess workers retained after a burst.
   Default 4.
 - `worker_idle_ms` — per-worker idle deadline. The sweeper evicts a
-  worker when its `last_used + worker_idle_ms < now` AND it has no
+  worker when its `last_used + worker_idle_ms < now` and it has no
   in-flight batch. Default 300_000.
 
 **Init reply** carries the wire-protocol version and a tool-registry
@@ -76,7 +76,7 @@ advertisement:
  "shm_input_size": 8192,
  "batch_id": 42}
 ```
-- `shm_input_size` is REQUIRED. Exact byte count of the Arrow IPC stream
+- `shm_input_size` is required: the exact byte count of the Arrow IPC stream
   in `shm_input`. The reader maps exactly this many bytes; `fstat` does not
   size the mapping (Darwin POSIX shm has unreliable `fstat` semantics) and
   only refuses a size past the segment's end. miint, which created the
@@ -107,7 +107,7 @@ advertisement:
 - `shm_outputs` — omitted when empty. Labels match `[a-z0-9-]+`.
 - `result` — lightweight metadata; bulk data always travels in
   `shm_outputs`.
-- `metrics` — present only when the request set `metrics: true` AND the
+- `metrics` — present only when the request set `metrics: true` and the
   batch ran in a subprocess worker (bowtie2-align). Omitted otherwise. See
   below.
 

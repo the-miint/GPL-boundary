@@ -109,8 +109,8 @@ macOS by default) and Chrome.
 ## Introspection
 
 The binary supports introspection flags for programmatic discovery (what each
-version field covers and when it is bumped: [`docs/DAEMON.md`](docs/DAEMON.md),
-"CLI introspection"):
+version field covers and when it is bumped: `docs/DAEMON.md`, "CLI
+introspection"):
 
 ```bash
 # Version info (gpl-boundary + all tool versions)
@@ -181,7 +181,7 @@ long-lived context across batches in the session.
   its mpsc input queue, distinct fingerprints run concurrently.
 
 A sweeper thread evicts workers that pass `worker_idle_ms` (default 5
-min) AND have no in-flight batch — required for bowtie2 since loaded
+min) and have no in-flight batch — required for bowtie2 since loaded
 indexes can be hundreds of MB and cannot stay resident indefinitely.
 When a new subprocess fingerprint arrives over the `max_workers`
 budget (default 4), the LRU idle subprocess is evicted; if every
