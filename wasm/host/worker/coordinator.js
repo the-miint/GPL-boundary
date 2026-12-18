@@ -232,18 +232,47 @@
     }
   }
 
-  // What each request kind takes: a required string (string!), a JSON value
-  // (json), an unsigned integer (uint).
+  // Each request kind: its fields, each a required string (string!), a JSON
+  // value (json) or an unsigned integer (uint); whether it takes a payload;
+  // and its handler, given the request held, its fields and its payload's
+  // offset and length.
   const KINDS = {
-    init: {},
-    describe: { tool: 'string!' },
-    batch: { tool: 'string!', config: 'json', batch_id: 'uint', session: 'uint' },
-    stats: {},
-    put_file: { path: 'string!' },
-    remove_file: { path: 'string!' },
-    take_file: { tool: 'string!', config: 'json', session: 'uint', path: 'string!' },
-    close: {},
+    init: { fields: {}, handle: (entry) => answer(entry, copyOf(initReply)) },
+    describe: {
+      fields: { tool: 'string!' },
+      handle: (entry, { tool }) => {
+        const description = descriptions.get(tool);
+        answer(entry, description === undefined ? unknownTool(tool) : copyOf(description));
+      },
+    },
+    batch: {
+      fields: { tool: 'string!', config: 'json', batch_id: 'uint', session: 'uint' },
+      payload: true,
+      handle: (entry, fields, offset, length) => {
+        entry.echo = fields.batch_id === undefined ? {} : { batch_id: fields.batch_id };
+        route(entry, fields, length > 0 ? { offset, length } : null);
+      },
+    },
+    stats: { fields: {}, handle: (entry) => answer(entry, stats()) },
+    put_file: {
+      fields: { path: 'string!' },
+      payload: true,
+      handle: (entry, { path }, offset, length) => answer(entry, putFile(path, offset, length)),
+    },
+    remove_file: { fields: { path: 'string!' }, handle: (entry, { path }) => answer(entry, removeFile(path)) },
+    take_file: {
+      fields: { tool: 'string!', config: 'json', session: 'uint', path: 'string!' },
+      handle: (entry, fields) => takeFile(entry, fields),
+    },
+    close: {
+      fields: {},
+      handle: (entry) => {
+        closing = entry;
+        drained();
+      },
+    },
   };
+  const PAYLOAD_KINDS = Object.keys(KINDS).filter((kind) => KINDS[kind].payload);
 
   // A request's kind and fields, or the error that refuses it.
   function readRequest(raw, withPayload) {
@@ -266,7 +295,7 @@
     if (!Object.hasOwn(KINDS, kind)) {
       return { error: `request: unknown kind ${JSON.stringify(kind)} (it takes ${Object.keys(KINDS).join(', ')})` };
     }
-    const spec = KINDS[kind];
+    const spec = KINDS[kind].fields;
     const fields = value[kind];
     if (typeof fields !== 'object' || fields === null || Array.isArray(fields)) {
       return { error: `request: ${kind}: an object` };
@@ -288,8 +317,8 @@
         return { error: `request: ${kind}.${key}: an unsigned integer` };
       }
     }
-    if (withPayload && kind !== 'batch' && kind !== 'put_file') {
-      return { error: `request: ${kind} takes no payload (only batch and put_file do)` };
+    if (withPayload && !KINDS[kind].payload) {
+      return { error: `request: ${kind} takes no payload (only ${PAYLOAD_KINDS.join(' and ')} do)` };
     }
     return { kind, fields };
   }
@@ -315,29 +344,7 @@
       answer(entry, refusal(read.error));
       return;
     }
-    const { kind, fields } = read;
-    if (kind === 'init') {
-      answer(entry, copyOf(initReply));
-    } else if (kind === 'describe') {
-      const description = descriptions.get(fields.tool);
-      answer(entry, description === undefined ? unknownTool(fields.tool) : copyOf(description));
-    } else if (kind === 'batch') {
-      entry.echo = fields.batch_id === undefined ? {} : { batch_id: fields.batch_id };
-      route(entry, fields, payloadLength > 0 ? { offset: payload, length: payloadLength } : null);
-    } else if (kind === 'stats') {
-      answer(entry, stats());
-    } else if (kind === 'put_file') {
-      answer(entry, putFile(fields.path, payload, payloadLength));
-    } else if (kind === 'remove_file') {
-      answer(entry, removeFile(fields.path));
-    } else if (kind === 'take_file') {
-      takeFile(entry, fields);
-    } else if (kind === 'close') {
-      closing = entry;
-      drained();
-    } else {
-      throw new Error(`request: kind ${kind} has no handler`);
-    }
+    KINDS[read.kind].handle(entry, read.fields, payload, payloadLength);
   }
 
   // Size the reply (and the outputs, as the instance holds them) in the
