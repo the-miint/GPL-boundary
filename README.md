@@ -108,7 +108,9 @@ macOS by default) and Chrome.
 
 ## Introspection
 
-The binary supports introspection flags for programmatic discovery:
+The binary supports introspection flags for programmatic discovery (what each
+version field covers and when it is bumped: [`docs/DAEMON.md`](docs/DAEMON.md),
+"CLI introspection"):
 
 ```bash
 # Version info (gpl-boundary + all tool versions)
@@ -137,7 +139,7 @@ handshake, a batch request, or a `shutdown` sentinel.
 // 1. Init handshake (required first line)
 {"init": {"idle_timeout_ms": 60000}}
 // gpl-boundary replies with the protocol version and each tool's
-// schema_version (see docs/PROTOCOL.md, "Protocol"):
+// schema_version (see docs/DAEMON.md, "Protocol"):
 {"success": true, "protocol_version": 3, "tools": [{"name": "fasttree", "schema_version": 2}, ...]}
 
 // 2. One or more batch requests — each carries its own (tool, config)
@@ -245,7 +247,10 @@ miint (C++ DuckDB ext)                    gpl-boundary (Rust)
 ## Protocol reference
 
 This section specifies the protocol precisely enough for a clean-room client
-implementation (e.g., the BSD-licensed miint consumer).
+implementation (e.g., the BSD-licensed miint consumer). The longer reference
+(each init knob, the opt-in `metrics`, how output segments are written and
+sized) is [`docs/DAEMON.md`](docs/DAEMON.md), and each tool's Arrow schemas,
+config knobs and `result` JSON are in [`docs/TOOLS.md`](docs/TOOLS.md).
 
 The wire format is line-delimited JSON (NDJSON) on stdin/stdout. Every line
 on stdin is one of three envelopes; each line on stdout is one response.

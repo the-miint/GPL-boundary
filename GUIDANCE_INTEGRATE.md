@@ -711,5 +711,5 @@ After integration, document:
 - The new submodule, in `CLAUDE.md`, "Submodules"
 - Its input and output Arrow schemas, config knobs and `result` JSON, in
   `docs/TOOLS.md`, "Arrow schemas"
-- Any new protocol fields in `docs/PROTOCOL.md`, "Protocol", and any new
+- Any new protocol fields in `docs/DAEMON.md`, "Protocol", and any new
   conventions in `CLAUDE.md`, "Key conventions"

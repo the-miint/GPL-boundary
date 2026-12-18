@@ -60,7 +60,8 @@ per-fingerprint order).
 - everything else → **in-process workers** with a dedicated worker thread
   per fingerprint.
 
-**Eviction (sweeper thread, default 100ms tick)**:
+**Eviction (sweeper thread, default 100ms tick)**, by the init message's knobs
+(`docs/DAEMON.md`, "Init message"):
 - Idle deadline: workers past `worker_idle_ms` AND with `in_flight == 0` are
   evicted. Required for bowtie2 since loaded indexes are hundreds of MB.
 - Budget pressure: a new subprocess fingerprint over `max_workers` evicts
@@ -156,7 +157,8 @@ is the proper API -- never use `mem::forget`.
 GPL-licensed tools live as git submodules under `ext/`. Currently:
 
 - `ext/fasttree` -- FastTree phylogenetic tree inference (GPL-2.0+, C11,
-  branch `v2.3.0-miint`)
+  branch `v2.3.0-miint`; the pin stays at or after `2a6c14b`: `docs/TOOLS.md`,
+  "FastTree threads")
 - `ext/prodigal` -- Prodigal prokaryotic gene prediction (GPL-3.0, C99,
   branch `v2.6.4-miint`)
 - `ext/bowtie2` -- Bowtie2 short read aligner (GPL-3.0, C++11, branch
@@ -185,7 +187,8 @@ Each tool gets:
    dispatch code needed)
 5. `pub mod <toolname>;` in `src/tools/mod.rs`
 6. Tool-specific API documentation (input/output schemas, config params) via
-   the `describe()` method on `GplTool`
+   the `describe()` method on `GplTool`, and the tool's entry in
+   `docs/TOOLS.md`, "Arrow schemas"
 7. An ABI size-check test for each `#[repr(C)]` config struct
 8. Smoke tests that call `execute` (and `run_batch`) with record batches and
    read the `ToolOutput` (`test_util` helpers; `assert_outputs_described`
@@ -348,7 +351,7 @@ tests/
                      # (make test-scripts)
 scripts/             # Developer and CI scripts (WebAssembly: wasm-env.sh, check-wasm.sh, build-wasm.sh,
                      # check-wasm-hosts.sh)
-docs/PROTOCOL.md     # The daemon's protocol: the NDJSON session, introspection and versions, Arrow IPC
+docs/DAEMON.md       # The daemon's protocol: the NDJSON session, introspection and versions, Arrow IPC
                      # in shared memory
 docs/TOOLS.md        # Each tool's Arrow schemas, config knobs and result JSON; FastTree's threads
 wasm/ABI.md          # The WebAssembly module's ABI: exports, ownership, requests, failures
@@ -368,7 +371,7 @@ build.rs             # Per-tool C compilation functions via cc crate
 
 `--version`, `--list-tools` and `--describe <tool>` (no stdin), and the three
 version fields (`schema_version`, `describe_version`, `protocol_version`) with
-when each is bumped: `docs/PROTOCOL.md`, "CLI introspection". A change to a
+when each is bumped: `docs/DAEMON.md`, "CLI introspection". A change to a
 tool's `--describe` surface bumps that tool's `describe_version` and its value
 in `src/tools/mod.rs::tests::test_describe_version_landmarks`, in the same
 commit.
@@ -400,6 +403,13 @@ commit.
   an integer out of range are errors naming the knob; a missing or null
   knob takes its default (`config_knobs_known` and the `config_*` readers
   in `src/tools/mod.rs`).
+- **The JSON adapter is literal**: it does not replicate a CLI's
+  auto-derivations, and a conflict between knobs is an error naming them, not
+  a silent downgrade (`docs/TOOLS.md`, "FastTree config knobs").
+- **Thread knobs default to 1**, whatever the C library's default, so output
+  is reproducible; a tool whose output at more threads is not bit-equal says so
+  in its doc
+  (`docs/TOOLS.md`, "FastTree threads").
 - **Tool registration**: tools self-register via `inventory::submit!`. No
   manual dispatch match arms. Duplicate names are caught at startup.
 - **CI**: GitHub Actions on Linux + macOS. Runs `cargo test`,
@@ -443,7 +453,7 @@ family (or is the coordinator's) and a Trigger-map row.
 ## Protocol
 
 The daemon's NDJSON session (the init message and reply, batch requests and
-responses, the opt-in `metrics`, shutdown): `docs/PROTOCOL.md`, "Protocol".
+responses, the opt-in `metrics`, shutdown): `docs/DAEMON.md`, "Protocol".
 
 ## Arrow schemas
 
@@ -452,9 +462,9 @@ FastTree's threads: `docs/TOOLS.md`, "Arrow schemas" and "FastTree threads".
 
 ## Arrow IPC write strategy
 
-How an output is written into shared memory and an input read in place, and why
-a response's `size`, not `fstat`, sizes a mapping: `docs/PROTOCOL.md`, "Arrow
-IPC write strategy".
+How an output is written into shared memory (one `ftruncate` a segment: macOS
+refuses a second) and an input read in place, and why a response's `size`, not
+`fstat`, sizes a mapping: `docs/DAEMON.md`, "Arrow IPC write strategy".
 
 ## C API contract for submodules
 

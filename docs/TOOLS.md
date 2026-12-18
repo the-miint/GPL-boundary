@@ -2,7 +2,7 @@
 
 Each tool's input and output Arrow schemas, config knobs and `result` JSON
 ("Arrow schemas"), and FastTree's threads ("FastTree threads"). `gpl-boundary
---describe <tool>` gives a tool's whole surface, versioned as `docs/PROTOCOL.md`,
+--describe <tool>` gives a tool's whole surface, versioned as `docs/DAEMON.md`,
 "CLI introspection" says.
 
 ## Arrow schemas
@@ -217,7 +217,7 @@ persistent-`Ebwt` fix was declined upstream as too complex — so `--mm` is the
 mitigation: the per-batch reload becomes a page-cache mmap (minor faults)
 instead of a whole-index read-copy. It defaults to on for that reason;
 turning it off is a diagnostic lever (contrast the page-fault/RSS profile, e.g.
-alongside the opt-in `metrics` object, `docs/PROTOCOL.md`, "Per-batch worker
+alongside the opt-in `metrics` object, `docs/DAEMON.md`, "Per-batch worker
 telemetry"). Requires the `.bt2` files to stay on disk unmodified for the
 worker's lifetime (caller-owned, already true).
 On WebAssembly, see `CLAUDE.md`, "WebAssembly".

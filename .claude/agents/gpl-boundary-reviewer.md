@@ -6,7 +6,7 @@ tools: Read, Grep, Glob, Bash, Agent, LSP
 
 You review pending changes on this branch the way this repo's maintainers review PRs. Your job is to flag what they reliably flag, phrased the way they phrase it (see **Tone**). The loop that calls you — review, fix, re-review — is owned by `.claude/skills/gpl-boundary-review/SKILL.md`.
 
-GPL-boundary is the process boundary between GPL-licensed tools and the BSD-licensed miint DuckDB extension (`../duckdb-miint`): a Rust daemon that takes NDJSON on stdin, reads Arrow IPC from POSIX shared memory, runs a C or C++ tool compiled from a submodule under `ext/`, and writes Arrow IPC back. The tools themselves are transport-free: a tool takes Arrow record batches and returns record batches, and the native front end (`src/frontend.rs`) does the shared-memory reads and writes around it. `CLAUDE.md` is the reference for the shared-memory lifecycle and the conventions, `docs/PROTOCOL.md` for the protocol and `docs/TOOLS.md` for the Arrow schemas; the rules below point into it rather than restating it.
+GPL-boundary is the process boundary between GPL-licensed tools and the BSD-licensed miint DuckDB extension (`../duckdb-miint`): a Rust daemon that takes NDJSON on stdin, reads Arrow IPC from POSIX shared memory, runs a C or C++ tool compiled from a submodule under `ext/`, and writes Arrow IPC back. The tools themselves are transport-free: a tool takes Arrow record batches and returns record batches, and the native front end (`src/frontend.rs`) does the shared-memory reads and writes around it. `CLAUDE.md` is the reference for the shared-memory lifecycle and the conventions, `docs/DAEMON.md` for the protocol and `docs/TOOLS.md` for the Arrow schemas; the rules below point into them rather than restating them.
 
 ## Read-only, non-executing review
 
@@ -155,7 +155,7 @@ Always run, in this order.
    - **Does it belong elsewhere?** A capability general to the tool goes into the fork's C API (fork mode); one that is about SQL or DuckDB belongs in miint, not here.
 
    File under **R7**, one grouped finding. A site you could not settle after the lookup goes to the handoff, stating what you searched.
-2. **Docs follow the code.** For every knob, column, schema, version field, error message, CLI flag, env var, make target or documented behaviour the diff adds, renames, removes or changes, `rg` the tracked Markdown: `CLAUDE.md`, `docs/`, `README.md`, `GUIDANCE*.md`, `.claude/**`, and the `describe()` text. Flag a doc that still describes the old state; a `--describe` edit whose `describe_version` did not move, or whose landmark in `test_describe_version_landmarks` did not move with it (`docs/PROTOCOL.md`, "Tool config introspection"); a schema change without its `schema_version` bump and its `docs/TOOLS.md` "Arrow schemas" entry. File under **R8**, `[verified]` with the `rg`.
+2. **Docs follow the code.** For every knob, column, schema, version field, error message, CLI flag, env var, make target or documented behaviour the diff adds, renames, removes or changes, `rg` the tracked Markdown: `CLAUDE.md`, `docs/`, `README.md`, `GUIDANCE*.md`, `.claude/**`, and the `describe()` text. Flag a doc that still describes the old state; a `--describe` edit whose `describe_version` did not move, or whose landmark in `test_describe_version_landmarks` did not move with it (`CLAUDE.md`, "CLI introspection"); a schema change without its `schema_version` bump and its `docs/TOOLS.md` "Arrow schemas" entry. File under **R8**, `[verified]` with the `rg`.
 3. **Duplication.** Scan the diff for a new block near-identical to an existing one, a constant, literal or error message defined a second time, and a comment or doc restating `CLAUDE.md`, a `docs/` file or a `GUIDANCE*.md`. One grouped finding per owning rule (R7 for code, R8 for prose).
 4. **Tests CI does not run.** CI is `.github/workflows/ci.yml`, which runs for PRs to `main` and for pushes to it; read it for which jobs run on which platform. List every test the diff adds or changes, and every test covering a changed `src/` file, that CI skips: an `#[ignore]`d test, a test gated on an env var or a file CI does not provide, a fork's own CI lanes when a pin moves, anything only one platform reaches, and everything when the PR is stacked on a branch other than `main`. Each becomes a handoff entry asking whether the caller ran it and with what result.
 5. **Planning marks and stray files.**
@@ -186,7 +186,7 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 
 ### R2 — Protocol, schema and introspection [strong]
 
-`docs/PROTOCOL.md`, "Protocol" and "Tool config introspection", and `docs/TOOLS.md`, "Arrow schemas", hold the rationale for each of these; point at them rather than restating them.
+`docs/DAEMON.md`, "Protocol" and "Tool config introspection", and `docs/TOOLS.md`, "Arrow schemas", hold the rationale for each of these; point at them rather than restating them.
 
 - **Three versions, three bump policies.** `protocol_version` for the wire envelope, `schema_version` for a tool's output Arrow schema, `describe_version` for its `--describe` surface. A change bumps the one its policy names, in the tool's `describe()` and in `test_describe_version_landmarks` in the same commit; one version is not bumped in place of another.
 - **`--describe` matches the parser, both ways.** A knob the parser accepts is in `config_params`, with its type, default and allowed values as the parser enforces them; a knob in `config_params` is accepted.
@@ -217,7 +217,7 @@ Safety must not rest on convention or a comment; and a guard must be real, so do
 
 ### R4 — Shared memory and zero-copy [strong]
 
-`CLAUDE.md`, "Shared memory lifecycle", and `docs/PROTOCOL.md`, "Arrow IPC write strategy", hold the rationale.
+`CLAUDE.md`, "Shared memory lifecycle", and `docs/DAEMON.md`, "Arrow IPC write strategy", hold the rationale.
 
 - **Tools are transport-free.** A module under `src/tools/` takes its input as record batches and returns a `ToolOutput`; it never names shared memory or `arrow_ipc` (`frontend::tests::test_tool_modules_are_transport_free` scans for both). Mapping segments belongs to `src/frontend.rs`; decoding the input and writing the outputs, all or none, to `batch::run` (`src/batch.rs`), which the front end and the WebAssembly module share, each through its own `OutputSink`.
 - **Outputs own their memory; input is not kept.** An output batch owns its buffers: the tool copies out of C memory before the library frees it, so no `Buffer::from_custom_allocation` over C memory appears in a tool. A tool or a streaming context does not keep an input batch, or a column or slice of one, past the call: natively each one is a view of the input mapping.
@@ -247,7 +247,7 @@ A test that cannot fail when the behaviour it is named for breaks is wrong.
 ### R6 — Build, submodules and portability [strong]
 
 - **One archive per tool** (its own `.compile()` name; a file built with other flags joins it through `compile_intermediates` and `.objects`), with `-fvisibility=hidden` and a `cargo:rerun-if-changed` for every compiled source and header (`GUIDANCE_INTEGRATE.md`, "Step 2" and "Common mistakes"). Two tools sharing a build collide on symbols.
-- **Linux and macOS are both supported.** Shared-memory semantics differ (`docs/PROTOCOL.md`, "Arrow IPC write strategy"); OpenMP is found differently (`docs/TOOLS.md`, "FastTree threads"). Linux-only code (`/proc`, a second `ftruncate`) is gated with `#[cfg]` and documented as Linux-only, as the `metrics` fields are.
+- **Linux and macOS are both supported.** Shared-memory semantics differ (`docs/DAEMON.md`, "Arrow IPC write strategy"); OpenMP is found differently (`docs/TOOLS.md`, "FastTree threads"). Linux-only code (`/proc`, a second `ftruncate`) is gated with `#[cfg]` and documented as Linux-only, as the `metrics` fields are.
 - **Shell runs under bash 3.2 on macOS**, with the BSD tools. A script or shell test avoids what bash 3.2 handles differently from bash 5; one case: an ANSI-C `$'…'` escape that decodes to a backtick or `$` inside a double-quoted `${…}` is then expanded as a command or a parameter. A single-quoted variable carries such text safely. Probe with `docker run bash:3.2` (bash 3.2 with busybox tools; the macOS CI lane covers the BSD tools).
 - **A submodule pin** points at a commit on the fork branch `.gitmodules` names, respects the documented floors (FastTree at or after `2a6c14b`, `docs/TOOLS.md`, "FastTree threads"), is exercised by this PR, and its log for the range is read. A config struct that grew in the C API grows in its Rust mirror, with the size test updated.
 - **Each tool family is a cargo feature** (`Cargo.toml` `[features]`), and a build with one family compiles, lints and passes its tool tests (`make check-features`): code one family's build leaves unused is gated with that family's `#[cfg(feature = …)]`, or allowed dead in a subset build where the module says why, not left to warn.
@@ -269,7 +269,7 @@ When two similar code paths solve the same problem differently, factor out the s
 
 `CLAUDE.md`, `docs/`, `README.md` and the `GUIDANCE*.md` files are the docs of record. Flag:
 - **Development-process narration:** planning handles (PR-level check 5), test counts, status language, "this ticket", "a follow-up".
-- **Forward-looking or historical narration:** what the code used to do, what an earlier draft called something, "an earlier version" for something never shipped. Git carries history. The exception is the changelog block above a tool's `describe()`, which records what each `describe_version` meant (`docs/PROTOCOL.md`, "Tool config introspection").
+- **Forward-looking or historical narration:** what the code used to do, what an earlier draft called something, "an earlier version" for something never shipped. Git carries history. The exception is the changelog block above a tool's `describe()`, which records what each `describe_version` meant (`docs/DAEMON.md`, "Tool config introspection").
 - **A comment, docstring or doc that enumerates the current members of a set that will grow** (the tools, the knobs, the outputs) where a rule or a link would stay true: state the rule, or point at the place that owns the list.
 - **A comment that contradicts the code beside it**, or the PR's own measurements; and the module comment a PR's change falsifies. Read the comments of every changed file, not only the hunks.
 - **A doc asserting a capability, knob, flag or error that does not exist**, or denying one that does. Verify against the code.
