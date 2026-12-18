@@ -1,7 +1,8 @@
 #!/bin/bash
 # Every citation of a section of a Markdown file names a section that file has.
-# A citation is a path ending in .md (or a Markdown link to one), a comma or
-# none, spaces, then a quoted name: `CLAUDE.md`, "Key conventions",
+# A citation is a path ending in .md (or a Markdown link whose text is that
+# path; other link text is not read), a comma or none, spaces, then a quoted
+# name: `CLAUDE.md`, "Key conventions",
 # `docs/TOOLS.md` "Arrow schemas" or [`docs/DAEMON.md`](docs/DAEMON.md),
 # "Protocol", with more names chained by a comma, "and", "or" or "under"
 # ("WebAssembly" under "Build"). The name must begin a heading of the file
@@ -153,14 +154,21 @@ done
 for name in 'Protocol' 'Alph' 'Delta' 'Epsilon' 'Fenced heading' 'Missing'; do
     has_section "$F/doc.md" "$name" && wrong="$wrong$name: found"$'\n'
 done
+ok=0
+[ -z "$wrong" ] && ok=1
+report "a name resolves to a heading or bold label it begins, not to a longer one or a fenced line" \
+    "a lenient match passes a citation whose section is gone (\"Protocol\" against \"Protocol reference\"); a strict one fails a good one" \
+    "$ok" "$(sed '/^$/d' <<< "$wrong")"
+
+wrong=""
 for case in 'a/b/../c.md a/c.md' './a/./b.md a/b.md' 'a/../../x.md ../x.md' '../../x.md ../../x.md'; do
     set -- $case
     [ "$(norm "$1")" = "$2" ] || wrong="${wrong}norm $1: $(norm "$1"), not $2"$'\n'
 done
 ok=0
 [ -z "$wrong" ] && ok=1
-report "a name resolves to a heading or bold label it begins, not to a longer one or a fenced line; a path's .. steps up" \
-    "a lenient match passes a citation whose section is gone (\"Protocol\" against \"Protocol reference\"); a strict one fails a good one" \
+report "a cited path's .. steps up, and one past the path's start stays" \
+    "a .. dropped, or resolved past the root, checks a file other than the one cited" \
     "$ok" "$(sed '/^$/d' <<< "$wrong")"
 
 # --- the repository ---

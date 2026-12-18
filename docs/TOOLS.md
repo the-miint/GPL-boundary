@@ -61,11 +61,9 @@ The JSON adapter is **literal**: it does not replicate CLI auto-derivations (e.g
 **Not exposed** (each needs an addition to `ext/fasttree`'s API). The one that
 matters most comes first:
 
-- **`intree`** — the most consequential cut. miint's
-  `phylogeny_fasttree` integration cannot ship a "refine an
-  existing tree" workflow without it. The C API has no in-memory
-  tree input; a Rust-side SOA→Newick translation was rejected as
-  the wrong layer.
+- **`intree`** — without it, miint's `phylogeny_fasttree` cannot refine an
+  existing tree. The C API has no in-memory tree input, and translating the
+  Arrow tree to Newick in Rust would be the wrong layer for it.
 - The rest, alphabetically: `close`, `constraints`, `intree1`,
   `matrix`, `mllen`, `nocat`, `nomatrix`, `nome`, `rawdist`,
   `refresh`, `slownni`, `sprlength`, `trans`. None of these blocks
@@ -247,9 +245,9 @@ it); a sequence holding a newline or `>`; a NUL byte in either.
 Bowtie2-build requires `index_path` (output basename for `.bt2` files) in the
 config JSON. The tool materializes the input Arrow batches to a tempfile FASTA
 and then invokes bowtie2's C builder API on disk paths: the bowtie2 C API has
-no in-memory build. Caller must ensure the parent
-directory of `index_path` exists. Config knobs: `nthreads`, `seed`, `offrate`,
-`packed`, `verbose` — see `--describe bowtie2-build`.
+no in-memory build. Caller must ensure the parent directory of `index_path`
+exists. Config knobs: `nthreads`, `seed`, `offrate`, `packed`, `verbose` — see
+`--describe bowtie2-build`.
 
 ## FastTree threads
 

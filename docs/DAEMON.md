@@ -34,8 +34,8 @@ There is no single-shot mode.
 ```
 - `idle_timeout_ms` — auto-exit after this much stdin silence. Default
   60_000. Set to `0` to disable.
-- `max_workers` — soft cap on resident subprocess workers (the
-  subprocesses are bowtie2-align's). Default 4.
+- `max_workers` — soft cap on resident subprocess workers (which tools run in
+  one: `CLAUDE.md`, "Per-fingerprint dispatch"). Default 4.
 - `workers_per_fingerprint` — accepted and not used: a fingerprint has one
   worker, which serializes its batches and keeps them in order (`CLAUDE.md`,
   "Per-fingerprint dispatch").
